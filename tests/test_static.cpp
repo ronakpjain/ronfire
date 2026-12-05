@@ -4,11 +4,17 @@
 
 using namespace testutil;
 
+/**
+ * @brief Creates or replaces a test fixture file.
+ * @param path Fixture path in an existing directory.
+ * @param text Contents to write.
+ */
 void WriteFile(const std::filesystem::path& path, const std::string& text) {
   std::ofstream out(path);
   out << text;
 }
 
+/** @brief Checks static fallbacks, excluded paths, symlink containment, and MIME types. */
 TEST(Static, DocumentRootContainment) {
   namespace fs = std::filesystem;
   const fs::path base = fs::temp_directory_path() /

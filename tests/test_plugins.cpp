@@ -6,6 +6,7 @@ using namespace testutil;
 
 namespace {
 
+/** @brief Test factory accepting a route field without other configuration. */
 class TestFactory : public ronfire::PluginFactory {
  public:
   std::shared_ptr<ronfire::PluginHandler> build(
@@ -13,8 +14,13 @@ class TestFactory : public ronfire::PluginFactory {
       override;
 };
 
+/** @brief Test handler returning a fixed two-byte body on its configured path. */
 class TestHandler : public ronfire::PluginHandler {
  public:
+  /**
+   * @brief Sets the test handler's route.
+   * @param path Exact path to match.
+   */
   explicit TestHandler(std::string path) : path_(std::move(path)) {}
   std::string route() const override { return path_; }
   Task<ronfire::HttpResponse> dispatch(const ronfire::PluginRequest&,
@@ -30,8 +36,6 @@ class TestHandler : public ronfire::PluginHandler {
   std::string path_;
 };
 
-}  // namespace
-
 std::shared_ptr<ronfire::PluginHandler> TestFactory::build(
     const std::string&, const std::map<std::string, std::string>& fields) {
   const auto it = fields.find("route");
@@ -41,6 +45,9 @@ std::shared_ptr<ronfire::PluginHandler> TestFactory::build(
   return std::make_shared<TestHandler>(it->second);
 }
 
+}  // namespace
+
+/** @brief Checks factory registration and query-free exact route dispatch. */
 TEST(Plugins, ParseAndExactDispatch) {
   ronfire::PluginRegistry registry;
   registry.register_plugin("test", std::make_shared<TestFactory>());
@@ -62,6 +69,7 @@ TEST(Plugins, ParseAndExactDispatch) {
   EXPECT_FALSE(miss.has_value());
 }
 
+/** @brief Rejects malformed settings, unknown plugins, and duplicate entries. */
 TEST(Plugins, Rejections) {
   ronfire::PluginRegistry registry;
   registry.register_plugin("test", std::make_shared<TestFactory>());
@@ -82,6 +90,7 @@ TEST(Plugins, Rejections) {
   EXPECT_TRUE(bad("[plugin.test.one]\nnoequals"));
 }
 
+/** @brief Checks cache expiry without eviction. */
 TEST(Plugins, TtlCacheFreshAndStale) {
   ronfire::TtlCache cache;
   EXPECT_FALSE(cache.stale("/r").has_value());
@@ -93,6 +102,7 @@ TEST(Plugins, TtlCacheFreshAndStale) {
 }
 
 
+/** @brief Checks that a missing config is allowed only when requested. */
 TEST(Plugins, MissingConfigPolicy) {
   ronfire::PluginRegistry registry;
   registry.register_plugin("test", std::make_shared<TestFactory>());

@@ -4,6 +4,7 @@
 
 using namespace testutil;
 
+/** @brief Binds a real Unix listener, accepts a client, and sends an HTTP response. */
 TEST(Transport, BindSendReceive) {
   namespace transport = ronfire;
   const std::string path =

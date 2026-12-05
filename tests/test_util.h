@@ -35,7 +35,7 @@ using ronfire::parse_range_header;
 using ronfire::parse_args;
 
 /**
- * @brief RAII non-blocking Unix socketpair for tests.
+ * @brief Owns both ends of a non-blocking Unix stream socket pair for tests.
  */
 class SocketPair {
  public:
@@ -55,9 +55,9 @@ class SocketPair {
   SocketPair(const SocketPair&) = delete;
   SocketPair& operator=(const SocketPair&) = delete;
 
-  /** @brief First end. */
+  /** @return Borrowed descriptor for the first end, or -1 if setup failed. */
   int first() const { return fds_[0]; }
-  /** @brief Second end. */
+  /** @return Borrowed descriptor for the second end, or -1 if setup failed. */
   int second() const { return fds_[1]; }
 
  private:
@@ -65,9 +65,10 @@ class SocketPair {
 };
 
 /**
- * @brief Writes a fixed message from the peer end.
- * @param peer Peer fd.
- * @param text Message to write.
+ * @brief Writes a fixed message from one end of the pair.
+ * @param text Null-terminated string that must be valid when the task starts.
+ * @param peer Borrowed descriptor to write to.
+ * @return A task completing after the write attempt.
  */
 inline Task<void> Writer(const char* text, int peer) {
   const std::string payload = text;
@@ -76,10 +77,10 @@ inline Task<void> Writer(const char* text, int peer) {
 }
 
 /**
- * @brief Drains exactly expected bytes.
- * @param reader_fd Reader fd.
- * @param expected Byte count to drain.
- * @return Byte count drained.
+ * @brief Reads until the expected count is reached or a read fails.
+ * @param reader_fd Borrowed descriptor from a peer that supplies the payload.
+ * @param expected Minimum byte count to drain; a final read may exceed it.
+ * @return A task yielding the number of bytes read.
  */
 inline Task<std::size_t> Drain(int reader_fd, std::size_t expected) {
   std::size_t seen = 0;
@@ -93,9 +94,10 @@ inline Task<std::size_t> Drain(int reader_fd, std::size_t expected) {
 }
 
 /**
- * @brief Writer half of the large-transfer test.
- * @param writer_fd Writer fd.
- * @param payload Payload to write.
+ * @brief Keeps a payload alive while writing it asynchronously.
+ * @param writer_fd Borrowed descriptor to write to.
+ * @param payload Bytes owned by the task until the write attempt ends.
+ * @return A task completing after the write attempt.
  */
 inline Task<void> BigWriter(int writer_fd, std::string payload) {
   co_await write_all(writer_fd, payload.data(), payload.size(), std::nullopt);

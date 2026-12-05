@@ -4,6 +4,7 @@
 
 using namespace testutil;
 
+/** @brief Checks defaults, a positional socket, and both flag syntaxes. */
 TEST(Cli, DefaultsAndFlags) {
   const auto defaults = parse_args({"ronfire"});
   ASSERT_TRUE(defaults.has_value());
@@ -20,6 +21,7 @@ TEST(Cli, DefaultsAndFlags) {
   EXPECT_EQ(full.value().root_path, "/srv");
 }
 
+/** @brief Checks rejection of unknown options, missing values, and extra paths. */
 TEST(Cli, Errors) {
   const auto unknown = parse_args({"ronfire", "--bogus"});
   ASSERT_FALSE(unknown.has_value());

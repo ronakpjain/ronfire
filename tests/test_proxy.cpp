@@ -10,11 +10,11 @@ using namespace testutil;
 
 namespace {
 
-/** @brief Loopback TCP upstream serving canned responses in order. */
+/** @brief Owns an ephemeral loopback TCP listener for canned-response tests. */
 struct UpstreamServer {
-  int listener = -1;
-  int port = 0;
-  std::atomic<int> accepted{0};
+  int listener = -1;           ///< Owned listening descriptor.
+  int port = 0;                ///< Ephemeral port assigned by the kernel.
+  std::atomic<int> accepted{0}; ///< Number of accepted connections.
   UpstreamServer() {
     listener = ::socket(AF_INET, SOCK_STREAM, 0);
     EXPECT_GE(listener, 0);
@@ -39,6 +39,15 @@ struct UpstreamServer {
   UpstreamServer& operator=(const UpstreamServer&) = delete;
 };
 
+/**
+ * @brief Serves canned responses in sequence, using a new connection for each.
+ * @param listener Borrowed loopback listener.
+ * @param responses Raw HTTP responses to write in order.
+ * @param accepted Counter incremented for each accepted connection.
+ * @param good_paths Optional counter for requests starting with @c GET followed
+ *                   by a slash-prefixed target.
+ * @return A task that ends after the responses are sent or accept fails.
+ */
 Task<void> ServeMany(int listener, std::vector<std::string> responses,
                      std::atomic<int>* accepted,
                      std::atomic<int>* good_paths = nullptr) {
@@ -70,6 +79,12 @@ Task<void> ServeMany(int listener, std::vector<std::string> responses,
   co_return;
 }
 
+/**
+ * @brief Builds a proxy route for a loopback test.
+ * @param url Fixed upstream URL.
+ * @param cache_seconds TTL as a config value; defaults to disabled caching.
+ * @return Route configuration with a proxy at @c /api/item.
+ */
 ronfire::RouteConfig LoadProxyConfig(
     const std::string& url, const std::string& cache_seconds = "0") {
   const std::string contents = "[plugin.proxy.one]\n"
@@ -87,6 +102,7 @@ ronfire::RouteConfig LoadProxyConfig(
 }
 
 }  // namespace
+/** @brief Accepts a complete config and rejects invalid routes, URLs, and fields. */
 TEST(Proxy, FactoryValidation) {
   const std::string valid =
       "[plugin.proxy.one]\n"
@@ -122,6 +138,7 @@ TEST(Proxy, FactoryValidation) {
                   "timeout_seconds=1\nmax_bytes=10\n"));
 }
 
+/** @brief Checks the first fetch, a fresh cache hit, and 502 for an uncached 404. */
 TEST(Proxy, LoopbackFetchCacheAndErrors) {
   UpstreamServer server;
   std::atomic<int> good_paths{0};
@@ -172,6 +189,7 @@ TEST(Proxy, LoopbackFetchCacheAndErrors) {
 
 }
 
+/** @brief Follows a redirect to the original host, allowed by default. */
 TEST(Proxy, RedirectFollowsAllowlistedHost) {
   UpstreamServer server;
   std::atomic<int> good_paths{0};
@@ -197,6 +215,7 @@ TEST(Proxy, RedirectFollowsAllowlistedHost) {
   EXPECT_EQ(good_paths.load(), 2);
 }
 
+/** @brief Returns 502 when the body exceeds the configured byte limit. */
 TEST(Proxy, OversizeBecomesBadGateway) {
   UpstreamServer server;
   auto scenario = [&]() -> Task<bool> {
@@ -226,6 +245,7 @@ TEST(Proxy, OversizeBecomesBadGateway) {
   EXPECT_TRUE(block_on(scenario()));
 }
 
+/** @brief Returns an expired cached body after an upstream failure. */
 TEST(Proxy, StaleServedWhenUpstreamFails) {
   UpstreamServer server;
   auto scenario = [&]() -> Task<bool> {
@@ -247,6 +267,7 @@ TEST(Proxy, StaleServedWhenUpstreamFails) {
   EXPECT_TRUE(block_on(scenario()));
 }
 
+/** @brief Returns 502 for a redirect outside the configured host list. */
 TEST(Proxy, DisallowedRedirectHostBecomesBadGateway) {
   UpstreamServer server;
   auto scenario = [&]() -> Task<bool> {

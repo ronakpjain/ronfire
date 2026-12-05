@@ -4,6 +4,7 @@
 
 using namespace testutil;
 
+/** @brief Checks return values from a main task and an awaited child. */
 TEST(Runtime, TaskValuesAndNesting) {
   EXPECT_EQ(block_on([]() -> Task<int> { co_return 42; }()), 42);
   EXPECT_EQ(block_on([]() -> Task<int> {
@@ -12,6 +13,7 @@ TEST(Runtime, TaskValuesAndNesting) {
   }()), 42);
 }
 
+/** @brief Checks propagation of a coroutine exception through block_on(). */
 TEST(Runtime, TaskExceptionsPropagate) {
   EXPECT_THROW(block_on([]() -> Task<int> {
     throw std::runtime_error("boom");
@@ -19,6 +21,7 @@ TEST(Runtime, TaskExceptionsPropagate) {
   }()), std::runtime_error);
 }
 
+/** @brief Checks that a detached writer can feed the main task. */
 TEST(Runtime, SpawnInterleaving) {
   SocketPair pair;
   auto scenario = [&]() -> Task<std::string> {
@@ -37,6 +40,7 @@ TEST(Runtime, SpawnInterleaving) {
   EXPECT_EQ(block_on(scenario()), "hello");
 }
 
+/** @brief Checks that a large transfer drains across repeated reads. */
 TEST(Runtime, BackpressureLargeTransfer) {
   SocketPair pair;
   const std::string payload(100'000, 'x');
@@ -47,6 +51,7 @@ TEST(Runtime, BackpressureLargeTransfer) {
   EXPECT_EQ(block_on(scenario()), payload.size());
 }
 
+/** @brief Checks a descriptor wait that times out and a timer-only sleep. */
 TEST(Runtime, DeadlineAndSleep) {
   SocketPair pair;
   const auto start = Clock::now();

@@ -4,6 +4,7 @@
 
 using namespace testutil;
 
+/** @brief Checks query stripping, header lookup, and rejection of invalid requests. */
 TEST(Http, StrictParsing) {
   const auto ok =
       parse_http_request("GET /a/b?x=1 HTTP/1.1\r\nHost: example\r\n\r\n");
@@ -27,6 +28,7 @@ TEST(Http, StrictParsing) {
   ExpectRejected("GET /x HTTP/1.1");  // missing CRLFCRLF
 }
 
+/** @brief Checks version defaults and precedence of Connection: close. */
 TEST(Http, KeepAlive) {
   const auto both = parse_http_request(
       "GET / HTTP/1.1\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n");
@@ -40,6 +42,7 @@ TEST(Http, KeepAlive) {
   EXPECT_FALSE(v10.value().keep_alive());
 }
 
+/** @brief Checks partial responses, range errors, and body suppression for HEAD. */
 TEST(Http, RangesAndHead) {
   ronfire::HttpResponse base;
   base.status = "HTTP/1.1 200 OK\r\n";
@@ -85,9 +88,10 @@ TEST(Http, RangesAndHead) {
   EXPECT_FALSE(parse_http_request(not_utf8).has_value());
 }
 
+/** @brief Checks pipelining, the header cap, timeouts, and both forms of EOF. */
 TEST(Http, Framing) {
   SocketPair pair;
-  // Split writes + pipelining: two requests must parse in order.
+  // Two requests in one write must parse in order.
   auto scenario = [&]() -> Task<bool> {
     const std::string wire =
         "GET /one HTTP/1.1\r\nHost: ex"
