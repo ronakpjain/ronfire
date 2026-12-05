@@ -1,3 +1,4 @@
 /build/
 /target/
 app.log
+.DS_Store
