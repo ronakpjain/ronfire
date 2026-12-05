@@ -1,4 +1,4 @@
-/** @file static_files.cpp @brief Static files implementation (see static_files.h). */
+/** @file static_files.cpp @brief Static path candidates and response caching. */
 
 #include "static_files.h"
 
@@ -16,6 +16,10 @@
 namespace ronfire {
 namespace {
 
+/**
+ * @param path Existing path to resolve with @c realpath.
+ * @return The absolute path after resolving symlinks, or @c nullopt on failure.
+ */
 std::optional<std::string> Canonicalize(const std::string& path) {
   char buffer[PATH_MAX];
   if (::realpath(path.c_str(), buffer) == nullptr) {
@@ -24,11 +28,21 @@ std::optional<std::string> Canonicalize(const std::string& path) {
   return std::string(buffer);
 }
 
+/**
+ * @param value Path to check.
+ * @param prefix Candidate textual prefix.
+ * @return Whether the path begins with the given bytes.
+ */
 bool StartsWith(const std::string& value, const std::string& prefix) {
   return value.size() >= prefix.size() &&
          value.compare(0, prefix.size(), prefix) == 0;
 }
 
+/**
+ * @param candidate Canonical path to check.
+ * @param root Canonical document root.
+ * @return Whether the path is the root or is beneath it on a path boundary.
+ */
 bool IsInsideRoot(const std::string& candidate, const std::string& root) {
   if (candidate == root) {
     return true;
@@ -39,6 +53,11 @@ bool IsInsideRoot(const std::string& candidate, const std::string& root) {
   return root.back() == '/' || candidate[root.size()] == '/';
 }
 
+/**
+ * @param root Canonical document root.
+ * @param suffix Relative path to append.
+ * @return Full path with a single separator at the join.
+ */
 std::string Join(const std::string& root, const std::string& suffix) {
   if (root == "/") {
     return "/" + suffix;
@@ -46,17 +65,26 @@ std::string Join(const std::string& root, const std::string& suffix) {
   return root + "/" + suffix;
 }
 
+/**
+ * @param path Filesystem path to inspect.
+ * @return Whether @c stat reports a regular file.
+ */
 bool IsRegularFile(const std::string& path) {
   struct stat info {};
   return ::stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode);
 }
 
+/** @brief Full file response with metadata for reuse checks. */
 struct CachedResponse {
-  HttpResponse response;
-  timespec mtime{};
-  off_t size = 0;
+  HttpResponse response; ///< Unfinalized response containing the full file body.
+  timespec mtime{};       ///< Modification timestamp observed at lookup.
+  off_t size = 0;         ///< File size observed at lookup in bytes.
 };
 
+/**
+ * @param info File metadata returned by @c stat.
+ * @return Modification time including its subsecond component.
+ */
 timespec MtimeOf(const struct stat& info) {
 #if defined(__APPLE__)
   return timespec{info.st_mtime, info.st_mtimensec};
@@ -65,13 +93,17 @@ timespec MtimeOf(const struct stat& info) {
 #endif
 }
 
-// Single-threaded process: one cache for the whole server. Responses are
-// reused while mtime+size match; a changed file is re-read on its next hit.
+/** @return The process-wide response cache keyed by canonical path. */
 std::unordered_map<std::string, CachedResponse>& ResponseCache() {
   static std::unordered_map<std::string, CachedResponse> cache;
   return cache;
 }
 
+/**
+ * @param entry Cached response and the metadata used to populate it.
+ * @param info Current file metadata.
+ * @return Whether both size and modification timestamp match.
+ */
 bool CacheValid(const CachedResponse& entry, const struct stat& info) {
   const timespec mtime = MtimeOf(info);
   return entry.size == info.st_size && entry.mtime.tv_sec == mtime.tv_sec &&

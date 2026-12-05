@@ -1,4 +1,4 @@
-/** @file transport.h @brief Unix socket transport + logger. */
+/** @file transport.h @brief Unix socket setup, response writes, and logging. */
 
 #pragma once
 
@@ -14,24 +14,53 @@
 
 namespace ronfire {
 
-/** @brief Timestamped stderr logger. */
+/** @brief Synchronous stderr logger with serialized writes per instance. */
 class AsyncLogger {
  public:
-  /** @brief Writes one timestamped line to stderr. Thread-safe. */
+  /**
+   * @brief Writes and flushes a message prefixed by seconds since the Unix epoch.
+   * @param message Text to write before the terminating newline.
+   */
   void log(const std::string& message) const;
 
  private:
   mutable std::mutex mutex_;
 };
 
-/** @brief Binds a Unix listener, replacing any existing socket file. */
+/**
+ * @brief Opens, binds, and listens on a Unix stream socket.
+ *
+ * Attempts to unlink the supplied path before binding, regardless of the
+ * existing entry's type. The listener is set to non-blocking mode on a
+ * best-effort basis.
+ *
+ * @param socket_path Filesystem path in an existing parent directory.
+ * @return A listener descriptor owned by the caller, or an I/O error.
+ */
 runtime::Expected<int> create_socket(const std::string& socket_path);
 
-/** @brief Accepts one connection (non-blocking). */
+/**
+ * @brief Accepts one connection, waiting for readiness if needed.
+ * @param listener_fd Borrowed non-blocking listener.
+ * @param deadline Absolute readiness deadline, or @c nullopt to wait indefinitely.
+ * @return A task yielding a descriptor owned by the caller, or an I/O error
+ *         or timeout. Non-blocking mode is requested for the new descriptor.
+ */
 runtime::Task<runtime::Expected<int>> accept_once(
     int listener_fd, std::optional<runtime::TimePoint> deadline);
 
-/** @brief Writes status, headers, body in order. */
+/**
+ * @brief Writes the status, headers, and body with vectored I/O.
+ *
+ * Retries partial writes and waits for writable readiness without a send
+ * deadline. An error can be reported after part of the response was sent.
+ *
+ * @param fd Borrowed non-blocking client descriptor.
+ * @param response Wire-ready response, kept alive until the task finishes.
+ * @param logger Optional logger kept alive for the same period; failures go
+ *               directly to stderr when this is @c nullptr.
+ * @return A task yielding @c true once all segments are written, or an I/O error.
+ */
 runtime::Task<runtime::Expected<bool>> send_response(
     int fd, const HttpResponse& response,
     const AsyncLogger* logger = nullptr);

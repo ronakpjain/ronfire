@@ -1,4 +1,4 @@
-/** @file static_files.h @brief Secure document root + static responses. */
+/** @file static_files.h @brief Static path resolution, file responses, and MIME types. */
 
 #pragma once
 
@@ -13,26 +13,34 @@
 namespace ronfire {
 
 /**
- * @brief Canonical document root enforcing containment and denied files.
+ * @brief Resolves request paths against a canonical directory.
+ *
+ * On a cache miss, resolves symlinks and requires that the resulting regular
+ * file be within the root. The resolver is used from the event-loop thread.
  */
 class DocumentRoot {
  public:
   /**
    * @brief Canonicalizes an existing directory.
-   * @param root Document root directory.
-   * @param denied Optional file to deny (canonicalized if it exists).
-   * @return The root, or an error string.
+   * @param root Existing document root directory.
+   * @param denied Optional path to exclude if it can be canonicalized at startup.
+   * @return An initialized resolver, or an error if the root is not a directory.
    */
   static runtime::Expected<DocumentRoot, std::string> make(
       const std::string& root, const std::optional<std::string>& denied);
 
   /**
-   * @brief Resolves a path with friendly fallbacks.
-   * @param path Query-free request path.
-   * @return Canonical file inside the root, or nullopt when denied/missing.
+   * @brief Maps a request path to a static file or directory index.
    *
-   * Positive resolutions are cached: a miss always re-resolves, so new
-   * files appear immediately, while repeated hits skip canonicalization.
+   * The root and slash-terminated paths use @c index.html. An extensionless
+   * path tries the same name with @c .html, then an index under that name.
+   * Dot-prefixed request components and files named @c app.log are excluded,
+   * as is the optional denied file.
+   *
+   * @param path Query-free request path.
+   * @return A cached or newly resolved canonical path, or @c nullopt for no match.
+   * @note Successful mappings persist for this resolver's lifetime. Only
+   *       paths with no cached mapping go through filesystem resolution.
    */
   std::optional<std::string> resolve(const std::string& path) const;
 
@@ -40,35 +48,47 @@ class DocumentRoot {
   std::string canonical_root_;
   std::optional<std::string> denied_;
   mutable std::unordered_map<std::string, std::string> cache_;
-  /** @brief Full resolution (no caching); used by resolve(). */
+  /**
+   * @brief Checks candidates without consulting or updating the cache.
+   * @param path Query-free request path.
+   * @return The first permitted canonical file, or @c nullopt.
+   */
   std::optional<std::string> ResolveOnce(const std::string& path) const;
 };
 
 /**
- * @brief Generates a static 200 response, or a local 404 on read failure.
- * @param full_path Canonical file path (from DocumentRoot::resolve).
+ * @brief Reads a static file into a buffered response.
+ *
+ * Cached responses are reused when the file's modification time and size
+ * still match. This process-wide cache is used from the event-loop thread.
+ *
+ * @param full_path Canonical file path obtained from DocumentRoot::resolve().
+ * @return A 200 response with the file bytes read, or a 404 if the path is
+ *         no longer a regular file or cannot be opened.
  */
 HttpResponse generate_response(const std::string& full_path);
 
 /**
- * @brief Guesses Content-Type from a filename extension.
+ * @brief Looks up Content-Type by case-sensitive filename extension.
  * @param path File path.
  * @return MIME type (application/octet-stream when unknown).
  */
 std::string guess_mime_type(const std::string& path);
 
 /**
- * @brief Legacy compat: parses a raw request and returns its GET/HEAD path.
- * @param request Raw request bytes.
- * @param logger Optional logger for unsupported methods.
+ * @brief Extracts the path from a raw GET or HEAD request for legacy callers.
+ * @param request Complete request header block.
+ * @param logger Optional logger for a parsed but unsupported method.
+ * @return The path without the query string, or @c nullopt if rejected.
  */
 std::optional<std::string> parse_request_path(
     const std::string& request, const AsyncLogger* logger = nullptr);
 
 /**
- * @brief Legacy compat: resolves a raw request under the current directory.
- * @param request Raw request bytes.
- * @param logger Optional logger.
+ * @brief Resolves a legacy GET or HEAD request relative to the current directory.
+ * @param request Complete request header block.
+ * @param logger Optional logger for a parsed but unsupported method.
+ * @return A canonical file path, or @c nullopt if parsing or resolution fails.
  */
 std::optional<std::string> parse_request(const std::string& request,
                                          const AsyncLogger* logger = nullptr);

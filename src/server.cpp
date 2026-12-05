@@ -1,4 +1,4 @@
-/** @file server.cpp @brief Server implementation (see server.h). */
+/** @file server.cpp @brief Server startup and the per-connection request loop. */
 
 #include "server.h"
 
@@ -21,9 +21,9 @@ namespace ronfire {
 namespace {
 
 /**
- * @brief Applies Connection persistence to a response header block.
- * @param response Response to mutate.
- * @param keep_alive Whether the connection stays open.
+ * @brief Adds the server's connection policy before the existing headers.
+ * @param response Buffered response to update.
+ * @param keep_alive Whether another request may reuse the connection.
  */
 void PrependConnection(HttpResponse& response, bool keep_alive) {
   response.headers = std::string(keep_alive ? "Connection: keep-alive\r\n"
@@ -32,10 +32,11 @@ void PrependConnection(HttpResponse& response, bool keep_alive) {
 }
 
 /**
- * @brief Sends a simple closing error response (Connection: close).
- * @param fd Connection fd.
- * @param status Status line, e.g. "HTTP/1.1 400 Bad Request\r\n".
- * @param body Body text.
+ * @brief Writes an HTML error that advertises @c Connection: @c close.
+ * @param fd Borrowed client descriptor; the caller closes it.
+ * @param status Complete status line including CRLF.
+ * @param body HTML payload.
+ * @return A task that completes after the send attempt.
  */
 runtime::Task<void> SendSimple(int fd, const std::string& status,
                                const std::string& body) {
@@ -49,11 +50,13 @@ runtime::Task<void> SendSimple(int fd, const std::string& status,
 }
 
 /**
- * @brief Builds the response for one parsed request (before Connection).
- * @param request Parsed request.
- * @param routes Plugin route table.
- * @param document_root Secure document root.
- * @param cache Shared cache.
+ * @brief Dispatches GET and HEAD to a plugin or the static document tree.
+ * @param request Parsed request; other methods get a 405 response.
+ * @param routes Exact routes that take precedence over static files.
+ * @param document_root Root for static file lookup.
+ * @param cache Body cache shared by plugin handlers.
+ * @return A task yielding the finalized response before adding the
+ *         Connection header.
  */
 runtime::Task<HttpResponse> HandleRequest(const HttpRequest& request,
                                           RouteConfig& routes,
@@ -81,12 +84,13 @@ runtime::Task<HttpResponse> HandleRequest(const HttpRequest& request,
 }
 
 /**
- * @brief Serves one connection until close or error.
- * @param fd Connection fd (closed by this task on exit).
+ * @brief Reads and serves requests in order on one connection.
+ * @param fd Accepted descriptor, closed when the request loop exits normally.
  * @param routes Plugin route table.
  * @param document_root Shared document root.
  * @param cache Shared cache.
- * @param logger Shared logger.
+ * @param logger Logger for read and write failures.
+ * @return A task that finishes when the request loop ends.
  */
 runtime::Task<void> HandleConnection(int fd, RouteConfig& routes,
                                      const DocumentRoot& document_root,

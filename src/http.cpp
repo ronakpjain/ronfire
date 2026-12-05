@@ -1,4 +1,4 @@
-/** @file http.cpp @brief HTTP implementation (see http.h). */
+/** @file http.cpp @brief HTTP header parsing, connection persistence, and byte range handling. */
 
 #include "http.h"
 
@@ -9,12 +9,22 @@
 namespace ronfire {
 namespace {
 
+/** @brief End-of-headers delimiter on the wire. */
 constexpr std::string_view kTerminator = "\r\n\r\n";
 
+/**
+ * @param c Character to fold.
+ * @return The ASCII lowercase equivalent, or the original byte.
+ */
 char ToLowerAscii(char c) {
   return static_cast<char>((c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c);
 }
 
+/**
+ * @param a First string.
+ * @param b Second string.
+ * @return Whether both strings match with ASCII case folded.
+ */
 bool EqIgnoreCase(const std::string& a, const std::string& b) {
   if (a.size() != b.size()) {
     return false;
@@ -27,11 +37,19 @@ bool EqIgnoreCase(const std::string& a, const std::string& b) {
   return true;
 }
 
+/**
+ * @param c Character to classify.
+ * @return Whether the character is an ASCII whitespace byte.
+ */
 bool IsAsciiWs(char c) {
   return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
          c == '\v';
 }
 
+/**
+ * @param s Input string.
+ * @return A copy without leading or trailing ASCII whitespace.
+ */
 std::string Trim(const std::string& s) {
   std::size_t start = 0;
   while (start < s.size() && IsAsciiWs(s[start])) {
@@ -44,6 +62,11 @@ std::string Trim(const std::string& s) {
   return s.substr(start, end - start);
 }
 
+/**
+ * @param s Text to split.
+ * @param delim Nonempty separator string.
+ * @return Pieces in input order, including empty pieces.
+ */
 std::vector<std::string> Split(const std::string& s, const std::string& delim) {
   std::vector<std::string> parts;
   std::size_t at = 0;
@@ -58,6 +81,10 @@ std::vector<std::string> Split(const std::string& s, const std::string& delim) {
   }
 }
 
+/**
+ * @param s Text to tokenize.
+ * @return Nonempty tokens separated by runs of ASCII whitespace.
+ */
 std::vector<std::string> SplitWhitespace(const std::string& s) {
   std::vector<std::string> parts;
   std::size_t i = 0;
@@ -78,6 +105,10 @@ std::vector<std::string> SplitWhitespace(const std::string& s) {
   return parts;
 }
 
+/**
+ * @param s Bytes to validate.
+ * @return Whether all bytes form valid UTF-8 scalar values.
+ */
 bool IsValidUtf8(const std::string& s) {
   const auto* bytes = reinterpret_cast<const std::uint8_t*>(s.data());
   std::size_t i = 0;
@@ -124,6 +155,10 @@ bool IsValidUtf8(const std::string& s) {
   return true;
 }
 
+/**
+ * @param value Candidate HTTP field name.
+ * @return Whether the value is a nonempty HTTP token.
+ */
 bool IsHeaderToken(const std::string& value) {
   if (value.empty()) {
     return false;
@@ -139,6 +174,11 @@ bool IsHeaderToken(const std::string& value) {
   return true;
 }
 
+/**
+ * @param digits Nonempty unsigned decimal text.
+ * @param[out] out Parsed value, unchanged on failure.
+ * @return Whether the digits form a value that fits in 64 bits.
+ */
 bool ParseU64(const std::string& digits, std::uint64_t& out) {
   if (digits.empty()) {
     return false;
@@ -158,6 +198,13 @@ bool ParseU64(const std::string& digits, std::uint64_t& out) {
   return true;
 }
 
+/**
+ * @brief Replaces all case-insensitive matches for a response header.
+ * @param headers Existing CRLF-delimited header block.
+ * @param name Header name to set.
+ * @param value New value to append after the other headers.
+ * @return Updated block including its terminating blank line.
+ */
 std::string SetHeader(const std::string& headers, const std::string& name,
                       const std::string& value) {
   std::vector<std::string> lines;
@@ -189,6 +236,10 @@ std::string SetHeader(const std::string& headers, const std::string& name,
   return joined;
 }
 
+/**
+ * @param s Text to copy.
+ * @return The text's bytes without a trailing null terminator.
+ */
 std::vector<std::uint8_t> ToBytes(const std::string& s) {
   return std::vector<std::uint8_t>(s.begin(), s.end());
 }
@@ -261,8 +312,7 @@ BufferedReader::read_next(std::optional<runtime::TimePoint> deadline) {
   using Result =
       runtime::Expected<std::optional<HttpRequest>, RequestReadError>;
   for (;;) {
-    // A terminator only wins when it completes within the header budget;
-    // that is what the byte-at-a-time Rust reader does.
+    // Count the terminating blank line toward the header budget.
     const std::size_t pos = buffer_.find(kTerminator);
     if (pos != std::string::npos && pos + kTerminator.size() <= kMaxRequestHeaderBytes) {
       const std::string block = buffer_.substr(0, pos + kTerminator.size());
@@ -459,6 +509,12 @@ runtime::Expected<ByteRangeSpec, RangeParseError> parse_range_header(
 
 namespace {
 
+/**
+ * @brief Converts a parsed range into inclusive offsets for a body.
+ * @param spec Range from the request.
+ * @param length Full body size in bytes.
+ * @return Inclusive first and last offsets, or @c nullopt if unsatisfiable.
+ */
 std::optional<std::pair<std::size_t, std::size_t>> ResolvedRange(
     const ByteRangeSpec& spec, std::size_t length) {
   if (length == 0) {
@@ -487,6 +543,13 @@ std::optional<std::pair<std::size_t, std::size_t>> ResolvedRange(
                         static_cast<std::size_t>(end));
 }
 
+/**
+ * @brief Constructs a 416 response using the original representation length.
+ * @param headers Headers to carry forward with range and length updates.
+ * @param original_length Byte count of the original response body.
+ * @param head Whether to omit the error body.
+ * @return The response with an unsatisfied Content-Range value.
+ */
 HttpResponse RangeError(const std::string& headers, std::size_t original_length,
                         bool head) {
   HttpResponse response;

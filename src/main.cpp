@@ -1,9 +1,9 @@
 /**
  * @file main.cpp
- * @brief Entry point for the C++ ronfire Unix-socket server.
+ * @brief Process entry point for the ronfire Unix socket server.
  *
- * Ignores SIGPIPE (writes to a closed socket must fail, not kill the
- * process, matching the Rust runtime) and runs the server on the event loop.
+ * Ignores SIGPIPE so writes to a closed socket report an error instead of
+ * terminating the process. The main coroutine runs on a single event loop.
  */
 
 #include <csignal>
@@ -14,6 +14,12 @@
 #include "runtime/loop.h"
 #include "server.h"
 
+/**
+ * @brief Starts the server and reports uncaught standard exceptions to stderr.
+ * @param argc Argument count, including the program name.
+ * @param argv Argument strings supplied by the process environment.
+ * @return Zero if the server task completes normally, or one on a reported exception.
+ */
 int main(int argc, char** argv) {
   std::signal(SIGPIPE, SIG_IGN);
   std::vector<std::string> args;

@@ -1,4 +1,4 @@
-/** @file transport.cpp @brief Transport implementation (see transport.h). */
+/** @file transport.cpp @brief Unix socket system calls and vectored response output. */
 
 #include "transport.h"
 
