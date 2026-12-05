@@ -1,4 +1,4 @@
-/** @file plugins.h @brief Compiled plugin registry, config, dispatch, cache. */
+/** @file plugins.h @brief Compiled plugin interfaces, route configuration, and body caching. */
 
 #pragma once
 
@@ -19,13 +19,18 @@
 namespace ronfire {
 
 /**
- * @brief Startup/configuration error with contextual section/line info.
+ * @brief Error loading or validating plugin configuration.
+ *
+ * The route parser adds line context to syntax and factory errors.
  */
 class ConfigError : public std::exception {
  public:
-  /** @brief Creates an error with an explanation. */
+  /**
+   * @brief Creates a configuration error.
+   * @param message Diagnostic text to retain.
+   */
   explicit ConfigError(std::string message) : message_(std::move(message)) {}
-  /** @brief Returns the message. */
+  /** @return A null-terminated diagnostic, valid for this exception's lifetime. */
   const char* what() const noexcept override { return message_.c_str(); }
 
  private:
@@ -33,7 +38,7 @@ class ConfigError : public std::exception {
 };
 
 /**
- * @brief Request data passed across the plugin seam.
+ * @brief Parsed request data passed to a compiled handler.
  */
 struct PluginRequest {
   std::string method;                 ///< Request method (GET/HEAD).
@@ -44,26 +49,30 @@ struct PluginRequest {
 };
 
 /**
- * @brief In-memory TTL cache shared by plugin handlers. Thread-safe.
+ * @brief Thread-safe, in-memory response body cache shared by plugin handlers.
  *
  * Successful bodies are keyed by route; expired entries stay available as
- * stale data when upstream requests fail.
+ * stale data when upstream requests fail. Expiry alone does not evict an entry.
  */
 class TtlCache {
  public:
   /**
-   * @brief Returns a fresh (unexpired) cached body, if any.
-   * @param key Cache key (route).
+   * @brief Looks up an unexpired cache entry.
+   * @param key Cache key, typically the local route.
+   * @return A copy of the body, or @c nullopt if missing or expired.
    */
   std::optional<std::vector<std::uint8_t>> fresh(const std::string& key) const;
   /**
-   * @brief Returns any cached body (fresh or stale), if any.
-   * @param key Cache key (route).
+   * @brief Looks up a cache entry without checking its expiry.
+   * @param key Cache key, typically the local route.
+   * @return A copy of the body, or @c nullopt if missing.
    */
   std::optional<std::vector<std::uint8_t>> stale(const std::string& key) const;
   /**
-   * @brief Stores a body with a TTL.
-   * @param key Cache key, @param body Body bytes, @param ttl Lifetime.
+   * @brief Inserts or replaces a body and sets its expiry from the current time.
+   * @param key Cache key, typically the local route.
+   * @param body Bytes to store.
+   * @param ttl Duration for which a fresh lookup can use the entry.
    */
   void put(std::string key, std::vector<std::uint8_t> body,
            std::chrono::seconds ttl);
@@ -78,17 +87,18 @@ class TtlCache {
 };
 
 /**
- * @brief A compiled-in plugin handler (trusted, in-process).
+ * @brief Trusted, in-process handler for one exact route.
  */
 class PluginHandler {
  public:
   virtual ~PluginHandler() = default;
-  /** @brief The one absolute path owned by this instance. */
+  /** @return The case-sensitive, absolute request path owned by this instance. */
   virtual std::string route() const = 0;
   /**
-   * @brief Handles one parsed request, returning a buffered response.
+   * @brief Handles a request routed to this instance.
    * @param request Parsed request data.
-   * @param cache Shared cache.
+   * @param cache Process-wide body cache shared with other handlers.
+   * @return A task yielding a buffered response before range and HEAD finalization.
    */
   virtual runtime::Task<HttpResponse> dispatch(const PluginRequest& request,
                                                TtlCache& cache) = 0;
@@ -102,9 +112,10 @@ class PluginFactory {
   virtual ~PluginFactory() = default;
   /**
    * @brief Builds one handler from an instance name and its fields.
-   * @param instance Instance name.
-   * @param fields Section fields (key = value).
-   * @throws ConfigError on invalid fields.
+   * @param instance Instance identifier from the section header.
+   * @param fields Parsed key/value pairs for this instance.
+   * @return A non-null handler for the configured route.
+   * @throws ConfigError If the fields cannot configure a handler.
    */
   virtual std::shared_ptr<PluginHandler> build(
       const std::string& instance,
@@ -118,18 +129,21 @@ class PluginRegistry {
  public:
   /**
    * @brief Registers one compiled factory under a plugin name.
-   * @throws ConfigError on invalid/duplicate names.
+   * @param name Case-sensitive config identifier consisting of ASCII letters,
+   *             digits, underscores, or hyphens.
+   * @param factory Non-null factory to retain in the registry.
+   * @throws ConfigError If the name is invalid or already registered.
    */
   void register_plugin(std::string name,
                        std::shared_ptr<PluginFactory> factory);
   /**
-   * @brief Registers the built-in plugins enabled in this binary.
-   * @throws ConfigError when a built-in fails.
+   * @return A registry containing the built-in factories compiled into the server.
    */
   static PluginRegistry with_builtins();
   /**
    * @brief Looks up a factory by name.
-   * @param name Plugin name.
+   * @param name Case-sensitive plugin identifier.
+   * @return The registered factory, or @c nullopt if unregistered.
    */
   std::optional<std::shared_ptr<PluginFactory>> factory(
       const std::string& name) const;
@@ -139,12 +153,15 @@ class PluginRegistry {
 };
 
 /**
- * @brief Exact-match dispatch: finds the route, awaits its handler, then
- * applies range/HEAD finalization.
+ * @brief Looks up the request path and dispatches to its exact-match handler.
+ *
+ * Applies HTTP range and HEAD finalization to the handler's response. Method
+ * eligibility is checked by the server before calling this function.
  * @param routes Compiled route table.
  * @param request Parsed request.
  * @param cache Shared cache.
- * @return The finalized response, or nullopt when no route owns the path.
+ * @return A task yielding the finalized response, or @c nullopt when no
+ *         route owns the path.
  */
 runtime::Task<std::optional<HttpResponse>> dispatch_request(
     class RouteConfig& routes, const HttpRequest& request, TtlCache& cache);
@@ -155,32 +172,46 @@ runtime::Task<std::optional<HttpResponse>> dispatch_request(
 class RouteConfig {
  public:
   /**
-   * @brief Parses using the built-in compiled registry.
-   * @throws ConfigError with a line-numbered message on failure.
+   * @brief Parses configuration using the built-in factories.
+   * @param contents Text of the configuration file.
+   * @return The configured routes, possibly empty.
+   * @throws ConfigError For configuration errors, with line context.
    */
   static RouteConfig parse(const std::string& contents);
   /**
-   * @brief Parses sections, delegating each instance to its factory.
-   * @throws ConfigError with a line-numbered message on failure.
+   * @brief Parses named plugin instances and delegates their fields to factories.
+   *
+   * Sections use the form @c [plugin.NAME.INSTANCE]. Instances must be
+   * distinct within a plugin, and route paths must be unique across plugins.
+   *
+   * @param contents Text of the configuration file.
+   * @param registry Factories available to this configuration.
+   * @return A route table owning the configured handlers.
+   * @throws ConfigError For invalid syntax or configuration, with line context.
    */
   static RouteConfig parse_with_registry(
       const std::string& contents, const PluginRegistry& registry);
   /**
-   * @brief Loads a config file; missing is OK only when `missing_allowed`.
-   * @throws ConfigError on read/parse failures.
+   * @brief Opens a configuration file and parses it using the given registry.
+   * @param path Filesystem path to the configuration file.
+   * @param registry Factories available to this configuration.
+   * @param missing_allowed If true, treat a failure to open the file as empty
+   *                        configuration.
+   * @return The parsed route table, or an empty table for an allowed open failure.
+   * @throws ConfigError If the file cannot be opened and is required, or if
+   *         parsing reports a configuration error.
    */
   static RouteConfig load(const std::string& path,
                           const PluginRegistry& registry,
                           bool missing_allowed);
   /**
    * @brief Finds a route by exact path.
-   * @param path Query-free request path.
+   * @param path Query-free, case-sensitive request path.
+   * @return The registered handler, or @c nullopt for no exact match.
    */
   std::optional<std::shared_ptr<PluginHandler>> route_for(
       const std::string& path) const;
-  /**
-   * @brief Number of registered routes (tests).
-   */
+  /** @return Number of registered routes. */
   std::size_t route_count() const { return routes_.size(); }
 
  private:
@@ -194,16 +225,17 @@ class RouteConfig {
 };
 
 /**
- * @brief Validates a proxy route path (absolute, no traversal).
+ * @brief Validates a route as a slash-prefixed path without query or fragment.
  * @param path Route path.
- * @throws ConfigError on invalid paths.
+ * @throws ConfigError For a query or fragment, parent directory components,
+ *         backslashes, spaces, control characters, or a missing leading slash.
  */
 void validate_route_path(const std::string& path);
 
 /**
  * @brief Validates a response header value (no control characters).
  * @param value Header value.
- * @throws ConfigError on invalid values.
+ * @throws ConfigError If the value contains an ASCII control character.
  */
 void validate_header_value(const std::string& value);
 

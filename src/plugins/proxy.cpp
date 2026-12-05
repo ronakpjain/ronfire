@@ -1,4 +1,4 @@
-/** @file plugins/proxy.cpp @brief Proxy plugin implementation. */
+/** @file plugins/proxy.cpp @brief Fixed-target requests, upstream framing, and proxy responses. */
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -23,8 +23,13 @@
 namespace ronfire::proxy {
 namespace {
 
+/** @brief Limit checked while an upstream header block or line is unterminated. */
 constexpr std::size_t kMaxHeaderBytes = 64 * 1024;
 
+/**
+ * @param s Input string.
+ * @return The string with only its ASCII uppercase letters folded.
+ */
 std::string ToLower(std::string s) {
   for (char& c : s) {
     if (c >= 'A' && c <= 'Z') {
@@ -34,18 +39,29 @@ std::string ToLower(std::string s) {
   return s;
 }
 
+/**
+ * @param a First string.
+ * @param b Second string.
+ * @return Whether the strings match after ASCII case folding.
+ */
 bool EqIgnoreCase(const std::string& a, const std::string& b) {
   return ToLower(a) == ToLower(b);
 }
 
+/** @brief The pieces of an upstream URL used for connection setup and GET. */
 struct UrlParts {
-  std::string scheme;  // http or https
-  std::string host;    // lowercased, brackets stripped
-  std::string port_str; // original port text ("" = default)
-  std::string target;  // path + query (default "/")
+  std::string scheme;   ///< Lowercase HTTP or HTTPS scheme.
+  std::string host;     ///< Lowercase host with any surrounding brackets removed.
+  std::string port_str; ///< Explicit port text, or empty for the scheme default.
+  std::string target;   ///< Path and optional query, without the fragment.
 };
 
-// Validates per the factory contract: http/https, host present, no userinfo.
+/**
+ * @brief Extracts connection and request fields from an upstream URL.
+ * @param value Absolute HTTP or HTTPS URL with a host and no user information.
+ * @return Parsed fields, or @c nullopt if the URL is rejected.
+ * @throws std::out_of_range If the explicit port does not fit in @c long.
+ */
 std::optional<UrlParts> ParseUrl(const std::string& value) {
   for (char c : value) {
     const auto byte = static_cast<unsigned char>(c);
@@ -124,10 +140,18 @@ std::optional<UrlParts> ParseUrl(const std::string& value) {
   return parts;
 }
 
+/**
+ * @param scheme Lowercase HTTP or HTTPS scheme.
+ * @return The default TCP port as decimal text.
+ */
 std::string DefaultPort(const std::string& scheme) {
   return scheme == "https" ? "443" : "80";
 }
 
+/**
+ * @param code Upstream status code.
+ * @return A locally known reason phrase, or a generic diagnostic.
+ */
 std::string ReasonPhrase(int code) {
   switch (code) {
     case 200: return "OK";
@@ -153,6 +177,10 @@ std::string ReasonPhrase(int code) {
   }
 }
 
+/**
+ * @param detail Cause of a request or transport failure.
+ * @return A proxy error preserving the diagnostic.
+ */
 ProxyError RequestFailed(const std::string& detail) {
   ProxyError error;
   error.kind = ProxyError::Kind::Request;
@@ -160,6 +188,10 @@ ProxyError RequestFailed(const std::string& detail) {
   return error;
 }
 
+/**
+ * @param code Upstream status code rejected by the fetch.
+ * @return A proxy error containing the code and a local reason phrase.
+ */
 ProxyError StatusFailed(int code) {
   ProxyError error;
   error.kind = ProxyError::Kind::Status;
@@ -168,6 +200,14 @@ ProxyError StatusFailed(int code) {
   return error;
 }
 
+/**
+ * @brief Reads a required unsigned decimal config field.
+ * @param fields All fields in the proxy section.
+ * @param name Field to read.
+ * @param allow_zero Whether zero is permitted.
+ * @return The parsed 64-bit unsigned value.
+ * @throws ConfigError If the value is missing, malformed, or out of range.
+ */
 std::uint64_t ParseInteger(const std::map<std::string, std::string>& fields,
                            const std::string& name, bool allow_zero) {
   const auto it = fields.find(name);
@@ -194,6 +234,13 @@ std::uint64_t ParseInteger(const std::map<std::string, std::string>& fields,
   return value;
 }
 
+/**
+ * @brief Checks the syntax of one redirect allowlist entry.
+ * @param host Host-only entry without a port, scheme, or path.
+ * @return The ASCII-lowercased hostname.
+ * @throws ConfigError If the value is empty, overlong, or contains invalid
+ *         characters or empty labels.
+ */
 std::string ValidateHost(const std::string& host) {
   if (host.empty() || host.size() > 253) {
     throw ConfigError("invalid redirect host: \"" + host + "\"");
@@ -212,6 +259,14 @@ std::string ValidateHost(const std::string& host) {
   return ToLower(host);
 }
 
+/**
+ * @brief Reads the comma-separated redirect host allowlist.
+ * @param fields All fields in the proxy section.
+ * @param original_host Host from the initial upstream URL.
+ * @return A lowercase host list, defaulting to the original host if the
+ *         field is missing or empty.
+ * @throws ConfigError If an explicitly listed entry is invalid.
+ */
 std::vector<std::string> ParseRedirectHosts(
     const std::map<std::string, std::string>& fields,
     const std::string& original_host) {
@@ -244,19 +299,20 @@ std::vector<std::string> ParseRedirectHosts(
   return hosts;
 }
 
+/** @brief Outcome of one upstream request before redirect policy is applied. */
 struct FetchResult {
-  int status = 0;
-  std::string location;
-  std::vector<std::uint8_t> body;
+  int status = 0;                 ///< HTTP status code from the upstream.
+  std::string location;          ///< Location header value, if present.
+  std::vector<std::uint8_t> body; ///< Buffered body for a 2xx response.
 };
 
 /**
- * @brief TLS channel over a connected TCP fd (OpenSSL).
+ * @brief Owns the OpenSSL session, its context, and the adopted TCP descriptor.
  */
 struct TlsChannel {
-  int fd = -1;
-  SSL_CTX* ctx = nullptr;
-  SSL* ssl = nullptr;
+  int fd = -1;            ///< Adopted descriptor, or -1 before adoption.
+  SSL_CTX* ctx = nullptr; ///< OpenSSL client configuration.
+  SSL* ssl = nullptr;     ///< TLS state for this connection.
   ~TlsChannel() {
     if (ssl != nullptr) {
       SSL_shutdown(ssl);
@@ -272,6 +328,10 @@ struct TlsChannel {
   TlsChannel() = default;
   TlsChannel(const TlsChannel&) = delete;
   TlsChannel& operator=(const TlsChannel&) = delete;
+  /**
+   * @brief Transfers the channel's owned resources.
+   * @param other Channel left without a descriptor, context, or session.
+   */
   TlsChannel(TlsChannel&& other) noexcept
       : fd(std::exchange(other.fd, -1)),
         ctx(std::exchange(other.ctx, nullptr)),
@@ -279,11 +339,12 @@ struct TlsChannel {
 };
 
 /**
- * @brief Runs the TLS handshake (SNI + verification) under a deadline.
- * @param fd Connected fd.
- * @param parts Host for SNI/verification.
- * @param deadline Fetch deadline.
- * @return The channel, or the proxy error.
+ * @brief Opens a TLS session and verifies the peer certificate chain.
+ * @param fd Connected descriptor. Ownership transfers to the channel on success;
+ *           the caller keeps ownership on failure.
+ * @param parts Upstream URL parts, including the hostname sent as SNI.
+ * @param deadline Absolute readiness deadline for the handshake.
+ * @return A task yielding an owning channel, a TLS error, or a timeout.
  */
 runtime::Task<runtime::Expected<std::shared_ptr<TlsChannel>, ProxyError>>
 OpenTlsChannel(int fd, const UrlParts& parts, runtime::TimePoint deadline) {
@@ -335,15 +396,19 @@ OpenTlsChannel(int fd, const UrlParts& parts, runtime::TimePoint deadline) {
 }
 
 /**
- * @brief Buffered fetch reader with a single deadline (fd or TLS).
+ * @brief Buffers upstream bytes across reads, over TCP or a TLS session.
  */
 struct FetchReader {
-  int fd;
-  runtime::TimePoint deadline;
-  std::string buffer;
-  std::shared_ptr<TlsChannel> tls;  // empty for plain HTTP
+  int fd;                          ///< Borrowed upstream descriptor.
+  runtime::TimePoint deadline;     ///< Absolute deadline for readiness waits.
+  std::string buffer;              ///< Already-read bytes not yet consumed.
+  std::shared_ptr<TlsChannel> tls; ///< Session shared with the fetch, empty for HTTP.
 
-  /** @brief Reads more bytes; nullopt on EOF, error on failure/timeout. */
+  /**
+   * @brief Appends the next available bytes to the buffer.
+   * @return A task yielding @c true if bytes were appended, @c false for EOF,
+   *         or a read error or timeout.
+   */
   runtime::Task<runtime::Expected<bool, ProxyError>> fill() {
     using Result = runtime::Expected<bool, ProxyError>;
     char chunk[4096];
@@ -389,8 +454,10 @@ struct FetchReader {
   }
 
   /**
-   * @brief Finds CRLFCRLF, reading more as needed.
-   * @return Header end index, or nullopt (error/oversize already reported).
+   * @brief Finds the header terminator without consuming buffered bytes.
+   * @return A task yielding the start offset of the terminating CRLF CRLF,
+   *         or an error for read failure, premature EOF, or an unterminated
+   *         header buffer over the limit.
    */
   runtime::Task<runtime::Expected<std::size_t, ProxyError>> find_headers() {
     using Result = runtime::Expected<std::size_t, ProxyError>;
@@ -414,7 +481,11 @@ struct FetchReader {
     }
   }
 
-  /** @brief Reads one CRLF-terminated line (without it). */
+  /**
+   * @brief Consumes one CRLF-terminated line from the buffer and stream.
+   * @return A task yielding the line without the delimiter, or an error if
+   *         a complete line cannot be read.
+   */
   runtime::Task<runtime::Expected<std::string, ProxyError>> read_line() {
     using Result = runtime::Expected<std::string, ProxyError>;
     for (;;) {
@@ -441,8 +512,11 @@ struct FetchReader {
 };
 
 /**
- * @brief Connects to host:port (resolves via getaddrinfo once).
- * @return Connected fd, or failure.
+ * @brief Resolves the upstream synchronously and attempts its TCP addresses.
+ * @param parts Upstream host, port, and scheme for the default port.
+ * @param deadline Absolute readiness deadline shared by the connect attempts.
+ * @return A task yielding a connected descriptor owned by the caller
+ *         or an upstream connection error or timeout.
  */
 runtime::Task<runtime::Expected<int, ProxyError>> Connect(
     const UrlParts& parts, runtime::TimePoint deadline) {
@@ -500,8 +574,9 @@ runtime::Task<runtime::Expected<int, ProxyError>> Connect(
 }
 
 /**
- * @brief Fetches one URL once (no redirects).
- * @return Status + (body on success, location on redirect).
+ * @brief Closes a plain TCP descriptor; a TLS channel owns its descriptor.
+ * @param fd Descriptor to close when it is not managed by a channel.
+ * @param channel Owning TLS channel, or @c nullptr for manual cleanup.
  */
 void CloseFetchFd(int fd, const std::shared_ptr<TlsChannel>& channel) {
   if (!channel) {
@@ -509,6 +584,14 @@ void CloseFetchFd(int fd, const std::shared_ptr<TlsChannel>& channel) {
   }
 }
 
+/**
+ * @brief Issues one upstream GET without following redirects.
+ * @param parts URL fields for the connection and request.
+ * @param max_bytes Maximum body bytes allowed after removing transfer framing.
+ * @param deadline Shared deadline for connection and readiness waits.
+ * @return A task yielding status and Location metadata, plus the body for
+ *         a 2xx response, or an upstream error.
+ */
 runtime::Task<runtime::Expected<FetchResult, ProxyError>> FetchOnce(
     const UrlParts& parts, std::size_t max_bytes, runtime::TimePoint deadline) {
   using Result = runtime::Expected<FetchResult, ProxyError>;
@@ -618,7 +701,7 @@ runtime::Task<runtime::Expected<FetchResult, ProxyError>> FetchOnce(
       if (name == "location") {
         result.location = value;
       } else if (name == "content-length") {
-        // Hyper rejects conflicting duplicates; the first value governs here.
+        // Use the first successfully parsed Content-Length.
         if (!content_length.has_value()) {
           const bool digits = !value.empty() &&
               value.find_first_not_of("0123456789") == std::string::npos;
@@ -789,8 +872,13 @@ runtime::Task<runtime::Expected<FetchResult, ProxyError>> FetchOnce(
   co_return Result::ok(result);
 }
 
+/** @brief Serves a fixed upstream, reusing a fresh body or falling back to stale data. */
 class ProxyPlugin final : public PluginHandler {
  public:
+  /**
+   * @brief Stores the validated settings for a proxy route.
+   * @param config Settings produced by the proxy factory.
+   */
   explicit ProxyPlugin(ProxyConfig config) : config_(std::move(config)) {}
 
   std::string route() const override { return config_.route; }

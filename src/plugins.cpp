@@ -1,4 +1,4 @@
-/** @file plugins.cpp @brief Plugin registry implementation (see plugins.h). */
+/** @file plugins.cpp @brief Plugin registration, config parsing, and exact-route dispatch. */
 
 #include "plugins.h"
 
@@ -12,6 +12,11 @@
 namespace ronfire {
 namespace {
 
+/**
+ * @param value Candidate plugin, instance, or field name.
+ * @return Whether the name is nonempty and uses only ASCII letters, digits,
+ *         underscores, or hyphens.
+ */
 bool ValidIdentifier(const std::string& value) {
   if (value.empty()) {
     return false;
@@ -26,6 +31,10 @@ bool ValidIdentifier(const std::string& value) {
   return true;
 }
 
+/**
+ * @param s Config text to trim.
+ * @return The text without leading or trailing space, tab, or carriage return.
+ */
 std::string TrimAscii(std::string s) {
   std::size_t start = 0;
   while (start < s.size() && (s[start] == ' ' || s[start] == '\t' ||
@@ -40,15 +49,22 @@ std::string TrimAscii(std::string s) {
   return s.substr(start, end - start);
 }
 
+/**
+ * @brief Reports a configuration error with its source line.
+ * @param line One-based line number in the input.
+ * @param message Explanation of the error.
+ * @throws ConfigError Always, with the line number prepended.
+ */
 [[noreturn]] void ThrowLine(std::size_t line, const std::string& message) {
   throw ConfigError("line " + std::to_string(line) + ": " + message);
 }
 
+/** @brief Parsed section with its source line, before factory validation. */
 struct RawSection {
-  std::string plugin;
-  std::string instance;
-  std::size_t line;
-  std::map<std::string, std::string> fields;
+  std::string plugin;                        ///< Registry lookup name.
+  std::string instance;                      ///< Name distinguishing instances of the plugin.
+  std::size_t line;                           ///< One-based line of the section header.
+  std::map<std::string, std::string> fields;  ///< Parsed keys and their trimmed values.
 };
 
 }  // namespace
