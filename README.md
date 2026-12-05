@@ -1,93 +1,131 @@
 # ronfire
 
-ronfire is a C++20 HTTP/1.x origin server for Linux and macOS. It serves static
-files and can expose a fixed HTTP or HTTPS upstream at a local route. It
-listens on a Unix domain socket, so clients can connect directly over the
-socket or through a front end such as Caddy.
+[![CI](https://github.com/ronakpjain/ronfire/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/ronakpjain/ronfire/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/ronakpjain/ronfire)](https://github.com/ronakpjain/ronfire/releases/latest)
 
-## Build and run
+**A Unix socket web server for static sites and fixed upstream routes.**
 
-You'll need CMake 3.20 or later, a C++20 compiler with coroutine support, and
-OpenSSL development headers and libraries. Install GoogleTest to build the
-test suite; the integration smoke test also uses Bash and `curl`.
+ronfire runs on Linux and macOS and is built with C++20. Connect directly
+over the socket for local use, or put a reverse proxy such as Caddy in front
+to serve a site over HTTPS.
+
+[Quick start](#quick-start) · [Configuration](#configuration) ·
+[Deployment](#deployment) · [Development](#development)
+
+## Features
+
+- **Static sites:** directory indexes, extensionless URLs, MIME types, and
+  in-memory file caching.
+- **HTTP:** HTTP/1.0 and HTTP/1.1, `GET` and `HEAD`, persistent connections,
+  and single byte-range responses.
+- **Upstream routes:** a compiled-in plugin for fixed HTTP or HTTPS
+  destinations, with response size limits, TTL caching, and stale fallback.
+
+## Quick start
+
+Build with CMake 3.20 or newer, a C++20 compiler with coroutine support, and
+OpenSSL. GoogleTest is optional; install it to run the test suite.
 
 ```sh
-# Ubuntu
+# Ubuntu 24.04
+sudo apt-get update
 sudo apt-get install build-essential cmake libssl-dev libgtest-dev curl
-
-# macOS (with Xcode Command Line Tools and Homebrew)
-brew install cmake openssl googletest
 ```
 
 ```sh
+# macOS with Xcode Command Line Tools and Homebrew
+brew install cmake openssl googletest
+```
+
+Clone the repository, build ronfire, and start it with the included sample site:
+
+```sh
+git clone https://github.com/ronakpjain/ronfire.git
+cd ronfire
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ./build/ronfire --root ./static
 ```
 
-From another terminal, request the bundled example page:
+In another terminal, request the sample page over the socket:
 
 ```sh
-curl --unix-socket /tmp/ronfire.sock http://localhost/
+curl --fail --unix-socket /tmp/ronfire.sock http://localhost/
 ```
 
-### Command-line options
+For a prebuilt Linux x86-64 binary, see the [latest release](https://github.com/ronakpjain/ronfire/releases/latest).
+
+## Configuration
+
+### Command line
 
 ```text
 ronfire [socket-path] [--root PATH] [--config PATH]
 ```
 
-| Argument | Default | Purpose |
+| Argument | Default | Description |
 | --- | --- | --- |
-| `socket-path` | `/tmp/ronfire.sock` | Unix socket to bind. The parent directory must already exist. ronfire removes any existing entry at this path before binding. |
-| `--root PATH` | `.` | Directory containing the files to serve. |
-| `--config PATH` | `ronfire.conf` in the working directory | Plugin configuration read at startup. The default file is optional; an explicitly supplied file must be readable. |
+| `socket-path` | `/tmp/ronfire.sock` | Socket to bind. Its parent directory must exist. Startup unlinks any existing entry at this path. |
+| `--root PATH` | Current directory | Document root for static files. Use a directory containing only files intended for serving. |
+| `--config PATH` | `./ronfire.conf` | Plugin configuration loaded at startup. The default file is optional; an explicitly supplied file must be readable. |
 
-Both options also accept `--option=PATH`. For fixed-target proxy configuration,
-see the [plugin guide](docs/plugins.md).
+Both named options also accept `--option=PATH`.
 
-## Request and file handling
+### Static files
 
-- ronfire accepts `GET` and `HEAD` over HTTP/1.0 and HTTP/1.1. It rejects
-  requests with `Content-Length` or `Transfer-Encoding`, limits request
-  headers to 16 KiB, and allows 30 seconds to read each complete header block.
-- HTTP/1.1 connections persist by default. HTTP/1.0 requires an explicit
-  `Connection: keep-alive`. `Connection: close` takes priority in either version.
-- `HEAD` returns headers without a body. A valid single byte range on a
-  successful response yields `206 Partial Content`; invalid or unsatisfiable
-  ranges yield `416 Range Not Satisfiable`.
-- The query string is excluded from routing. Exact plugin routes take
-  precedence over static files.
-- Static `/` serves `index.html`; `/guide/` serves `guide/index.html`;
-  `/guide` tries `guide.html` and then `guide/index.html`. A path with an
-  extension addresses the file directly.
-- Static paths are resolved under the document root. Dot-prefixed path
-  components, `app.log`, and the loaded configuration file are excluded.
-  Use a dedicated document root containing only files intended for serving.
-- Successful path lookups are cached for the life of the process. File bodies
-  are cached in memory and refreshed when the file's modification time or size
-  changes. Restart after moving files or changing which file a URL resolves to.
+| Request path | Lookup relative to `--root` |
+| --- | --- |
+| `/` | `index.html` |
+| `/guide/` | `guide/index.html` |
+| `/guide` | `guide.html`, then `guide/index.html` |
+| `/assets/site.css` | `assets/site.css` |
+
+Routing ignores the query string. Static resolution excludes dot-prefixed
+request components, `app.log`, and the configuration file when it resolves
+at startup. File contents refresh when the file's modification time or size
+changes. Successful URL-to-file mappings persist until restart, so restart
+ronfire after moving files or changing which file a URL should resolve to.
+
+### Upstream routes
+
+The `proxy` plugin maps an exact local path to a configured upstream URL
+and takes precedence over static files. ronfire fetches the fixed URL
+without forwarding the client's path, query, or headers. For HTTPS
+upstreams, OpenSSL verifies the certificate chain; ronfire does not verify
+the certificate's hostname. See the
+[plugin guide](docs/plugins.md#configure-the-proxy) for a runnable config,
+all supported fields, and cache and redirect behavior.
+
+### HTTP limits
+
+Requests are limited to 16 KiB of headers, with 30 seconds to read each
+header block. Request bodies are unsupported: `Content-Length` and
+`Transfer-Encoding` are rejected. HTTP/1.1 connections persist by default;
+HTTP/1.0 requires `Connection: keep-alive`. `Connection: close` takes
+priority in either version. A valid single range on a `200 OK` response yields
+`206 Partial Content`. Invalid or unsatisfiable ranges yield
+`416 Range Not Satisfiable`. `HEAD` returns headers without the body.
 
 ## Deployment
 
 ### Caddy
 
-With ronfire running on `/tmp/ronfire.sock`, start Caddy using the checked-in
-[Caddyfile](Caddyfile):
+With ronfire running on `/tmp/ronfire.sock`, start Caddy using the included
+[Caddyfile](Caddyfile).
 
 ```sh
 caddy run --config Caddyfile
 ```
 
-The example serves `https://localhost` using Caddy's local CA. The client
-must trust that CA, and the Caddy process must have permission to connect to
-the Unix socket. For a different socket path, update the `reverse_proxy`
-target to match (`unix//absolute/path/to/ronfire.sock`).
+Open `https://localhost` from a client that trusts Caddy's local CA. The
+Caddy process needs permission to connect to the socket. If you change the
+socket path, update Caddy's `reverse_proxy` address to match:
+`unix//absolute/path/to/ronfire.sock`.
 
 ### Docker
 
-Build the binary-only image and share its Unix socket with a host client or
-reverse proxy. Run from the repository root:
+On Linux with Docker Engine, build the image and bind-mount a directory for
+the Unix socket. Run these commands from the repository root:
 
 ```sh
 socket_dir=$(mktemp -d /tmp/ronfire-docker.XXXXXX)
@@ -107,30 +145,28 @@ rm -f "$socket_dir/ronfire.sock"
 rmdir "$socket_dir"
 ```
 
-Unix socket sharing with a host client requires a Docker setup that supports
-Unix sockets across bind mounts, such as Docker Engine on Linux. To enable
-plugins, mount the config file read-only and pass its container path with
-`--config`.
+To load plugins in the container, mount the config file read-only and pass
+its container path with `--config`.
 
 ## Development
+
+After building with GoogleTest available, run CTest from the repository
+root. The smoke test also requires Bash and `curl`.
 
 ```sh
 ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
-CTest discovers individual GoogleTest cases and runs an end-to-end Unix
-socket smoke test. If GoogleTest is missing, CMake reports that tests are
-disabled. Pass `-DBUILD_TESTING=OFF` when configuring a binary-only build;
-you can still run `sh tests/smoke.sh ./build/ronfire` directly.
+Configure with `-DBUILD_TESTING=OFF` for a binary-only build. You can still
+run `sh tests/smoke.sh ./build/ronfire` directly.
 
-| Path | Responsibility |
-| --- | --- |
-| [`src/main.cpp`](src/main.cpp), [`src/server.cpp`](src/server.cpp) | Process startup, connection handling, and request dispatch |
-| [`src/cli.cpp`](src/cli.cpp), [`src/transport.cpp`](src/transport.cpp) | Command-line parsing and Unix socket I/O |
-| [`src/http.cpp`](src/http.cpp), [`src/static_files.cpp`](src/static_files.cpp) | HTTP parsing and response finalization, static path resolution and caching |
-| [`src/runtime/`](src/runtime/) | Single-threaded `poll()` event loop and coroutine I/O; DNS and file reads are synchronous |
-| [`src/plugins.cpp`](src/plugins.cpp), [`src/plugins/proxy.cpp`](src/plugins/proxy.cpp) | Plugin registration, configuration, and upstream requests |
-| [`tests/`](tests/) | Unit and integration coverage, smoke test, and local benchmark scripts |
+[`src/server.cpp`](src/server.cpp) wires the request loop to
+[`src/http.cpp`](src/http.cpp), [`src/static_files.cpp`](src/static_files.cpp),
+and the [plugin registry](src/plugins.cpp). The
+[runtime](src/runtime/) uses a single-threaded `poll()` loop; file reads and
+DNS resolution are synchronous. See [`tests/`](tests/) for test and benchmark
+code, and the [plugin guide](docs/plugins.md#add-a-compiled-in-plugin) for
+extension points.
 
-Use `type(scope): describe the change` for commit subjects, such as
-`fix(proxy): handle upstream timeouts`.
+Use `type(scope): describe the change` for commit subjects, for example
+`docs(readme): clarify socket setup`.
