@@ -163,10 +163,10 @@ run `sh tests/smoke.sh ./build/ronfire` directly.
 [`src/server.cpp`](src/server.cpp) wires the request loop to
 [`src/http.cpp`](src/http.cpp), [`src/static_files.cpp`](src/static_files.cpp),
 and the [plugin registry](src/plugins.cpp). The
-[runtime](src/runtime/) uses a single-threaded `poll()` loop; file reads and
-DNS resolution are synchronous. See [`tests/`](tests/) for test and benchmark
-code, and the [plugin guide](docs/plugins.md#add-a-compiled-in-plugin) for
-extension points.
+[coroutine runtime](docs/runtime.md) uses a single-threaded `poll()` loop;
+the runtime guide explains scheduling, I/O, and task ownership. See
+[`tests/`](tests/) for test and benchmark code, and the
+[plugin guide](docs/plugins.md#add-a-compiled-in-plugin) for extension points.
 
 Use `type(scope): describe the change` for commit subjects, for example
 `docs(readme): clarify socket setup`.

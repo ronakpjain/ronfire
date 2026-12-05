@@ -1,0 +1,154 @@
+# Coroutine runtime
+
+ronfire runs its server on a custom, **single-threaded C++20 coroutine runtime**
+in [`src/runtime/`](../src/runtime/). The main thread runs a POSIX `poll()` event
+loop that multiplexes socket I/O and timers. Each connection has its own
+coroutine, and several connections can make progress on the same thread as
+their sockets become ready. There is no thread per connection or worker pool.
+
+## From process startup to a response
+
+1. [`main()`](../src/main.cpp) calls `block_on(run(args))`. `block_on` installs
+   an `EventLoop` on the calling thread and starts the main server task.
+2. The server task binds its Unix socket and awaits `accept_once()`. If the
+   listener has no queued connection, the task suspends until the listener
+   becomes readable.
+3. For each accepted socket, the server calls `EventLoop::spawn()` with a
+   connection task. `spawn()` starts it immediately on the same thread. When
+   the task suspends or finishes, the accept loop can continue.
+4. The connection task reads one request, dispatches it to a plugin or the
+   static file handler, and sends the response. Requests on a persistent
+   connection are handled in order. While a socket operation waits for
+   readiness, the event loop can resume the listener or other connections.
+
+The accept and connection loops are in [`src/server.cpp`](../src/server.cpp).
+[`src/transport.cpp`](../src/transport.cpp) implements Unix socket I/O,
+including vectored response writes using `writev()`. The
+[proxy plugin](../src/plugins/proxy.cpp) uses the same runtime for upstream
+TCP connections and for OpenSSL operations waiting on a socket.
+
+## Tasks and ownership
+
+[`Task<T>`](../src/runtime/task.h) owns a coroutine frame and is move-only.
+Calling a function that returns a task creates the frame but does not run the
+function body. A task starts when it is awaited, spawned, or passed to
+`block_on()`.
+
+| Operation | Behavior |
+| --- | --- |
+| `co_await task` | Starts a fresh child task. When it finishes, it resumes the parent with the value or rethrows the child's exception. |
+| `EventLoop::current()->spawn(task)` | Transfers a `Task<void>` to the loop and starts it immediately. The loop destroys completed detached frames and logs uncaught exceptions from them. |
+| `block_on(task)` | Runs a fresh top-level task on the calling thread and returns its result. It rethrows an uncaught exception from that task. |
+
+Use `co_await` when the caller needs the task's result or depends on it
+finishing. `spawn()` provides no join handle. When the top-level task
+finishes, `block_on()` exits and any remaining detached frames are destroyed;
+the loop does not wait for them to finish. Call `block_on()` from synchronous
+code, outside an existing event loop.
+
+## How readiness and timers work
+
+The [I/O helpers](../src/runtime/io.cpp) try the system call before asking the
+loop to wait. If the call succeeds immediately, there is no poll cycle for
+that operation. `read_once()` may return a short read or zero at EOF.
+`write_all()` keeps track of partial writes and retries until all bytes have
+been sent or an error occurs.
+
+When a call would block, `ReadyAwaitable` registers the descriptor, event
+mask, optional deadline, and suspended coroutine with the current loop.
+The [event loop](../src/runtime/loop.cpp) builds the `poll()` descriptor set,
+chooses a timeout from the nearest deadline, and resumes waiters whose
+descriptors are ready or whose deadlines have expired. It also wakes socket
+waiters for hangups and errors so the next system call can report the
+outcome. A descriptor event takes precedence when the same poll cycle also
+observes an expired deadline for that waiter.
+
+The runtime uses `std::chrono::steady_clock` for deadlines. To give a sequence
+of reads a shared wait budget, pass the same absolute `TimePoint` to each
+read. `read_once()` and `write_all()` return an `IoError` with `timed_out`
+set when the readiness wait expires, or a POSIX error code when the system
+call fails. `runtime::sleep()` registers a timer without a descriptor and
+suspends the current task without blocking the thread.
+
+## Example: a timer and a socket wait
+
+The writer waits 20 ms before sending a byte. While it waits, the reader
+suspends on the socket. The timer wakes the writer, and the resulting
+readable event wakes the reader. Both tasks run on the same thread.
+
+```cpp
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <iostream>
+
+#include "runtime/io.h"
+
+namespace rt = ronfire::runtime;
+using namespace std::chrono_literals;
+
+rt::Task<void> WriteLater(int fd) {
+  co_await rt::sleep(20ms);
+  const char byte = 'x';
+  auto sent = co_await rt::write_all(fd, &byte, 1, rt::Clock::now() + 2s);
+  if (!sent.has_value()) {
+    std::cerr << "write failed\n";
+  }
+}
+
+rt::Task<bool> ReadFromPeer(int reader, int writer) {
+  rt::EventLoop::current()->spawn(WriteLater(writer));
+  char byte = '\0';
+  auto read = co_await rt::read_once(reader, &byte, 1, rt::Clock::now() + 2s);
+  if (!read.has_value()) {
+    std::cerr << (read.error().timed_out ? "read timed out\n" : "read failed\n");
+    co_return false;
+  }
+  co_return read.value() == 1 && byte == 'x';
+}
+
+int main() {
+  int sockets[2];
+  if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) {
+    return 1;
+  }
+  rt::set_nonblocking(sockets[0]);
+  rt::set_nonblocking(sockets[1]);
+  const bool received = rt::block_on(ReadFromPeer(sockets[0], sockets[1]));
+  ::close(sockets[0]);
+  ::close(sockets[1]);
+  if (received) {
+    std::cout << "Received x\n";
+  }
+  return received ? 0 : 1;
+}
+```
+
+Save the example as `runtime_demo.cpp`. From the repository root, compile it
+with the two runtime implementation files and run it:
+
+```sh
+c++ -std=c++20 -Isrc runtime_demo.cpp \
+  src/runtime/io.cpp src/runtime/loop.cpp -o runtime_demo
+./runtime_demo
+```
+
+## Constraints when extending the runtime
+
+- **Keep the event-loop thread available.** Scheduling is cooperative: a
+  coroutine that does lengthy computation or blocking I/O delays all other
+  tasks. Static file access and upstream DNS resolution currently run
+  synchronously. Deadlines govern readiness waits; they cannot interrupt
+  synchronous work.
+- **Register one readiness wait per descriptor.** The loop associates each
+  ready descriptor with one waiter. Keep borrowed descriptors and buffers
+  alive until the operation completes.
+- **Keep suspended frames alive.** A wait registration holds a coroutine
+  handle but does not own the frame. The runtime provides no general-purpose
+  task cancellation API; destroying a task yourself does not unregister
+  its pending wait.
+
+[`tests/test_runtime.cpp`](../tests/test_runtime.cpp) covers nested tasks,
+exception propagation, detached tasks, large transfers, deadlines, and
+timer-only waits.
