@@ -1,6 +1,4 @@
-/** @file io.cpp @brief Implementation. */
-
-// IO helper implementations. See io.h for semantics.
+/** @file io.cpp @brief Retry loops for non-blocking descriptor I/O and timers. */
 
 #include "runtime/io.h"
 

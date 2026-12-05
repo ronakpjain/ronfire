@@ -1,4 +1,4 @@
-/** @file loop.h @brief Single-threaded poll(2) event loop. */
+/** @file loop.h @brief Single-threaded event loop driven by @c poll. */
 
 #pragma once
 
@@ -16,17 +16,22 @@
 
 namespace ronfire::runtime {
 
-/** @brief Steady clock / time point for deadlines. */
+/** @brief Monotonic clock for I/O deadlines and timers. */
 using Clock = std::chrono::steady_clock;
+/** @brief Absolute deadline on the event loop's monotonic clock. */
 using TimePoint = Clock::time_point;
 
-/** @brief Shared waiter state (deadline flag) between loop and awaitable. */
+/** @brief Result shared by the event loop and a suspended awaitable. */
 struct WaiterState {
-  bool timed_out = false;
+  bool timed_out = false; ///< Set before resuming a waiter whose deadline expired.
 };
 
 /**
- * @brief Single-threaded poll event loop owning detached tasks and waiters.
+ * @brief Resumes coroutines on descriptor events and timer expiry.
+ *
+ * The loop and its tasks run on one thread. Each descriptor can have one
+ * active readiness waiter. The loop owns detached tasks until they finish
+ * or until it is destroyed; wait registrations do not own their descriptors.
  */
 class EventLoop {
  public:
@@ -34,23 +39,41 @@ class EventLoop {
   EventLoop(const EventLoop&) = delete;
   EventLoop& operator=(const EventLoop&) = delete;
 
-  /** @brief Runs a coroutine to completion, owning its frame. */
-  /** @param task Coroutine to run. */
-
+  /**
+   * @brief Takes ownership of a detached task and resumes it immediately.
+   * @param task Valid, unstarted coroutine to run. Failure is logged when the
+   *             loop reaps the task rather than propagated to the caller.
+   */
   void spawn(Task<void> task);
 
-  /** @brief Registers a waiter for a suspended coroutine. */
+  /**
+   * @brief Registers one suspension with the event loop.
+   * @param fd Descriptor to watch, or a negative value for a timer only.
+   * @param events Poll event mask, ignored for a timer-only wait.
+   * @param handle Suspended coroutine to resume; it must remain alive.
+   * @param deadline Absolute expiry time, or @c nullopt for a descriptor wait
+   *                 with no time limit.
+   * @param state Wait result to update before resuming the coroutine.
+   */
   void add_waiter(int fd, short events, std::coroutine_handle<> handle,
                   std::optional<TimePoint> deadline,
                   std::shared_ptr<WaiterState> state);
 
-  /** @brief Runs until *done is true. @param done Caller-owned flag. */
+  /**
+   * @brief Drives pending waits until the caller's completion flag becomes true.
+   * @param done Live flag updated by a coroutine running on this thread.
+   * @throws std::runtime_error If no waiters remain before completion.
+   * @throws std::system_error If polling fails other than by interruption.
+   */
   void run_until(bool* done);
 
-  /** @brief Returns the thread-local current loop, or nullptr. */
+  /** @return The current thread's event loop, or @c nullptr if none is installed. */
   static EventLoop* current() noexcept;
 
-  /** @brief Installs or clears the current loop. */
+  /**
+   * @brief Sets the loop used by awaitables on the calling thread.
+   * @param loop Borrowed loop pointer, or @c nullptr to clear it.
+   */
   static void set_current(EventLoop* loop) noexcept;
 
  private:
@@ -68,14 +91,26 @@ class EventLoop {
   std::vector<Waiter> waiters_;
   std::vector<std::unique_ptr<Task<void>>> detached_;
   std::vector<std::coroutine_handle<>> finished_;
-  // Reused loop buffers (pollfd set + settled/pending waiters); cleared
-  // every iteration so no per-cycle heap allocation happens.
+  // Reuse storage for poll descriptors and the next batch of waiters.
   std::vector<struct pollfd> pollfds_;
   std::vector<Waiter> settled_;
   std::vector<Waiter> pending_;
 };
 
-/** @brief Runs the main task to completion, returning its value. */
+/**
+ * @brief Drives an unstarted coroutine to completion on a new event loop.
+ *
+ * Uses the calling thread and clears its current loop on exit. Detached
+ * tasks only run while the main task is active.
+ *
+ * @tparam T Task result type, or @c void.
+ * @param task Main task whose frame is transferred into this call.
+ * @return The main task's value, if any.
+ * @pre No event loop is active on this thread.
+ * @throws std::runtime_error If the loop runs out of waiters before completion.
+ * @throws std::system_error If polling fails other than by interruption.
+ * @note Exceptions captured by the main task are rethrown.
+ */
 template <typename T>
 T block_on(Task<T> task) {
   EventLoop loop;

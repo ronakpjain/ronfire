@@ -1,6 +1,4 @@
-/** @file loop.cpp @brief Implementation. */
-
-// Poll-based event loop implementation. See loop.h for the design.
+/** @file loop.cpp @brief Polling, deadline dispatch, and detached task cleanup. */
 
 #include "runtime/loop.h"
 
@@ -18,6 +16,7 @@
 namespace ronfire::runtime {
 namespace {
 
+/** @brief Loop used by awaitables on this thread, if one is installed. */
 thread_local EventLoop* g_current = nullptr;
 
 }  // namespace
