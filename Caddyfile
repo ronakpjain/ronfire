@@ -1,4 +1,4 @@
 localhost {
-    reverse_proxy unix//tmp/ronfire.sock
-    tls internal
+	reverse_proxy unix//tmp/ronfire.sock
+	tls internal
 }
