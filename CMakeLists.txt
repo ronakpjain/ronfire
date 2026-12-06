@@ -17,6 +17,7 @@ find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS SSL Crypto)
 
 add_library(ronfire_lib STATIC
+  src/acme/challenges.cpp
   src/acme/crypto.cpp
   src/auth.cpp
   src/cli.cpp
@@ -47,6 +48,7 @@ if(BUILD_TESTING)
   find_package(GTest QUIET)
   if(GTest_FOUND)
     add_executable(ronfire_tests
+      tests/test_acme_challenges.cpp
       tests/test_acme_crypto.cpp
       tests/test_runtime.cpp
       tests/test_cli.cpp
