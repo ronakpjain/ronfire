@@ -258,6 +258,34 @@ Task<void> RunServer(int fd, ronfire::RouteConfig* routes,
 }
 
 /**
+ * @brief Reads and decodes one stream's response until END_STREAM.
+ * @param client Frame reader for the connection.
+ * @param stream Stream identifier to collect.
+ * @param decoder Connection HPACK decoder shared across responses.
+ * @param[out] state Decoded headers and body.
+ * @return A task yielding false on EOF, decode failure, or timeout.
+ */
+Task<bool> ReadResponse(H2Client& client, std::uint32_t stream,
+                        ronfire::HpackDecoder& decoder,
+                        ResponseState& state) {
+  bool decode_error = false;
+  while (!state.ended) {
+    Frame frame;
+    if (!co_await client.ReadFrame(frame)) {
+      co_return false;
+    }
+    if (frame.stream != stream) {
+      continue;
+    }
+    if (frame.type != 0 && frame.type != 1 && frame.type != 9) {
+      continue;
+    }
+    ApplyFrame(state, frame, decoder, decode_error);
+  }
+  co_return !decode_error;
+}
+
+/**
  * @brief Polls until a detached server coroutine reports completion.
  * @param done Live completion flag on the event-loop thread.
  * @return A task that finishes after the server closes or the timeout expires.
@@ -351,6 +379,60 @@ TEST(Http2, MultiplexedRequests) {
         responses[5].body == "<h1>";
     co_return !decode_error && ended == 3 && stopped && root_ok && page_ok &&
               range_ok;
+  };
+  EXPECT_TRUE(block_on(scenario()));
+  fs::remove_all(base, ec);
+}
+
+/**
+ * @brief Serves consecutive requests separated by full response completion.
+ *
+ * This leaves no pending inbound bytes or output when the next HEADERS frame
+ * arrives, so the connection owner must wake from the handler-completion pipe
+ * rather than relying on socket readability.
+ */
+TEST(Http2, RequestAfterIdleResponse) {
+  namespace fs = std::filesystem;
+  const fs::path base = fs::temp_directory_path() /
+                        ("ronfire-h2-idle-" + std::to_string(::getpid()));
+  std::error_code ec;
+  fs::remove_all(base, ec);
+  fs::create_directories(base);
+  WriteFile(base / "index.html", "<h1>idle</h1>");
+  auto root_result = ronfire::DocumentRoot::make(base.string(), std::nullopt);
+  ASSERT_TRUE(root_result.has_value()) << root_result.error();
+  const auto& root = root_result.value();
+  ronfire::RouteConfig routes;
+  ronfire::TtlCache cache;
+  const ronfire::AsyncLogger logger;
+
+  SocketPair pair;
+  const int server_fd = pair.release_first();
+  const int client_fd = pair.second();
+  bool server_done = false;
+
+  auto scenario = [&]() -> Task<bool> {
+    EventLoop::current()->spawn(
+        RunServer(server_fd, &routes, &root, &cache, &logger, &server_done));
+    H2Client client(client_fd);
+    if (!co_await client.Start()) co_return false;
+    ronfire::HpackDecoder decoder;
+    const ronfire::HpackHeaders request = {
+        {":method", "GET"}, {":scheme", "https"}, {":authority", "localhost"},
+        {":path", "/"}};
+    for (std::uint32_t stream : {1u, 3u, 5u}) {
+      if (!co_await client.SendRequest(stream, request, true)) {
+        co_return false;
+      }
+      ResponseState state;
+      if (!co_await ReadResponse(client, stream, decoder, state) ||
+          HeaderValue(state.headers, ":status") != "200" ||
+          state.body != "<h1>idle</h1>") {
+        co_return false;
+      }
+    }
+    ::shutdown(client_fd, SHUT_WR);
+    co_return co_await WaitForServer(&server_done);
   };
   EXPECT_TRUE(block_on(scenario()));
   fs::remove_all(base, ec);

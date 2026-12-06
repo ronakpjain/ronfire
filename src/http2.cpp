@@ -236,8 +236,12 @@ struct Completion {
  */
 class CompletionQueue {
  public:
-  /** @param notify_fd Non-blocking write end of the notification pipe. */
-  explicit CompletionQueue(int notify_fd) : notify_fd_(notify_fd) {}
+  /**
+   * @param read_fd Non-blocking read end watched by the connection owner.
+   * @param write_fd Non-blocking write end used by handler tasks.
+   */
+  CompletionQueue(int read_fd, int write_fd)
+      : read_fd_(read_fd), write_fd_(write_fd) {}
 
   /**
    * @param stream_id Source stream.
@@ -250,7 +254,7 @@ class CompletionQueue {
     items_.push_back(Completion{stream_id, std::move(response)});
     const char byte = 1;
     for (;;) {
-      const ssize_t written = ::write(notify_fd_, &byte, 1);
+      const ssize_t written = ::write(write_fd_, &byte, 1);
       if (written >= 0 || errno != EINTR) {
         break;
       }
@@ -264,13 +268,14 @@ class CompletionQueue {
   }
 
   /** @return The notification pipe's read descriptor. */
-  int notify_fd() const noexcept { return notify_fd_; }
+  int notify_read_fd() const noexcept { return read_fd_; }
 
   /** @return Pending completions in handler completion order. */
   std::deque<Completion>& items() noexcept { return items_; }
 
  private:
-  int notify_fd_ = -1;
+  int read_fd_ = -1;
+  int write_fd_ = -1;
   bool open_ = true;
   std::deque<Completion> items_;
 };
@@ -328,7 +333,7 @@ class Http2Connection {
                           RouteConfig& routes,
                           const DocumentRoot& document_root, TtlCache& cache) {
     completions_ = std::move(completions);
-    notify_fd_ = completions_->notify_fd();
+    notify_fd_ = completions_->notify_read_fd();
     routes_ = &routes;
     document_root_ = &document_root;
     cache_ = &cache;
@@ -363,6 +368,17 @@ class Http2Connection {
       // producing any other output, so pump again before waiting.
       PumpData();
       if (!out_.empty() || fatal_ || close_after_flush_) {
+        continue;
+      }
+      // One TCP read can deliver several TLS records. SSL_read may return one
+      // record's plaintext while leaving later records decrypted in OpenSSL's
+      // buffer, and the kernel descriptor is then not readable. Drain that
+      // buffered plaintext before polling or a client burst can stall the
+      // entire connection.
+      if (ssl_ != nullptr && SSL_has_pending(ssl_) != 0) {
+        if (!co_await FillInput()) {
+          close_after_flush_ = true;
+        }
         continue;
       }
       runtime::ReadyAnyAwaitable wait;
@@ -1078,7 +1094,7 @@ runtime::Task<void> serve_http2(int fd, SSL* ssl, RouteConfig& routes,
   }
   runtime::set_nonblocking(notify[0]);
   runtime::set_nonblocking(notify[1]);
-  auto completions = std::make_shared<CompletionQueue>(notify[1]);
+  auto completions = std::make_shared<CompletionQueue>(notify[0], notify[1]);
   Http2Connection connection(fd, ssl, logger);
   co_await connection.Run(completions, routes, document_root, cache);
   completions->close();
