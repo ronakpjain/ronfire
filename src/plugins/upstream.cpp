@@ -7,6 +7,7 @@
 #include <netinet/in.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -256,6 +257,8 @@ OpenTlsChannel(int fd, const Url& url, runtime::TimePoint deadline) {
         MakeError(Error::Kind::Tls, "TLS session setup failed"));
   }
   SSL_set_fd(channel->ssl, fd);
+  X509_VERIFY_PARAM_set_hostflags(SSL_get0_param(channel->ssl),
+                                  X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
   in_addr ipv4{};
   in6_addr ipv6{};
   const bool is_ip = ::inet_pton(AF_INET, url.host.c_str(), &ipv4) == 1 ||
