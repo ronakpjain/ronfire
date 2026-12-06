@@ -5,9 +5,40 @@
 #include <string>
 #include <vector>
 
+#include "plugins.h"
+#include "redirect.h"
 #include "runtime/task.h"
+#include "static_files.h"
+#include "transport.h"
+
+struct ssl_st;
 
 namespace ronfire {
+
+/**
+ * @brief Serves one accepted HTTP/1.x connection until it closes.
+ *
+ * Reads requests in order, applies the shared handler, sends ordinary
+ * responses, and handles a validated protocol upgrade by sending the 101 and
+ * relaying bytes until both sides close or the route idle timeout expires.
+ * The function owns @p fd and closes it before returning; it never frees
+ * @p ssl.
+ *
+ * @param fd Accepted non-blocking descriptor.
+ * @param ssl Established TLS session, or @c nullptr for plain transport.
+ * @param routes Plugin route table.
+ * @param document_root Shared document root.
+ * @param cache Shared plugin cache.
+ * @param redirect Plaintext-to-HTTPS policy, or @c nullptr to serve normally.
+ * @param logger Logger for read, write, and relay failures.
+ * @return A task that finishes after the connection closes.
+ */
+runtime::Task<void> serve_http1(int fd, struct ssl_st* ssl,
+                                RouteConfig& routes,
+                                const DocumentRoot& document_root,
+                                TtlCache& cache,
+                                const RedirectPolicy* redirect,
+                                const AsyncLogger& logger);
 
 /**
  * @brief Starts the server and dispatches accepted Unix socket connections.

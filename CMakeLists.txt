@@ -72,6 +72,7 @@ if(BUILD_TESTING)
       tests/test_transport.cpp
       tests/test_tunnel.cpp
       tests/test_websocket.cpp
+      tests/test_websocket_proxy.cpp
       tests/test_plugins.cpp
       tests/test_proxy.cpp
       tests/test_reverse_proxy.cpp

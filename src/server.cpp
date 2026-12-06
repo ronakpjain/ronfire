@@ -23,6 +23,7 @@
 #include "static_files.h"
 #include "tls.h"
 #include "transport.h"
+#include "tunnel.h"
 
 namespace ronfire {
 namespace {
@@ -239,8 +240,43 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
       }
     }
 
-    HttpResponse response =
-        co_await handle_request(parsed, routes, document_root, cache);
+    PluginDispatchResult result = co_await handle_request_result(
+        parsed, routes, document_root, cache);
+    if (result.upgrade.has_value()) {
+      UpgradeHandoff& handoff = *result.upgrade;
+      // Bytes buffered after the request head may already be WebSocket frames.
+      if (!reader.buffered().empty()) {
+        handoff.client_initial_bytes =
+            reader.buffered() + std::move(handoff.client_initial_bytes);
+      }
+      auto sent = ssl != nullptr
+                      ? co_await tls_write_all(
+                            ssl, fd, handoff.response_head.data(),
+                            handoff.response_head.size(), std::nullopt)
+                      : co_await runtime::write_all(
+                            fd, handoff.response_head.data(),
+                            handoff.response_head.size(), std::nullopt);
+      if (!sent.has_value()) {
+        break;
+      }
+      tunnel::RelayOptions options;
+      options.client = tunnel::Endpoint{fd, ssl};
+      options.upstream =
+          tunnel::Endpoint{handoff.upstream_fd, handoff.upstream_ssl};
+      options.client_initial_bytes =
+          std::move(handoff.client_initial_bytes);
+      options.upstream_initial_bytes =
+          std::move(handoff.upstream_initial_bytes);
+      options.idle_timeout = handoff.idle_timeout;
+      const tunnel::RelayResult relay =
+          co_await tunnel::Relay(std::move(options));
+      if (relay.status == tunnel::RelayStatus::Error) {
+        logger.log("WebSocket relay failed: " + std::to_string(relay.error));
+      }
+      // An upgraded connection is never reused for another HTTP request.
+      break;
+    }
+    HttpResponse response = std::move(result.response);
     if (response.force_close) {
       keep_alive = false;
     }
@@ -346,6 +382,16 @@ runtime::Task<void> AcceptLoop(int listener, const TlsContextStore* tls,
 }
 
 }  // namespace
+
+runtime::Task<void> serve_http1(int fd, struct ssl_st* ssl,
+                                RouteConfig& routes,
+                                const DocumentRoot& document_root,
+                                TtlCache& cache,
+                                const RedirectPolicy* redirect,
+                                const AsyncLogger& logger) {
+  co_await HandleConnection(fd, ssl, routes, document_root, cache, redirect,
+                            logger);
+}
 
 runtime::Task<void> run(std::vector<std::string> args) {
   auto parsed = parse_args(args);

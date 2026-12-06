@@ -414,9 +414,8 @@ std::optional<std::shared_ptr<PluginHandler>> RouteConfig::match_for(
   return std::nullopt;
 }
 
-runtime::Task<std::optional<HttpResponse>> dispatch_request(RouteConfig& routes,
-                                                            const HttpRequest& request,
-                                                            TtlCache& cache) {
+runtime::Task<std::optional<PluginDispatchResult>> dispatch_request_result(
+    RouteConfig& routes, const HttpRequest& request, TtlCache& cache) {
   auto handler = routes.match_for(request.path, request.authority);
   if (!handler.has_value()) {
     co_return std::nullopt;
@@ -431,11 +430,22 @@ runtime::Task<std::optional<HttpResponse>> dispatch_request(RouteConfig& routes,
   plugin_request.range = request.range;
   plugin_request.body = request.body;
   plugin_request.body_framed = request.framing.present;
-  HttpResponse response = co_await (*handler)->dispatch(plugin_request, cache);
-  if ((*handler)->response_is_final()) {
-    co_return std::optional<HttpResponse>(std::move(response));
+  PluginDispatchResult result =
+      co_await (*handler)->dispatch_result(plugin_request, cache);
+  if (result.upgrade.has_value() || (*handler)->response_is_final()) {
+    co_return std::optional<PluginDispatchResult>(std::move(result));
   }
-  co_return std::optional<HttpResponse>(finalize_response(std::move(response), request));
+  result.response = finalize_response(std::move(result.response), request);
+  co_return std::optional<PluginDispatchResult>(std::move(result));
+}
+
+runtime::Task<std::optional<HttpResponse>> dispatch_request(
+    RouteConfig& routes, const HttpRequest& request, TtlCache& cache) {
+  auto result = co_await dispatch_request_result(routes, request, cache);
+  if (!result.has_value() || result->upgrade.has_value()) {
+    co_return std::nullopt;
+  }
+  co_return std::optional<HttpResponse>(std::move(result->response));
 }
 
 }  // namespace ronfire

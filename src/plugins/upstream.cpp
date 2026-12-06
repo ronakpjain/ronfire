@@ -722,7 +722,7 @@ struct Reader {
 };
 
 /** @brief Parsed upstream status line and header fields. */
-struct ResponseHead {
+struct ParsedHead {
   int status = 0; ///< Three-digit status code.
   std::string reason; ///< Reason phrase, possibly empty.
   std::vector<std::pair<std::string, std::string>> headers; ///< Wire order.
@@ -733,8 +733,8 @@ struct ResponseHead {
  * @param head Wire bytes without the terminating CRLFCRLF.
  * @return Parsed fields, or a framing error.
  */
-runtime::Expected<ResponseHead, Error> ParseResponseHead(const std::string& head) {
-  using Result = runtime::Expected<ResponseHead, Error>;
+runtime::Expected<ParsedHead, Error> ParseResponseHead(const std::string& head) {
+  using Result = runtime::Expected<ParsedHead, Error>;
   const std::size_t line_end = head.find("\r\n");
   const std::string status_line =
       head.substr(0, line_end == std::string::npos ? head.size() : line_end);
@@ -760,7 +760,7 @@ runtime::Expected<ResponseHead, Error> ParseResponseHead(const std::string& head
     return Result::fail(
         MakeError(Error::Kind::Protocol, "malformed upstream status line"));
   }
-  ResponseHead result;
+  ParsedHead result;
   result.status = static_cast<int>(code);
   if (status_line.size() > first_space + 5) {
     result.reason = status_line.substr(first_space + 5);
@@ -809,7 +809,212 @@ runtime::Expected<ResponseHead, Error> ParseResponseHead(const std::string& head
   return Result::ok(std::move(result));
 }
 
+/**
+ * @brief Reads the body of an already parsed ordinary response.
+ *
+ * Header framing is validated before any body bytes are consumed. The caller
+ * owns the descriptor and decides when to close it.
+ *
+ * @param reader Reader positioned after the response head.
+ * @param request Request limits and method.
+ * @param[in,out] response Head fields already populated; body is appended.
+ * @return A task yielding success or a framing, size, I/O, or timeout error.
+ */
+runtime::Task<runtime::Expected<bool, Error>> ReadResponseBody(
+    Reader& reader, const Request& request, Response& response) {
+  using Result = runtime::Expected<bool, Error>;
+  const bool no_body = EqIgnoreCase(request.method, "HEAD") ||
+                       response.status == 204 || response.status == 304;
+  std::optional<std::uint64_t> content_length;
+  bool transfer_encoding = false;
+  bool chunked = false;
+  for (const auto& [name, value] : response.headers) {
+    if (EqIgnoreCase(name, "transfer-encoding")) {
+      transfer_encoding = true;
+      std::size_t at = 0;
+      for (;;) {
+        const std::size_t comma = value.find(',', at);
+        const std::string coding = Trim(value.substr(
+            at, comma == std::string::npos ? std::string::npos : comma - at));
+        if (coding.empty() || !EqIgnoreCase(coding, "chunked")) {
+          co_return Result::fail(MakeError(
+              Error::Kind::Protocol,
+              "unsupported upstream transfer-encoding"));
+        }
+        if (chunked) {
+          co_return Result::fail(MakeError(
+              Error::Kind::Protocol,
+              "multiple upstream transfer codings are not supported"));
+        }
+        chunked = true;
+        if (comma == std::string::npos) {
+          break;
+        }
+        at = comma + 1;
+      }
+    } else if (EqIgnoreCase(name, "content-length")) {
+      std::uint64_t parsed = 0;
+      if (!ParseU64(Trim(value), parsed)) {
+        co_return Result::fail(MakeError(
+            Error::Kind::Protocol, "invalid upstream Content-Length"));
+      }
+      if (content_length.has_value() && *content_length != parsed) {
+        co_return Result::fail(MakeError(
+            Error::Kind::Protocol, "ambiguous upstream Content-Length"));
+      }
+      content_length = parsed;
+    }
+  }
+  if (transfer_encoding && content_length.has_value()) {
+    co_return Result::fail(MakeError(
+        Error::Kind::Protocol,
+        "upstream response has both transfer-encoding and content-length"));
+  }
+  if (!no_body) {
+    if (chunked) {
+      auto got = co_await reader.read_chunked(response.body,
+                                              request.max_response_bytes);
+      if (!got.has_value()) {
+        co_return Result::fail(got.error());
+      }
+    } else if (transfer_encoding) {
+      co_return Result::fail(MakeError(
+          Error::Kind::Protocol, "upstream transfer-encoding is not supported"));
+    } else if (content_length.has_value()) {
+      auto got =
+          co_await reader.read_exact(*content_length, response.body,
+                                     request.max_response_bytes);
+      if (!got.has_value()) {
+        co_return Result::fail(got.error());
+      }
+    } else {
+      auto got = co_await reader.read_to_eof(response.body,
+                                             request.max_response_bytes);
+      if (!got.has_value()) {
+        co_return Result::fail(got.error());
+      }
+    }
+  } else if (chunked) {
+    // A HEAD/204/304 response must not carry a chunked body. The connection is
+    // closed by the caller, so any claimed body is ignored rather than awaited.
+    response.headers.erase(
+        std::remove_if(response.headers.begin(), response.headers.end(),
+                       [](const auto& field) {
+                         return EqIgnoreCase(field.first, "transfer-encoding");
+                       }),
+        response.headers.end());
+  }
+  co_return Result::ok(true);
+}
+
 }  // namespace
+
+Connection::~Connection() {
+  if (tls_ == nullptr && fd_ >= 0) {
+    ::close(fd_);
+  }
+}
+
+Connection::Connection(Connection&& other) noexcept
+    : fd_(std::exchange(other.fd_, -1)),
+      ssl_(std::exchange(other.ssl_, nullptr)),
+      tls_(std::move(other.tls_)) {}
+
+Connection& Connection::operator=(Connection&& other) noexcept {
+  if (this == &other) {
+    return *this;
+  }
+  if (tls_ != nullptr) {
+    tls_.reset();
+  } else if (fd_ >= 0) {
+    ::close(fd_);
+  }
+  fd_ = std::exchange(other.fd_, -1);
+  ssl_ = std::exchange(other.ssl_, nullptr);
+  tls_ = std::move(other.tls_);
+  return *this;
+}
+
+runtime::Task<runtime::Expected<bool, Error>> Connection::write(
+    const std::string& bytes, runtime::TimePoint deadline) {
+  auto channel = std::static_pointer_cast<TlsChannel>(tls_);
+  co_return co_await WriteAll(fd_, channel, bytes, deadline);
+}
+
+runtime::Task<runtime::Expected<ResponseHead, Error>> Connection::read_head(
+    runtime::TimePoint deadline) {
+  using Result = runtime::Expected<ResponseHead, Error>;
+  auto channel = std::static_pointer_cast<TlsChannel>(tls_);
+  Reader reader{fd_, deadline, "", channel, -1};
+  ParsedHead parsed;
+  for (;;) {
+    auto header_end = co_await reader.find_headers();
+    if (!header_end.has_value()) {
+      co_return Result::fail(header_end.error());
+    }
+    const std::string head_block =
+        reader.buffer.substr(0, header_end.value());
+    reader.buffer.erase(0, header_end.value() + 4);
+    auto head = ParseResponseHead(head_block);
+    if (!head.has_value()) {
+      co_return Result::fail(head.error());
+    }
+    parsed = std::move(head.value());
+    if (parsed.status >= 100 && parsed.status < 200 && parsed.status != 101) {
+      continue; // Discard interim responses.
+    }
+    break;
+  }
+  ResponseHead result;
+  result.status = parsed.status;
+  result.reason = std::move(parsed.reason);
+  result.headers = std::move(parsed.headers);
+  result.buffered = std::move(reader.buffer);
+  co_return Result::ok(std::move(result));
+}
+
+runtime::Task<runtime::Expected<Response, Error>> Connection::read_response(
+    ResponseHead head, const Request& request) {
+  using Result = runtime::Expected<Response, Error>;
+  if (head.status == 101) {
+    co_return Result::fail(MakeError(
+        Error::Kind::Protocol,
+        "upstream protocol upgrades cannot be read as ordinary responses"));
+  }
+  auto channel = std::static_pointer_cast<TlsChannel>(tls_);
+  Reader reader{fd_, request.deadline, std::move(head.buffered), channel, -1};
+  Response response;
+  response.status = head.status;
+  response.reason = std::move(head.reason);
+  response.headers = std::move(head.headers);
+  auto got = co_await ReadResponseBody(reader, request, response);
+  if (!got.has_value()) {
+    co_return Result::fail(got.error());
+  }
+  co_return Result::ok(std::move(response));
+}
+
+runtime::Task<runtime::Expected<Connection, Error>> open_connection(
+    const Url& url, runtime::TimePoint deadline) {
+  using Result = runtime::Expected<Connection, Error>;
+  auto connected = co_await Connect(url, deadline);
+  if (!connected.has_value()) {
+    co_return Result::fail(connected.error());
+  }
+  Connection result;
+  result.fd_ = connected.value();
+  if (url.scheme == "https") {
+    auto opened = co_await OpenTlsChannel(result.fd_, url, deadline);
+    if (!opened.has_value()) {
+      ::close(result.fd_);
+      result.fd_ = -1;
+      co_return Result::fail(opened.error());
+    }
+    result.ssl_ = opened.value()->ssl;
+    result.tls_ = opened.value();
+  }
+  co_return Result::ok(std::move(result));
+}
 
 /** @brief Maximum decoded bytes returned by one producer pull. */
 constexpr std::size_t kStreamChunkBytes = 16 * 1024;
@@ -1409,95 +1614,10 @@ runtime::Task<runtime::Expected<Response, Error>> perform(
         Error::Kind::Protocol, "upstream protocol upgrades are not supported"));
   }
 
-  const bool no_body = EqIgnoreCase(request.method, "HEAD") ||
-                       response.status == 204 || response.status == 304;
-  std::optional<std::uint64_t> content_length;
-  bool transfer_encoding = false;
-  bool chunked = false;
-  for (const auto& [name, value] : response.headers) {
-    if (EqIgnoreCase(name, "transfer-encoding")) {
-      transfer_encoding = true;
-      std::size_t at = 0;
-      for (;;) {
-        const std::size_t comma = value.find(',', at);
-        const std::string coding = Trim(value.substr(
-            at, comma == std::string::npos ? std::string::npos : comma - at));
-        if (coding.empty() || !EqIgnoreCase(coding, "chunked")) {
-          CloseDescriptor(fd, channel);
-          co_return Result::fail(MakeError(
-              Error::Kind::Protocol,
-              "unsupported upstream transfer-encoding"));
-        }
-        if (chunked) {
-          CloseDescriptor(fd, channel);
-          co_return Result::fail(MakeError(
-              Error::Kind::Protocol,
-              "multiple upstream transfer codings are not supported"));
-        }
-        chunked = true;
-        if (comma == std::string::npos) {
-          break;
-        }
-        at = comma + 1;
-      }
-    } else if (EqIgnoreCase(name, "content-length")) {
-      std::uint64_t parsed = 0;
-      if (!ParseU64(Trim(value), parsed)) {
-        CloseDescriptor(fd, channel);
-        co_return Result::fail(MakeError(
-            Error::Kind::Protocol, "invalid upstream Content-Length"));
-      }
-      if (content_length.has_value() && *content_length != parsed) {
-        CloseDescriptor(fd, channel);
-        co_return Result::fail(MakeError(
-            Error::Kind::Protocol, "ambiguous upstream Content-Length"));
-      }
-      content_length = parsed;
-    }
-  }
-  if (transfer_encoding && content_length.has_value()) {
+  auto got = co_await ReadResponseBody(reader, request, response);
+  if (!got.has_value()) {
     CloseDescriptor(fd, channel);
-    co_return Result::fail(MakeError(
-        Error::Kind::Protocol,
-        "upstream response has both transfer-encoding and content-length"));
-  }
-  if (!no_body) {
-    if (chunked) {
-      auto got = co_await reader.read_chunked(response.body,
-                                              request.max_response_bytes);
-      if (!got.has_value()) {
-        CloseDescriptor(fd, channel);
-        co_return Result::fail(got.error());
-      }
-    } else if (transfer_encoding) {
-      CloseDescriptor(fd, channel);
-      co_return Result::fail(MakeError(
-          Error::Kind::Protocol, "upstream transfer-encoding is not supported"));
-    } else if (content_length.has_value()) {
-      auto got =
-          co_await reader.read_exact(*content_length, response.body,
-                                     request.max_response_bytes);
-      if (!got.has_value()) {
-        CloseDescriptor(fd, channel);
-        co_return Result::fail(got.error());
-      }
-    } else {
-      auto got = co_await reader.read_to_eof(response.body,
-                                             request.max_response_bytes);
-      if (!got.has_value()) {
-        CloseDescriptor(fd, channel);
-        co_return Result::fail(got.error());
-      }
-    }
-  } else if (chunked) {
-    // A HEAD/204/304 response must not carry a chunked body. The connection is
-    // closed below, so any claimed body is ignored rather than awaited.
-    response.headers.erase(
-        std::remove_if(response.headers.begin(), response.headers.end(),
-                       [](const auto& field) {
-                         return EqIgnoreCase(field.first, "transfer-encoding");
-                       }),
-        response.headers.end());
+    co_return Result::fail(got.error());
   }
   CloseDescriptor(fd, channel);
   co_return Result::ok(std::move(response));

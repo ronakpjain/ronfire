@@ -37,7 +37,7 @@ class Expected {
    */
   static Expected ok(T value) {
     Expected result;
-    result.value_ = value;
+    result.value_ = std::move(value);
     return result;
   }
 

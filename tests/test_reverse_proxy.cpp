@@ -227,6 +227,42 @@ Task<std::optional<ronfire::HttpResponse>> DispatchParsed(
 }
 
 /**
+ * @brief Dispatches a request while preserving an accepted upgrade handoff.
+ * @param config Config text.
+ * @param request Raw request header block.
+ * @return The dispatch result, or @c nullopt if no route matched.
+ */
+Task<std::optional<ronfire::PluginDispatchResult>> DispatchResult(
+    const std::string& config, const std::string& request) {
+  auto routes = ronfire::RouteConfig::parse(config);
+  auto parsed =
+      ronfire::parse_http_request(request, ronfire::RequestBodyPolicy::Allow);
+  EXPECT_TRUE(parsed.has_value());
+  if (!parsed.has_value()) {
+    co_return std::nullopt;
+  }
+  ronfire::TtlCache cache;
+  co_return co_await ronfire::dispatch_request_result(
+      routes, parsed.value(), cache);
+}
+
+/**
+ * @brief Builds an RFC 6455 client handshake for the proxy tests.
+ * @param path Request path.
+ * @param extra Additional header lines, each ending in CRLF.
+ * @return Complete request header block.
+ */
+std::string WebSocketRequest(const std::string& path,
+                             const std::string& extra = std::string()) {
+  return "GET " + path +
+         " HTTP/1.1\r\nHost: local\r\nUpgrade: websocket\r\n"
+         "Connection: Upgrade\r\n"
+         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+         "Sec-WebSocket-Version: 13\r\n" +
+         extra + "\r\n";
+}
+
+/**
  * @brief Exercises one streaming upstream framing and proves the first chunk
  *        arrives before the upstream finishes.
  * @param first First response bytes.
@@ -899,6 +935,79 @@ TEST(ReverseProxy, RejectsUpgrade) {
   EXPECT_EQ(block_on(scenario()), "HTTP/1.1 502 Bad Gateway\r\n");
   EXPECT_EQ(captured.find("Upgrade:"), std::string::npos);
   EXPECT_NE(captured.find("Connection: close"), std::string::npos);
+}
+
+/** @brief Leaves a non-101 backend answer on the ordinary response path. */
+TEST(ReverseProxy, WebSocketNonSwitchingResponsePassesThrough) {
+  UpstreamServer server;
+  std::string captured;
+  auto scenario = [&]() -> Task<std::optional<ronfire::PluginDispatchResult>> {
+    EventLoop::current()->spawn(ServeOnce(
+        &server,
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+        "Content-Type: text/plain\r\n\r\nok",
+        &captured));
+    co_return co_await DispatchResult(
+        ConfigText("/ws", "", server.url()),
+        WebSocketRequest("/ws",
+                         "Sec-WebSocket-Protocol: chat\r\nX-Keep: yes\r\n"));
+  };
+  const auto result = block_on(scenario());
+  ASSERT_TRUE(result.has_value());
+  EXPECT_FALSE(result->upgrade.has_value());
+  EXPECT_EQ(result->response.status, "HTTP/1.1 200 OK\r\n");
+  EXPECT_EQ(std::string(result->response.body.begin(),
+                        result->response.body.end()),
+            "ok");
+  EXPECT_NE(captured.find("Upgrade: websocket\r\n"), std::string::npos);
+  EXPECT_NE(captured.find("Connection: Upgrade\r\n"), std::string::npos);
+  EXPECT_NE(captured.find("Sec-WebSocket-Protocol: chat\r\n"),
+            std::string::npos);
+  EXPECT_NE(captured.find("X-Keep: yes\r\n"), std::string::npos);
+  EXPECT_NE(captured.find("Host: 127.0.0.1:" +
+                          std::to_string(server.port) + "\r\n"),
+            std::string::npos);
+  EXPECT_EQ(captured.find("Host: local\r\n"), std::string::npos);
+  EXPECT_EQ(server.accepted.load(), 1);
+}
+
+/** @brief Rejects a malformed backend 101 instead of starting a relay. */
+TEST(ReverseProxy, WebSocketMalformedBackend101BecomesBadGateway) {
+  UpstreamServer server;
+  std::string captured;
+  auto scenario = [&]() -> Task<std::optional<ronfire::PluginDispatchResult>> {
+    EventLoop::current()->spawn(ServeOnce(
+        &server,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n",
+        &captured));
+    co_return co_await DispatchResult(
+        ConfigText("/ws", "", server.url()), WebSocketRequest("/ws"));
+  };
+  const auto result = block_on(scenario());
+  ASSERT_TRUE(result.has_value());
+  EXPECT_FALSE(result->upgrade.has_value());
+  EXPECT_EQ(result->response.status, "HTTP/1.1 502 Bad Gateway\r\n");
+  EXPECT_EQ(server.accepted.load(), 1);
+}
+
+/** @brief Requires route authentication before any WebSocket probe. */
+TEST(ReverseProxy, WebSocketAuthGatesBeforeUpstreamContact) {
+  UpstreamServer server;
+  std::string captured;
+  const std::string config =
+      ConfigText("/ws", "", server.url()) + "auth_sha256 = " + kAuthVerifier +
+      "\nauth_realm = Private API\n";
+  auto scenario = [&]() -> Task<std::optional<ronfire::PluginDispatchResult>> {
+    co_return co_await DispatchResult(config, WebSocketRequest("/ws"));
+  };
+  const auto result = block_on(scenario());
+  ASSERT_TRUE(result.has_value());
+  EXPECT_FALSE(result->upgrade.has_value());
+  EXPECT_EQ(result->response.status, "HTTP/1.1 401 Unauthorized\r\n");
+  EXPECT_EQ(server.accepted.load(), 0);
+  EXPECT_TRUE(captured.empty());
 }
 
 /** @brief Rejects CONNECT and invalid local targets. */

@@ -16,6 +16,8 @@
 #include "runtime/loop.h"
 #include "runtime/task.h"
 
+struct ssl_st;
+
 namespace ronfire {
 
 /**
@@ -50,6 +52,38 @@ struct PluginRequest {
   RequestRange range;                 ///< Parsed range state.
   std::vector<std::uint8_t> body;     ///< Buffered request body, if any.
   bool body_framed = false;           ///< Whether the request declared a body.
+};
+
+/**
+ * @brief Accepted protocol upgrade handed from a plugin to the HTTP/1.x loop.
+ *
+ * The plugin has already validated both handshakes and read the response head.
+ * @c upstream_owner keeps the upstream descriptor and TLS session alive for
+ * the relay; the connection loop borrows @c upstream_fd and @c upstream_ssl
+ * only until it releases this value. The plugin never owns the client
+ * descriptor. The HTTP/1.x loop appends any client bytes it buffered after the
+ * request header to @c client_initial_bytes before relaying.
+ */
+struct UpgradeHandoff {
+  int upstream_fd = -1; ///< Borrowed upstream descriptor owned by @ref upstream_owner.
+  struct ssl_st* upstream_ssl = nullptr; ///< Established upstream TLS session, or @c nullptr.
+  std::shared_ptr<void> upstream_owner; ///< Keeps the upstream connection alive.
+  std::string client_initial_bytes; ///< Buffered client bytes to send upstream first.
+  std::string upstream_initial_bytes; ///< Buffered upstream bytes to send client first.
+  std::string response_head; ///< Complete downstream 101 header block.
+  std::chrono::milliseconds idle_timeout{0}; ///< Relay no-progress timeout.
+};
+
+/**
+ * @brief Result of one plugin dispatch.
+ *
+ * Exactly one of @c response or @c upgrade is meaningful. Ordinary handlers
+ * populate @c response through their @ref PluginHandler::dispatch override;
+ * upgrade-capable handlers may return @c upgrade instead.
+ */
+struct PluginDispatchResult {
+  HttpResponse response; ///< Ordinary buffered response.
+  std::optional<UpgradeHandoff> upgrade; ///< Accepted upgrade for a byte relay.
 };
 
 /**
@@ -136,6 +170,23 @@ class PluginHandler {
    */
   virtual runtime::Task<HttpResponse> dispatch(const PluginRequest& request,
                                                TtlCache& cache) = 0;
+  /**
+   * @brief Dispatches one request and optionally negotiates a protocol upgrade.
+   *
+   * The default implementation delegates to @ref dispatch and returns an
+   * ordinary response, preserving the behavior of handlers that do not relay
+   * upgraded connections. Upgrade-capable handlers override this method.
+   *
+   * @param request Parsed request data, including any buffered body.
+   * @param cache Process-wide body cache shared with other handlers.
+   * @return A task yielding either a buffered response or an accepted upgrade.
+   */
+  virtual runtime::Task<PluginDispatchResult> dispatch_result(
+      const PluginRequest& request, TtlCache& cache) {
+    PluginDispatchResult result;
+    result.response = co_await dispatch(request, cache);
+    co_return result;
+  }
 };
 
 /**
@@ -198,6 +249,22 @@ class PluginRegistry {
  *         route owns the path.
  */
 runtime::Task<std::optional<HttpResponse>> dispatch_request(
+    class RouteConfig& routes, const HttpRequest& request, TtlCache& cache);
+
+/**
+ * @brief Looks up a route and dispatches while preserving an upgrade handoff.
+ *
+ * Applies the same method-independent finalization as @c dispatch_request
+ * to ordinary responses. An accepted upgrade is returned unchanged so the
+ * HTTP/1.x connection loop can send the 101 and start a byte relay.
+ *
+ * @param routes Compiled route table.
+ * @param request Parsed request.
+ * @param cache Shared cache.
+ * @return A task yielding the dispatch result, or @c nullopt when no route
+ *         owns the path.
+ */
+runtime::Task<std::optional<PluginDispatchResult>> dispatch_request_result(
     class RouteConfig& routes, const HttpRequest& request, TtlCache& cache);
 
 /**

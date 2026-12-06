@@ -116,7 +116,7 @@ max_response_bytes = 10485760
 | `prefix` | Yes | Case-sensitive local path prefix beginning with `/`. `/` is the catchall. Other values match only on segment boundaries, so `/api` matches `/api` and `/api/x`, not `/apix`. No trailing slash except `/`. |
 | `host` | No | Exact virtual host. Matching is ASCII-case-insensitive and ignores an optional request port. Wildcards, ports in the configured value, and host-agnostic fallback from a mismatched host are not supported. Omit it for a host-agnostic route. |
 | `url` | Yes | Fixed `http://` or `https://` origin with a hostname, IPv4/IPv6 address, or `localhost`, an optional numeric port, an optional base path, and an optional query. User information and fragments are rejected. |
-| `timeout_seconds` | Yes | Positive upstream connect/head budget. In streaming mode the same value is also the per-chunk idle timeout. DNS resolution is synchronous. |
+| `timeout_seconds` | Yes | Positive upstream connect/head budget. In streaming mode the same value is also the per-chunk idle timeout; for a WebSocket upgrade it is the relay no-progress timeout. DNS resolution is synchronous. |
 | `max_request_body_bytes` | Yes | Positive maximum decoded request body size. |
 | `max_response_bytes` | Yes | Positive maximum decoded upstream body when buffering. Ignored when `streaming = true`; streaming memory is bounded per chunk instead. |
 | `streaming` | No | Set to `true` to stream response bodies instead of buffering. Defaults to `false`. |
@@ -168,9 +168,10 @@ Forwarding behavior:
   `Connection`, and inbound forwarding metadata (`Forwarded`,
   `X-Forwarded-*`, `X-Real-IP`, and similar). The plugin does not add
   forwarding headers.
-- `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Proxy-*`, `TE`, `Trailer`,
-  and `Upgrade` are never forwarded. WebSocket upgrades and `CONNECT` tunnels
-  are not supported.
+- For ordinary requests, `Transfer-Encoding`, `Connection`, `Keep-Alive`,
+  `Proxy-*`, `TE`, `Trailer`, and `Upgrade` are never forwarded. A valid
+  WebSocket handshake is the exception described below; `CONNECT` tunnels are
+  not supported.
 - A fixed origin is always used; request targets are origin-form paths and
   cannot select a different host.
 
@@ -179,7 +180,41 @@ headers, repeated headers such as `Set-Cookie`, and body. Chunked upstream
 bodies are decoded and sent downstream with `Content-Length`. `HEAD`, `204`,
 and `304` responses never wait for a body; `HEAD` and `304` preserve the
 upstream representation `Content-Length`. Redirects are returned unchanged.
-Upstream `101 Switching Protocols` is rejected with `502`.
+On the ordinary path, an upstream `101 Switching Protocols` is rejected with
+`502`; a validated WebSocket handshake takes the upgrade path instead.
+
+### WebSocket upgrades
+
+A valid RFC 6455 handshake on a `reverse_proxy` route is relayed to the fixed
+origin and, when the backend accepts it, becomes a raw two-way byte tunnel:
+
+- The route's `auth_sha256` gate runs before any upstream connection. A denied
+  request receives `401` and the backend is not contacted. On an authenticated
+  route the consumed `Authorization` field is stripped from the forwarded
+  handshake; unprotected routes keep forwarding it.
+- The request line uses the same origin base-path/query joining as ordinary
+  requests. The client handshake fields are preserved, including
+  `Sec-WebSocket-Protocol`, `Sec-WebSocket-Extensions`, `Upgrade`, and
+  `Connection`; `Host` is replaced with the configured origin authority.
+- The backend response head is validated. A non-`101` response is returned as
+  an ordinary response. A valid `101` must carry the matching
+  `Sec-WebSocket-Accept` and may select only offered subprotocols and
+  top-level extension names.
+- Downstream receives a locally built `101` with the computed
+  `Sec-WebSocket-Accept` and the validated selections. Bytes already buffered
+  after either handshake head are forwarded before new reads.
+- The connection then relays bytes with bounded per-direction buffers. It is
+  closed when both directions reach EOF, on relay error, or after
+  `timeout_seconds` with no progress. It is never reused for another request.
+  No WebSocket Close frame, ping/pong, frame parsing, or Close grace period is
+  added.
+
+Malformed or unsupported upgrade attempts keep the previous ordinary-path
+behavior; they are not tunnelled. WebSocket upgrades are HTTP/1.x only:
+HTTP/2 rejects `Connection` and `Upgrade` fields before dispatch and has no
+extended `CONNECT` support.
+
+See [`websocket.md`](websocket.md) for validation details and relay limits.
 
 ### Streamed responses
 
@@ -215,7 +250,10 @@ With streaming enabled:
   per-chunk and per-stream queues, not by a total response size.
 
 Streaming still applies the same status, header, redirect, security, and
-request-body behavior as buffered mode. WebSocket upgrades remain unsupported.
+request-body behavior as buffered mode. WebSocket upgrades work regardless of
+the `streaming` value. A valid handshake is probed directly; if the backend
+answers with a non-`101`, that ordinary response is buffered under
+`max_response_bytes` rather than streamed.
 
 HTTPS upstreams verify both the certificate chain and peer hostname against
 OpenSSL's default trust store. There is no option to disable verification.
@@ -296,15 +334,20 @@ controls.
 
 Limitations:
 
-- Buffered mode (the default) accumulates the complete response; streaming
-  mode streams it but still does not support WebSocket upgrades or tunnels.
+- Buffered mode (the default) accumulates the complete response. Streaming
+  mode streams ordinary responses; WebSocket upgrades use the bounded byte
+  relay instead of response streaming.
 - There is no automatic retry, connection reuse, caching, compression
   handling, or redirect following.
 - HTTP/1.1 is used to the upstream; HTTP/2 upstreams are not supported.
-- Path rewriting and WebSocket proxying are not part of this plugin.
+- Path rewriting is limited to the configured origin base path/query.
+  WebSocket proxying is a pure byte relay with no frame or Close handling.
   Per-route Basic authentication is opt-in via `auth_sha256`; configure it
   before exposing a backend that previously relied on ingress authentication.
 - DNS resolution is synchronous on the event-loop thread.
+
+See [`websocket.md`](websocket.md) for the WebSocket relay's framing and idle
+timeout semantics.
 
 ## Add a compiled-in plugin
 

@@ -13,6 +13,7 @@
 #include "auth.h"
 #include "plugins/upstream.h"
 #include "runtime/loop.h"
+#include "websocket.h"
 
 namespace ronfire::reverse_proxy {
 namespace {
@@ -475,6 +476,138 @@ HttpResponse BuildDownstreamStreamResponse(
   return response;
 }
 
+/**
+ * @brief Builds the request view needed by the WebSocket handshake validator.
+ *
+ * PluginRequest carries the parsed body and a boolean framing flag but not the
+ * full HTTP/1.x framing struct, so content-length and transfer-encoding are
+ * recovered from the already-validated headers. Body bytes themselves are
+ * copied only for the classification call; a valid handshake has none.
+ *
+ * @param request Plugin request received after body buffering.
+ * @return A request suitable for @c websocket::ValidateRequest.
+ */
+HttpRequest HandshakeView(const PluginRequest& request) {
+  HttpRequest view;
+  view.method = request.method;
+  view.target = request.target;
+  view.path = request.path;
+  view.version = request.version;
+  view.authority = request.authority;
+  view.headers = request.headers;
+  view.body = request.body;
+  view.framing.present = request.body_framed;
+  for (const auto& [name, value] : request.headers) {
+    const std::string lower = ToLower(name);
+    if (lower == "content-length") {
+      view.framing.present = true;
+      const std::string text = Trim(value);
+      if (!text.empty() &&
+          text.find_first_not_of("0123456789") == std::string::npos) {
+        try {
+          view.framing.content_length = std::stoull(text);
+        } catch (...) {
+          // The HTTP/1.x parser already bounded and validated this field.
+        }
+      }
+    } else if (lower == "transfer-encoding") {
+      view.framing.present = true;
+      view.framing.chunked = ToLower(Trim(value)) == "chunked";
+    }
+  }
+  return view;
+}
+
+/**
+ * @brief Builds a verbatim client handshake for the fixed origin.
+ *
+ * The request target uses the same origin base-path/query joining as ordinary
+ * proxied requests. Every client field is preserved except @c Host, which is
+ * replaced by the configured origin authority, and @c Authorization when the
+ * route consumed it for local authentication. That keeps the offered
+ * subprotocol/extension lists and upgrade signaling intact.
+ *
+ * @param config Route settings, used for the auth-consumption decision.
+ * @param origin Fixed origin whose authority replaces @c Host.
+ * @param request Client request.
+ * @param target Joined origin-form request target.
+ * @return Complete HTTP/1.1 upgrade request wire bytes.
+ */
+std::string BuildUpgradeRequest(const ReverseProxyConfig& config,
+                                const upstream::Url& origin,
+                                const PluginRequest& request,
+                                const std::string& target) {
+  std::string out = request.method + " " + target + " HTTP/1.1\r\n";
+  out += "Host: " + origin.host_header + "\r\n";
+  const bool consumes_authorization = config.auth.has_value();
+  for (const auto& [name, value] : request.headers) {
+    const std::string lower = ToLower(name);
+    if (lower == "host" ||
+        (consumes_authorization && lower == "authorization")) {
+      continue;
+    }
+    out += name;
+    out += ": ";
+    out += value;
+    out += "\r\n";
+  }
+  out += "\r\n";
+  return out;
+}
+
+/**
+ * @brief Builds the downstream 101 using only validated selection values.
+ * @param accepted Validated accept value and optional selections.
+ * @return Complete HTTP/1.1 switching-protocols header block.
+ */
+std::string BuildSwitchingResponse(
+    const websocket::UpgradeResponse& accepted) {
+  std::string out =
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+      "Sec-WebSocket-Accept: " +
+      accepted.accept + "\r\n";
+  if (accepted.subprotocol.has_value()) {
+    out += "Sec-WebSocket-Protocol: " + *accepted.subprotocol + "\r\n";
+  }
+  if (accepted.extensions.has_value()) {
+    out += "Sec-WebSocket-Extensions: " + *accepted.extensions + "\r\n";
+  }
+  out += "\r\n";
+  return out;
+}
+
+/**
+ * @param headers Upstream response fields.
+ * @return Whether a 101 response declares HTTP body framing.
+ */
+bool DeclaresBody(
+    const std::vector<std::pair<std::string, std::string>>& headers) {
+  for (const auto& [name, value] : headers) {
+    const std::string lower = ToLower(name);
+    if (lower == "transfer-encoding") {
+      return true;
+    }
+    if (lower == "content-length" && Trim(value) != "0") {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * @param error Upstream probe failure.
+ * @param head Whether to suppress the local error body.
+ * @return A 504 for timeouts, otherwise a 502 gateway response.
+ */
+HttpResponse GatewayError(const upstream::Error& error, bool head) {
+  if (error.kind == upstream::Error::Kind::Timeout) {
+    return ErrorResponse("HTTP/1.1 504 Gateway Timeout\r\n",
+                         error.message(), head);
+  }
+  return ErrorResponse("HTTP/1.1 502 Bad Gateway\r\n", error.message(), head);
+}
+
 /** @brief Serves one fixed origin under a host/path prefix. */
 class ReverseProxyHandler final : public PluginHandler {
  public:
@@ -514,6 +647,52 @@ class ReverseProxyHandler final : public PluginHandler {
       co_return ErrorResponse("HTTP/1.1 400 Bad Request\r\n",
                               "invalid upstream request target", head);
     }
+    co_return co_await DispatchOrdinary(request, target, head);
+  }
+
+  runtime::Task<PluginDispatchResult> dispatch_result(
+      const PluginRequest& request, TtlCache& /*cache*/) override {
+    PluginDispatchResult result;
+    const bool head = ToLower(request.method) == "head";
+    if (config_.auth.has_value() &&
+        !auth::VerifyRequest(request.headers, *config_.auth)) {
+      result.response = auth::ChallengeResponse(*config_.auth, head);
+      co_return result;
+    }
+    if (!IsSafeTarget(request.target)) {
+      result.response = ErrorResponse("HTTP/1.1 400 Bad Request\r\n",
+                                      "invalid request target", head);
+      co_return result;
+    }
+    const std::string target = JoinTarget(origin_, request.target);
+    if (!IsSafeTarget(target)) {
+      result.response = ErrorResponse("HTTP/1.1 400 Bad Request\r\n",
+                                      "invalid upstream request target", head);
+      co_return result;
+    }
+
+    const auto validation =
+        websocket::ValidateRequest(HandshakeView(request));
+    if (validation.kind == websocket::RequestKind::WebSocketUpgrade &&
+        validation.offer.has_value()) {
+      co_return co_await AttemptUpgrade(request, target, *validation.offer);
+    }
+
+    result.response = co_await DispatchOrdinary(request, target, head);
+    co_return result;
+  }
+
+ private:
+  /**
+   * @brief Serves an ordinary request through the existing buffered/streaming path.
+   * @param request Client request.
+   * @param target Joined origin-form target.
+   * @param head Whether the request method is HEAD.
+   * @return The ordinary downstream response.
+   */
+  runtime::Task<HttpResponse> DispatchOrdinary(const PluginRequest& request,
+                                               const std::string& target,
+                                               bool head) {
     const auto deadline = runtime::Clock::now() +
                           std::chrono::seconds(config_.timeout_seconds);
     auto upstream_request =
@@ -523,28 +702,88 @@ class ReverseProxyHandler final : public PluginHandler {
           origin_, upstream_request,
           std::chrono::seconds(config_.timeout_seconds));
       if (!result.has_value()) {
-        if (result.error().kind == upstream::Error::Kind::Timeout) {
-          co_return ErrorResponse("HTTP/1.1 504 Gateway Timeout\r\n",
-                                  result.error().message(), head);
-        }
-        co_return ErrorResponse("HTTP/1.1 502 Bad Gateway\r\n",
-                                result.error().message(), head);
+        co_return GatewayError(result.error(), head);
       }
       co_return BuildDownstreamStreamResponse(request, result.value());
     }
     auto result = co_await upstream::perform(origin_, upstream_request);
     if (!result.has_value()) {
-      if (result.error().kind == upstream::Error::Kind::Timeout) {
-        co_return ErrorResponse("HTTP/1.1 504 Gateway Timeout\r\n",
-                                result.error().message(), head);
-      }
-      co_return ErrorResponse("HTTP/1.1 502 Bad Gateway\r\n",
-                              result.error().message(), head);
+      co_return GatewayError(result.error(), head);
     }
     co_return BuildDownstreamResponse(request, result.value());
   }
 
- private:
+  /**
+   * @brief Probes one backend with the client handshake and either accepts or
+   *        finishes an ordinary response on the same connection.
+   * @param request Client request.
+   * @param target Joined origin-form target.
+   * @param offer Validated client offer.
+   * @return An accepted upgrade handoff, or an ordinary/gateway response.
+   */
+  runtime::Task<PluginDispatchResult> AttemptUpgrade(
+      const PluginRequest& request, const std::string& target,
+      const websocket::UpgradeOffer& offer) {
+    PluginDispatchResult result;
+    const bool head = ToLower(request.method) == "head";
+    const auto timeout = std::chrono::seconds(config_.timeout_seconds);
+    const auto deadline = runtime::Clock::now() + timeout;
+    auto opened = co_await upstream::open_connection(origin_, deadline);
+    if (!opened.has_value()) {
+      result.response = GatewayError(opened.error(), head);
+      co_return result;
+    }
+    upstream::Connection connection = std::move(opened.value());
+    const std::string handshake =
+        BuildUpgradeRequest(config_, origin_, request, target);
+    auto sent = co_await connection.write(handshake, deadline);
+    if (!sent.has_value()) {
+      result.response = GatewayError(sent.error(), head);
+      co_return result;
+    }
+    auto head_result = co_await connection.read_head(deadline);
+    if (!head_result.has_value()) {
+      result.response = GatewayError(head_result.error(), head);
+      co_return result;
+    }
+    auto validated = websocket::ValidateResponse(
+        offer, head_result.value().status, head_result.value().headers,
+        DeclaresBody(head_result.value().headers));
+    if (validated.kind == websocket::ResponseKind::Accepted &&
+        validated.accepted.has_value()) {
+      auto owner =
+          std::make_shared<upstream::Connection>(std::move(connection));
+      UpgradeHandoff handoff;
+      handoff.upstream_fd = owner->fd();
+      handoff.upstream_ssl = owner->ssl();
+      handoff.upstream_owner = owner;
+      handoff.upstream_initial_bytes = std::move(head_result.value().buffered);
+      handoff.response_head = BuildSwitchingResponse(*validated.accepted);
+      handoff.idle_timeout = timeout;
+      result.upgrade = std::move(handoff);
+      co_return result;
+    }
+    if (validated.kind ==
+        websocket::ResponseKind::NotSwitchingProtocols) {
+      upstream::Request probe_request;
+      probe_request.method = request.method;
+      probe_request.max_response_bytes = config_.max_response_bytes;
+      probe_request.deadline = deadline;
+      auto response = co_await connection.read_response(
+          std::move(head_result.value()), probe_request);
+      if (!response.has_value()) {
+        result.response = GatewayError(response.error(), head);
+        co_return result;
+      }
+      result.response = BuildDownstreamResponse(request, response.value());
+      co_return result;
+    }
+    result.response = ErrorResponse(
+        "HTTP/1.1 502 Bad Gateway\r\n",
+        "invalid upstream WebSocket handshake", head);
+    co_return result;
+  }
+
   ReverseProxyConfig config_;
   upstream::Url origin_;
 };

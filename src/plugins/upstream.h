@@ -89,6 +89,115 @@ struct Response {
 };
 
 /**
+ * @brief Parsed upstream response head plus bytes read after it.
+ *
+ * @c buffered contains every byte read after the terminating CRLFCRLF. For a
+ * @c 101 it is the first upgraded-protocol bytes; for an ordinary response it
+ * is the start of the HTTP body and must be passed to
+ * @ref Connection::read_response.
+ */
+struct ResponseHead {
+  int status = 0; ///< Three-digit status code.
+  std::string reason; ///< Validated reason phrase, possibly empty.
+  std::vector<std::pair<std::string, std::string>> headers; ///< Wire order.
+  std::string buffered; ///< Bytes read after the header terminator.
+};
+
+/**
+ * @brief Owned raw HTTP/1.1 origin connection used for protocol upgrades.
+ *
+ * Plain connections own the descriptor. HTTPS connections own the descriptor,
+ * SSL object, and SSL_CTX and expose only a borrowed session pointer through
+ * @ref ssl. The object is move-only and never closes a session handed to a
+ * caller after ownership is moved out.
+ */
+class Connection {
+ public:
+  /** @brief Creates an unconnected value. */
+  Connection() = default;
+  /** @brief Releases the owned descriptor and TLS session. */
+  ~Connection();
+  /**
+   * @brief Transfers ownership of the descriptor and optional TLS session.
+   * @param other Connection left unconnected.
+   */
+  Connection(Connection&& other) noexcept;
+  /**
+   * @brief Releases any current resources and transfers ownership.
+   * @param other Connection left unconnected.
+   * @return This connection.
+   */
+  Connection& operator=(Connection&& other) noexcept;
+  Connection(const Connection&) = delete;
+  Connection& operator=(const Connection&) = delete;
+
+  /** @return Borrowed non-blocking descriptor, or @c -1 when unconnected. */
+  int fd() const noexcept { return fd_; }
+  /** @return Established TLS session, or @c nullptr for plaintext. */
+  struct ssl_st* ssl() const noexcept { return ssl_; }
+  /** @return Whether this value owns a connected descriptor. */
+  bool connected() const noexcept { return fd_ >= 0; }
+
+  /**
+   * @brief Writes exactly @p bytes to the origin.
+   * @param bytes Complete wire bytes.
+   * @param deadline Absolute readiness deadline.
+   * @return A task yielding success or an I/O or timeout error.
+   */
+  runtime::Task<runtime::Expected<bool, Error>> write(
+      const std::string& bytes, runtime::TimePoint deadline);
+
+  /**
+   * @brief Reads one final response head, discarding interim 1xx heads.
+   *
+   * Bytes after the terminating CRLFCRLF remain in @c ResponseHead::buffered.
+   * A @c 101 is returned because upgrade validation, not this transport,
+   * decides whether it is acceptable.
+   *
+   * @param deadline Absolute readiness deadline.
+   * @return A task yielding the parsed head or a protocol/I/O/timeout error.
+   */
+  runtime::Task<runtime::Expected<ResponseHead, Error>> read_head(
+      runtime::TimePoint deadline);
+
+  /**
+   * @brief Finishes one ordinary response whose head was already read.
+   *
+   * @p head must come from @ref read_head and its @c buffered field must hold
+   * any bytes already read after the head. The response is framed and read
+   * according to @p request; the connection remains open for the caller.
+   *
+   * @param head Parsed response head and buffered body prefix.
+   * @param request Method/length/deadline limits for the body.
+   * @return A task yielding the complete response or a framing/I/O error.
+   */
+  runtime::Task<runtime::Expected<Response, Error>> read_response(
+      ResponseHead head, const Request& request);
+
+ private:
+  friend runtime::Task<runtime::Expected<Connection, Error>> open_connection(
+      const Url& url, runtime::TimePoint deadline);
+
+  int fd_ = -1; ///< Owned plain descriptor, or descriptor adopted by @c tls_.
+  struct ssl_st* ssl_ = nullptr; ///< Borrowed session when @c tls_ is present.
+  std::shared_ptr<void> tls_; ///< Owning TLS channel when HTTPS is used.
+};
+
+/**
+ * @brief Opens a raw connection to a fixed origin.
+ *
+ * TCP connection setup is shared with ordinary reverse-proxy requests. HTTPS
+ * performs the same verified TLS handshake, including hostname checks.
+ *
+ * @param url Fixed origin.
+ * @param deadline Absolute readiness deadline.
+ * @return A task yielding an owned connection or a connect/TLS/timeout error.
+ * @note DNS resolution is synchronous and is not interrupted by the deadline.
+ */
+runtime::Task<runtime::Expected<Connection, Error>> open_connection(
+    const Url& url, runtime::TimePoint deadline);
+
+/**
  * @brief Bounded, cancellable upstream response-body producer.
  *
  * Reads at most a fixed chunk from the upstream per @ref next call. It owns

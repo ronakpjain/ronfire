@@ -29,4 +29,23 @@ runtime::Task<HttpResponse> handle_request(const HttpRequest& request,
                                            const DocumentRoot& document_root,
                                            TtlCache& cache);
 
+/**
+ * @brief Dispatches a request while preserving an accepted upgrade handoff.
+ *
+ * Ordinary requests receive exactly the same dispatch, method policy, and
+ * finalization as @c handle_request. A plugin may instead return a validated
+ * upgrade carrying an upstream connection and a downstream 101 head; the
+ * HTTP/1.x connection loop then sends the 101 and relays bytes without the
+ * plugin layer touching the client descriptor.
+ *
+ * @param request Parsed request.
+ * @param routes Exact routes that take precedence over static files.
+ * @param document_root Root for static file lookup.
+ * @param cache Body cache shared by plugin handlers.
+ * @return A task yielding a buffered response or an accepted upgrade.
+ */
+runtime::Task<PluginDispatchResult> handle_request_result(
+    const HttpRequest& request, RouteConfig& routes,
+    const DocumentRoot& document_root, TtlCache& cache);
+
 }  // namespace ronfire
