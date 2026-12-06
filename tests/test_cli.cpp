@@ -118,3 +118,34 @@ TEST(Cli, TlsHostErrors) {
   ASSERT_FALSE(missing_name.has_value());
   EXPECT_EQ(missing_name.error(), "--tls-host requires a hostname");
 }
+
+/** @brief Parses an additional plaintext port and rejects conflicting uses. */
+TEST(Cli, HttpPort) {
+  const auto parsed = parse_args(
+      {"ronfire", "--port=8443", "--http-port", "8080", "--tls-cert=cert.pem",
+       "--tls-key=key.pem"});
+  ASSERT_TRUE(parsed.has_value()) << parsed.error();
+  ASSERT_TRUE(parsed.value().port.has_value());
+  ASSERT_TRUE(parsed.value().http_port.has_value());
+  EXPECT_EQ(*parsed.value().port, 8443);
+  EXPECT_EQ(*parsed.value().http_port, 8080);
+
+  const auto without_port = parse_args({"ronfire", "--http-port=8080"});
+  ASSERT_FALSE(without_port.has_value());
+  EXPECT_EQ(without_port.error(),
+            "cannot combine --http-port without --port");
+
+  const auto same_port =
+      parse_args({"ronfire", "--port=8443", "--http-port=8443"});
+  ASSERT_FALSE(same_port.has_value());
+  EXPECT_EQ(same_port.error(), "--http-port must differ from --port");
+
+  const auto missing = parse_args({"ronfire", "--port=8443", "--http-port"});
+  ASSERT_FALSE(missing.has_value());
+  EXPECT_EQ(missing.error(), "--http-port requires a port");
+
+  const auto invalid =
+      parse_args({"ronfire", "--port=8443", "--http-port=web"});
+  ASSERT_FALSE(invalid.has_value());
+  EXPECT_EQ(invalid.error(), "invalid port: web");
+}

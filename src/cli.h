@@ -29,6 +29,7 @@ struct Args {
   bool config_explicit = false;                  ///< True when --config given.
   std::string root_path = ".";                   ///< Document root.
   std::optional<int> port;                       ///< TCP port instead of a Unix socket.
+  std::optional<int> http_port;                  ///< Additional plain HTTP port next to TLS.
   std::optional<std::string> tls_cert_path;      ///< PEM certificate chain for HTTPS.
   std::optional<std::string> tls_key_path;       ///< PEM private key for HTTPS.
   std::vector<TlsIdentityArgs> tls_identities;   ///< Explicit SNI identities.
@@ -36,7 +37,8 @@ struct Args {
 
 /**
  * @brief Parses one optional socket path and the @c --root, @c --config,
- *        @c --port, @c --tls-cert, @c --tls-key, and @c --tls-host options.
+ *        @c --port, @c --http-port, @c --tls-cert, @c --tls-key, and
+ *        @c --tls-host options.
  *
  * Path options accept a separate argument or an equals sign, such as
  * @c --root=public. If a path option appears more than once, its last value
@@ -50,6 +52,9 @@ struct Args {
  * @c --tls-host @c NAME starts a named identity; the following
  * @c --tls-cert and @c --tls-key belong to that name. Names are lowercased,
  * one trailing dot is removed, and duplicates or wildcards are rejected.
+ *
+ * @c --http-port adds a plaintext TCP listener beside the TLS listener on
+ * @c --port. It requires @c --port with TLS and must name a different port.
  *
  * @param args Process arguments, with the program name at index zero when present.
  * @return Parsed options, or an error explaining an unknown option, missing

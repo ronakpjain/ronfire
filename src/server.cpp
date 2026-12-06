@@ -271,6 +271,40 @@ runtime::Task<void> ServeConnection(int fd, const TlsContextStore* tls,
   SSL_free(ssl);
 }
 
+/**
+ * @brief Accepts connections on one listener until an accept call fails.
+ *
+ * Each accepted descriptor is dispatched as a detached connection task on the
+ * current event loop. Multiple listeners can run independent loops; the
+ * logger is serialized, and the route table and caches are only touched by
+ * tasks on the loop thread.
+ *
+ * @param listener Borrowed listening descriptor.
+ * @param tls Identity store for HTTPS, or @c nullptr for plain HTTP.
+ * @param routes Plugin route table.
+ * @param document_root Shared document root.
+ * @param cache Shared cache.
+ * @param logger Logger for connection failures.
+ * @return A task that only finishes when accepting fails.
+ */
+runtime::Task<void> AcceptLoop(int listener, const TlsContextStore* tls,
+                               RouteConfig& routes,
+                               const DocumentRoot& document_root,
+                               TtlCache& cache,
+                               const AsyncLogger& logger) {
+  for (;;) {
+    auto accepted = co_await accept_once(listener, std::nullopt);
+    if (!accepted.has_value()) {
+      if (accepted.error().timed_out) {
+        throw std::runtime_error("accept timed out");
+      }
+      throw std::runtime_error(std::strerror(accepted.error().err));
+    }
+    runtime::EventLoop::current()->spawn(ServeConnection(
+        accepted.value(), tls, routes, document_root, cache, logger));
+  }
+}
+
 }  // namespace
 
 runtime::Task<void> run(std::vector<std::string> args) {
@@ -287,6 +321,9 @@ runtime::Task<void> run(std::vector<std::string> args) {
   const bool tls_configured = have_cert || !options.tls_identities.empty();
   if (tls_configured && !options.port.has_value()) {
     throw std::runtime_error("TLS requires --port");
+  }
+  if (options.http_port.has_value() && !tls_configured) {
+    throw std::runtime_error("--http-port requires TLS on --port");
   }
   std::shared_ptr<TlsContextStore> tls;
   if (tls_configured) {
@@ -335,18 +372,24 @@ runtime::Task<void> run(std::vector<std::string> args) {
         std::string("could not create ronfire listener: ") +
         std::strerror(listener.error().err));
   }
-  for (;;) {
-    auto accepted = co_await accept_once(listener.value(), std::nullopt);
-    if (!accepted.has_value()) {
-      if (accepted.error().timed_out) {
-        throw std::runtime_error("accept timed out");
-      }
-      throw std::runtime_error(std::strerror(accepted.error().err));
+  int http_listener = -1;
+  if (options.http_port.has_value()) {
+    auto plain = create_tcp_socket(*options.http_port);
+    if (!plain.has_value()) {
+      const int error = plain.error().err;
+      ::close(listener.value());
+      throw std::runtime_error(
+          std::string("could not create plain HTTP listener: ") +
+          std::strerror(error));
     }
-    runtime::EventLoop::current()->spawn(ServeConnection(
-        accepted.value(), tls.get(), routes, document_root.value(), cache,
-        logger));
+    http_listener = plain.value();
   }
+  if (http_listener >= 0) {
+    runtime::EventLoop::current()->spawn(AcceptLoop(
+        http_listener, nullptr, routes, document_root.value(), cache, logger));
+  }
+  co_await AcceptLoop(listener.value(), tls.get(), routes, document_root.value(),
+                      cache, logger);
 }
 
 }  // namespace ronfire

@@ -10,9 +10,10 @@ their sockets become ready. There is no thread per connection or worker pool.
 
 1. [`main()`](../src/main.cpp) calls `block_on(run(args))`. `block_on` installs
    an `EventLoop` on the calling thread and starts the main server task.
-2. The server task binds its Unix socket or TCP listener and awaits
-   `accept_once()`. If the listener has no queued connection, the task suspends
-   until the listener becomes readable.
+2. The server task binds its Unix socket or TCP listener, plus an optional
+   plaintext listener, before accepting any connection. It then awaits
+   `accept_once()` independently for each listener. If a listener has no
+   queued connection, that loop suspends until the listener becomes readable.
 3. For each accepted socket, the server calls `EventLoop::spawn()` with a
    connection task. `spawn()` starts it immediately on the same thread. When
    the task suspends or finishes, the accept loop can continue.

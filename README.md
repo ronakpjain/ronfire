@@ -119,6 +119,19 @@ The leaf certificate for a named identity must match its hostname. A client
 that requests an unknown name falls back to the default certificate, or the
 handshake fails when no default was configured.
 
+When TLS is active on `--port`, `--http-port` adds a simultaneous plaintext TCP
+listener. It serves the same routes over plain HTTP and does not redirect to
+HTTPS yet; redirect behavior is a separate follow-on. Both listeners must bind
+successfully before ronfire accepts connections, so a port conflict is
+reported at startup.
+
+```sh
+./build/ronfire --port 8443 --http-port 8080 \
+  --tls-cert cert.pem --tls-key key.pem --root ./static
+curl --fail http://localhost:8080/
+curl --fail --insecure https://localhost:8443/
+```
+
 Keep every private key outside the document root. ronfire also denies each
 configured key's canonical path during static resolution, so a request for the
 exact file returns 404, but not placing keys under `--root` is the primary
@@ -131,7 +144,7 @@ For a prebuilt Linux x86-64 binary, see the [latest release](https://github.com/
 ### Command line
 
 ```text
-ronfire [socket-path] [--port PORT]
+ronfire [socket-path] [--port PORT [--http-port PORT]]
         [--tls-cert PATH --tls-key PATH
          [--tls-host NAME --tls-cert PATH --tls-key PATH]...]
         [--root PATH] [--config PATH]
@@ -141,6 +154,7 @@ ronfire [socket-path] [--port PORT]
 | --- | --- | --- |
 | `socket-path` | `/tmp/ronfire.sock` | Unix socket to bind. Its parent directory must exist. Startup unlinks any existing entry at this path. |
 | `--port PORT` | Off | Bind a TCP listener on this port instead of a Unix socket. The wildcard address accepts IPv6 and, through a dual-stack listener, IPv4 clients. |
+| `--http-port PORT` | Off | Add a plaintext TCP listener beside the TLS listener on `--port`. Requires TLS and a different port. Both listeners bind before serving. |
 | `--tls-cert PATH` | Off | PEM certificate chain for HTTPS. Requires `--port` and `--tls-key`. Before the first `--tls-host`, this is the default identity; afterwards it belongs to the current hostname. |
 | `--tls-key PATH` | Off | Unencrypted PEM private key matching the certificate. Keep it outside the document root. |
 | `--tls-host NAME` | Off | Starts a repeatable named identity selected by exact SNI. Names are lowercased and one trailing dot is removed; wildcards and malformed names are rejected. |
@@ -221,32 +235,6 @@ Open `https://localhost` from a client that trusts Caddy's local CA. The
 Caddy process needs permission to connect to the socket. If you change the
 socket path, update Caddy's `reverse_proxy` address to match:
 `unix//absolute/path/to/ronfire.sock`.
-
-### Docker
-
-On Linux with Docker Engine, build the image and bind-mount a directory for
-the Unix socket. Run these commands from the repository root:
-
-```sh
-socket_dir=$(mktemp -d /tmp/ronfire-docker.XXXXXX)
-docker build -t ronfire .
-docker run --rm -d --name ronfire \
-  --mount "type=bind,source=$PWD/static,target=/app,readonly" \
-  --mount "type=bind,source=$socket_dir,target=/run/ronfire" \
-  ronfire /run/ronfire/ronfire.sock --root /app
-```
-
-Once the socket appears, try a request and then stop the container:
-
-```sh
-curl --unix-socket "$socket_dir/ronfire.sock" http://localhost/
-docker stop ronfire
-rm -f "$socket_dir/ronfire.sock"
-rmdir "$socket_dir"
-```
-
-To load plugins in the container, mount the config file read-only and pass
-its container path with `--config`.
 
 ## Development
 

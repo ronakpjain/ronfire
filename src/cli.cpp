@@ -73,10 +73,12 @@ runtime::Expected<Args, std::string> parse_args(
     const bool is_config = flag == "--config";
     const bool is_root = flag == "--root";
     const bool is_port = flag == "--port";
+    const bool is_http_port = flag == "--http-port";
     const bool is_cert = flag == "--tls-cert";
     const bool is_key = flag == "--tls-key";
     const bool is_host = flag == "--tls-host";
-    if (is_config || is_root || is_port || is_cert || is_key || is_host) {
+    if (is_config || is_root || is_port || is_http_port || is_cert || is_key ||
+        is_host) {
       std::string value;
       if (equals == std::string::npos && i + 1 < args.size()) {
         value = args[++i];
@@ -84,16 +86,21 @@ runtime::Expected<Args, std::string> parse_args(
         value = arg.substr(equals + 1);
       } else {
         return Result::fail(std::string(flag) +
-                            (is_port ? " requires a port"
-                                     : is_host ? " requires a hostname"
-                                               : " requires a path"));
+                            (is_port || is_http_port
+                                 ? " requires a port"
+                                 : is_host ? " requires a hostname"
+                                           : " requires a path"));
       }
-      if (is_port) {
+      if (is_port || is_http_port) {
         int port = 0;
         if (!ParsePort(value, port)) {
           return Result::fail("invalid port: " + value);
         }
-        parsed.port = port;
+        if (is_port) {
+          parsed.port = port;
+        } else {
+          parsed.http_port = port;
+        }
         continue;
       }
       if (is_host) {
@@ -151,6 +158,13 @@ runtime::Expected<Args, std::string> parse_args(
   }
   if (auto error = finish_identity()) {
     return Result::fail(std::move(*error));
+  }
+  if (parsed.http_port.has_value() && !parsed.port.has_value()) {
+    return Result::fail("cannot combine --http-port without --port");
+  }
+  if (parsed.http_port.has_value() && parsed.port.has_value() &&
+      *parsed.http_port != 0 && *parsed.http_port == *parsed.port) {
+    return Result::fail("--http-port must differ from --port");
   }
   if (have_socket && parsed.port.has_value()) {
     return Result::fail("cannot combine a socket path with --port");
