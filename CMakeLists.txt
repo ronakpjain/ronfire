@@ -18,6 +18,7 @@ find_package(OpenSSL REQUIRED COMPONENTS SSL Crypto)
 
 add_library(ronfire_lib STATIC
   src/acme/crypto.cpp
+  src/auth.cpp
   src/cli.cpp
   src/handler.cpp
   src/hpack.cpp
@@ -49,6 +50,7 @@ if(BUILD_TESTING)
       tests/test_acme_crypto.cpp
       tests/test_runtime.cpp
       tests/test_cli.cpp
+      tests/test_auth.cpp
       tests/test_hpack.cpp
       tests/test_http.cpp
       tests/test_http2.cpp
