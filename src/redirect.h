@@ -46,8 +46,8 @@ struct RedirectResult {
  *
  * @param request Parsed plaintext request.
  * @param policy Allowed exact hostnames and the public HTTPS port.
- * @return A complete response; @ref RedirectResult::redirected distinguishes a
- *         308 redirect from a 400 rejection.
+ * @return A complete response; @c redirected is true for a 308 redirect
+ *         and false for a 400 rejection.
  */
 RedirectResult MakeHttpsRedirect(const HttpRequest& request,
                                  const RedirectPolicy& policy);
