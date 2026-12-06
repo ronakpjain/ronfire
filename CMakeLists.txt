@@ -25,6 +25,7 @@ add_library(ronfire_lib STATIC
   src/runtime/io.cpp
   src/server.cpp
   src/static_files.cpp
+  src/tls.cpp
   src/transport.cpp
 )
 target_include_directories(ronfire_lib PUBLIC src)
@@ -42,6 +43,7 @@ if(BUILD_TESTING)
       tests/test_cli.cpp
       tests/test_http.cpp
       tests/test_static.cpp
+      tests/test_tls.cpp
       tests/test_transport.cpp
       tests/test_plugins.cpp
       tests/test_proxy.cpp

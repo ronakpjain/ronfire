@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "http.h"
 #include "runtime/io.h"
@@ -23,7 +24,17 @@ class DocumentRoot {
   /**
    * @brief Canonicalizes an existing directory.
    * @param root Existing document root directory.
-   * @param denied Optional path to exclude if it can be canonicalized at startup.
+   * @param denied Paths to exclude if they can be canonicalized at startup,
+   *        such as the plugin configuration and TLS private key.
+   * @return An initialized resolver, or an error if the root is not a directory.
+   */
+  static runtime::Expected<DocumentRoot, std::string> make(
+      const std::string& root, const std::vector<std::string>& denied);
+
+  /**
+   * @brief Single-path compatibility overload for #make.
+   * @param root Existing document root directory.
+   * @param denied Optional path to exclude.
    * @return An initialized resolver, or an error if the root is not a directory.
    */
   static runtime::Expected<DocumentRoot, std::string> make(
@@ -46,7 +57,7 @@ class DocumentRoot {
 
  private:
   std::string canonical_root_;
-  std::optional<std::string> denied_;
+  std::vector<std::string> denied_;
   mutable std::unordered_map<std::string, std::string> cache_;
   /**
    * @brief Checks candidates without consulting or updating the cache.

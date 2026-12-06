@@ -3,6 +3,8 @@
 #include "transport.h"
 
 #include <netinet/in.h>
+
+#include "tls.h"
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -149,9 +151,19 @@ runtime::Task<runtime::Expected<int>> accept_once(
   }
 }
 
-runtime::Task<runtime::Expected<bool>> send_response(int fd,
-                                                      const HttpResponse& response,
-                                                      const AsyncLogger* logger) {
+namespace {
+
+/**
+ * @brief Sends response segments over plain TCP/Unix or an established TLS session.
+ * @param fd Borrowed non-blocking client descriptor.
+ * @param ssl Established session, or @c nullptr for plain transport.
+ * @param response Response segments to send.
+ * @param logger Optional failure logger.
+ * @return A task yielding true on success or an I/O error.
+ */
+runtime::Task<runtime::Expected<bool>> SendResponse(
+    int fd, struct ssl_st* ssl, const HttpResponse& response,
+    const AsyncLogger* logger) {
   using Result = runtime::Expected<bool>;
   const auto report = [logger](const std::string& message) {
     if (logger != nullptr) {
@@ -160,6 +172,23 @@ runtime::Task<runtime::Expected<bool>> send_response(int fd,
       std::fprintf(stderr, "%s\n", message.c_str());
     }
   };
+  if (ssl != nullptr) {
+    std::string wire;
+    wire.reserve(response.status.size() + response.headers.size() +
+                 response.body.size());
+    wire += response.status;
+    wire += response.headers;
+    wire.append(response.body.begin(), response.body.end());
+    auto sent =
+        co_await tls_write_all(ssl, fd, wire.data(), wire.size(), std::nullopt);
+    if (!sent.has_value()) {
+      const int error = sent.error().err;
+      report(std::string("Failed to write TLS response: ") +
+             (error != 0 ? std::strerror(error) : "connection closed"));
+      co_return Result::fail(sent.error());
+    }
+    co_return Result::ok(true);
+  }
   // One writev per attempt sends status, headers, and body together.
   std::size_t done[3] = {0, 0, 0};
   const std::size_t totals[3] = {response.status.size(),
@@ -210,6 +239,19 @@ runtime::Task<runtime::Expected<bool>> send_response(int fd,
     co_return Result::fail(runtime::IoError{error, false});
   }
   co_return Result::ok(true);
+}
+
+}  // namespace
+
+runtime::Task<runtime::Expected<bool>> send_response(
+    int fd, const HttpResponse& response, const AsyncLogger* logger) {
+  co_return co_await SendResponse(fd, nullptr, response, logger);
+}
+
+runtime::Task<runtime::Expected<bool>> send_response(
+    int fd, struct ssl_st* ssl, const HttpResponse& response,
+    const AsyncLogger* logger) {
+  co_return co_await SendResponse(fd, ssl, response, logger);
 }
 
 }  // namespace ronfire

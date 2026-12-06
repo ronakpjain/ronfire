@@ -79,4 +79,21 @@ runtime::Task<runtime::Expected<bool>> send_response(
     int fd, const HttpResponse& response,
     const AsyncLogger* logger = nullptr);
 
+/**
+ * @brief Writes a response through an established TLS session.
+ *
+ * Segments are concatenated before encryption because OpenSSL has no
+ * scatter/gather equivalent to @c writev. Readiness waits have no send
+ * deadline, matching the plain transport.
+ *
+ * @param fd Borrowed non-blocking client descriptor associated with @p ssl.
+ * @param ssl Borrowed session kept alive until the task finishes.
+ * @param response Wire-ready response, kept alive until the task finishes.
+ * @param logger Optional logger for failures; stderr is used when @c nullptr.
+ * @return A task yielding @c true once all bytes are written, or an I/O error.
+ */
+runtime::Task<runtime::Expected<bool>> send_response(
+    int fd, struct ssl_st* ssl, const HttpResponse& response,
+    const AsyncLogger* logger = nullptr);
+
 }  // namespace ronfire

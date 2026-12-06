@@ -53,6 +53,16 @@ TEST(Static, DocumentRootContainment) {
   EXPECT_NE(response.headers.find("Content-Type: text/html"),
             std::string::npos);
   EXPECT_EQ(ronfire::guess_mime_type("/x/Resume.pdf"), "application/pdf");
+
+  // Every configured deny path is excluded, including a TLS key under the root.
+  WriteFile(root / "tls-key.pem", "private");
+  const auto denied_many = ronfire::DocumentRoot::make(
+      root.string(),
+      std::vector<std::string>{(root / "denied.txt").string(),
+                               (root / "tls-key.pem").string()});
+  ASSERT_TRUE(denied_many.has_value());
+  EXPECT_FALSE(denied_many.value().resolve("/denied.txt").has_value());
+  EXPECT_FALSE(denied_many.value().resolve("/tls-key.pem").has_value());
   fs::remove_all(base, ec);
 }
 

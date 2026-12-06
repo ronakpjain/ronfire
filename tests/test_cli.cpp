@@ -28,6 +28,14 @@ TEST(Cli, DefaultsAndFlags) {
   const auto equals = parse_args({"ronfire", "--port=0"});
   ASSERT_TRUE(equals.has_value());
   EXPECT_EQ(*equals.value().port, 0);
+  const auto tls = parse_args({"ronfire", "--port=8443",
+                               "--tls-cert=/tmp/cert.pem",
+                               "--tls-key", "/tmp/key.pem"});
+  ASSERT_TRUE(tls.has_value());
+  ASSERT_TRUE(tls.value().tls_cert_path.has_value());
+  ASSERT_TRUE(tls.value().tls_key_path.has_value());
+  EXPECT_EQ(*tls.value().tls_cert_path, "/tmp/cert.pem");
+  EXPECT_EQ(*tls.value().tls_key_path, "/tmp/key.pem");
 }
 
 /** @brief Checks rejection of unknown options, missing values, and extra paths. */

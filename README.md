@@ -6,9 +6,9 @@
 **A Unix socket web server for static sites and fixed upstream routes.**
 
 ronfire runs on Linux and macOS and is built with C++20. It listens on a Unix
-socket by default, or directly on a TCP port with `--port`. Connect over the
-socket for local use, bind TCP for network access, or put a reverse proxy such
-as Caddy in front to terminate HTTPS.
+socket by default, or directly on a TCP port with `--port`. Add a PEM
+certificate and key to terminate TLS itself, or put a reverse proxy such as
+Caddy in front.
 
 [Quick start](#quick-start) · [Configuration](#configuration) ·
 [Deployment](#deployment) · [Development](#development)
@@ -19,6 +19,8 @@ as Caddy in front to terminate HTTPS.
   in-memory file caching.
 - **Listeners:** Unix stream socket by default, or a direct TCP port with
   `--port`.
+- **TLS:** native HTTPS with PEM certificate chains and private keys, TLS 1.2
+  or newer, and ALPN. The private key is excluded from static routing.
 - **HTTP:** HTTP/1.0 and HTTP/1.1, `GET` and `HEAD`, persistent connections,
   and single byte-range responses.
 - **Upstream routes:** a compiled-in plugin for fixed HTTP or HTTPS
@@ -68,6 +70,30 @@ The TCP listener binds the wildcard address on all interfaces. Use a firewall
 or a loopback-only reverse proxy when the site should not be reachable from
 other hosts.
 
+### HTTPS
+
+Pass a PEM certificate chain and its matching private key with `--port`.
+For a local self-signed certificate:
+
+```sh
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+  -keyout key.pem -out cert.pem -subj '/CN=localhost' \
+  -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1'
+./build/ronfire --port 8443 --tls-cert cert.pem --tls-key key.pem --root ./static
+curl --fail --insecure https://localhost:8443/
+```
+
+The certificate file may contain a chain, with the leaf first. The key must be
+unencrypted PEM and match the certificate. TLS 1.2 is the minimum version.
+ALPN currently advertises `http/1.1` and falls back to HTTP/1.1 when the client
+does not send ALPN. Clients still verify the certificate and hostname; the
+sample above uses `--insecure` only because its certificate is self-signed.
+TLS is available only with `--port`, not the Unix socket.
+
+Keep the private key outside the document root. ronfire also denies the key's
+canonical path during static resolution, so a request for the exact file
+returns 404, but not placing it under `--root` is the primary protection.
+
 For a prebuilt Linux x86-64 binary, see the [latest release](https://github.com/ronakpjain/ronfire/releases/latest).
 
 ## Configuration
@@ -75,18 +101,21 @@ For a prebuilt Linux x86-64 binary, see the [latest release](https://github.com/
 ### Command line
 
 ```text
-ronfire [socket-path] [--port PORT] [--root PATH] [--config PATH]
+ronfire [socket-path] [--port PORT [--tls-cert PATH --tls-key PATH]]
+        [--root PATH] [--config PATH]
 ```
 
 | Argument | Default | Description |
 | --- | --- | --- |
 | `socket-path` | `/tmp/ronfire.sock` | Unix socket to bind. Its parent directory must exist. Startup unlinks any existing entry at this path. |
 | `--port PORT` | Off | Bind a TCP listener on this port instead of a Unix socket. The wildcard address accepts IPv6 and, through a dual-stack listener, IPv4 clients. |
+| `--tls-cert PATH` | Off | PEM certificate chain for HTTPS. Requires `--port` and `--tls-key`. |
+| `--tls-key PATH` | Off | Unencrypted PEM private key matching the certificate. Keep it outside the document root. |
 | `--root PATH` | Current directory | Document root for static files. Use a directory containing only files intended for serving. |
 | `--config PATH` | `./ronfire.conf` | Plugin configuration loaded at startup. The default file is optional; an explicitly supplied file must be readable. |
 
 Path and port options also accept `--option=VALUE`. A positional socket path
-and `--port` are mutually exclusive.
+and `--port` are mutually exclusive. The TLS flags must be supplied together.
 
 ### Static files
 

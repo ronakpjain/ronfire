@@ -6,6 +6,8 @@
 #include <limits>
 #include <utility>
 
+#include "tls.h"
+
 namespace ronfire {
 namespace {
 
@@ -307,6 +309,9 @@ RequestReadError RequestReadError::timed_out() {
 
 BufferedReader::BufferedReader(int fd) : fd_(fd) {}
 
+BufferedReader::BufferedReader(int fd, struct ssl_st* ssl)
+    : fd_(fd), ssl_(ssl) {}
+
 runtime::Task<runtime::Expected<std::optional<HttpRequest>, RequestReadError>>
 BufferedReader::read_next(std::optional<runtime::TimePoint> deadline) {
   using Result =
@@ -327,7 +332,10 @@ BufferedReader::read_next(std::optional<runtime::TimePoint> deadline) {
       co_return Result::fail(RequestReadError::header_too_large());
     }
     char chunk[16384];
-    auto got = co_await runtime::read_once(fd_, chunk, sizeof(chunk), deadline);
+    auto got = ssl_ != nullptr
+                   ? co_await tls_read(ssl_, fd_, chunk, sizeof(chunk), deadline)
+                   : co_await runtime::read_once(fd_, chunk, sizeof(chunk),
+                                                 deadline);
     if (!got.has_value()) {
       if (got.error().timed_out) {
         co_return Result::fail(RequestReadError::timed_out());

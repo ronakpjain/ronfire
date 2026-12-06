@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <unordered_map>
@@ -141,7 +142,7 @@ std::optional<std::string> parse_request(const std::string& request,
 }
 
 runtime::Expected<DocumentRoot, std::string> DocumentRoot::make(
-    const std::string& root, const std::optional<std::string>& denied) {
+    const std::string& root, const std::vector<std::string>& denied) {
   using Result = runtime::Expected<DocumentRoot, std::string>;
   auto canonical = Canonicalize(root);
   struct stat info {};
@@ -151,10 +152,20 @@ runtime::Expected<DocumentRoot, std::string> DocumentRoot::make(
   }
   DocumentRoot result;
   result.canonical_root_ = *canonical;
-  if (denied.has_value()) {
-    result.denied_ = Canonicalize(*denied);
+  for (const auto& path : denied) {
+    if (auto canonical_denied = Canonicalize(path)) {
+      result.denied_.push_back(std::move(*canonical_denied));
+    }
   }
   return Result::ok(std::move(result));
+}
+
+runtime::Expected<DocumentRoot, std::string> DocumentRoot::make(
+    const std::string& root, const std::optional<std::string>& denied) {
+  if (!denied.has_value()) {
+    return make(root, std::vector<std::string>{});
+  }
+  return make(root, std::vector<std::string>{*denied});
 }
 
 std::optional<std::string> DocumentRoot::resolve(const std::string& path) const {
@@ -222,8 +233,9 @@ std::optional<std::string> DocumentRoot::ResolveOnce(const std::string& path) co
     const std::size_t slash = canonical->rfind('/');
     const std::string name =
         slash == std::string::npos ? *canonical : canonical->substr(slash + 1);
-    if (!IsInsideRoot(*canonical, canonical_root_) ||
-        (denied_.has_value() && *canonical == *denied_) ||
+    const bool denied =
+        std::find(denied_.begin(), denied_.end(), *canonical) != denied_.end();
+    if (!IsInsideRoot(*canonical, canonical_root_) || denied ||
         name == "app.log" || !IsRegularFile(*canonical)) {
       continue;
     }

@@ -43,9 +43,12 @@ runtime::Expected<Args, std::string> parse_args(
     const std::string& arg = args[i];
     const auto equals = arg.find('=');
     const auto flag = std::string_view(arg).substr(0, equals);
-    if (flag == "--config" || flag == "--root" || flag == "--port") {
-      const bool is_config = flag == "--config";
-      const bool is_port = flag == "--port";
+    const bool is_config = flag == "--config";
+    const bool is_root = flag == "--root";
+    const bool is_port = flag == "--port";
+    const bool is_cert = flag == "--tls-cert";
+    const bool is_key = flag == "--tls-key";
+    if (is_config || is_root || is_port || is_cert || is_key) {
       std::string value;
       if (equals == std::string::npos && i + 1 < args.size()) {
         value = args[++i];
@@ -61,6 +64,14 @@ runtime::Expected<Args, std::string> parse_args(
           return Result::fail("invalid port: " + value);
         }
         parsed.port = port;
+        continue;
+      }
+      if (is_cert) {
+        parsed.tls_cert_path = std::move(value);
+        continue;
+      }
+      if (is_key) {
+        parsed.tls_key_path = std::move(value);
         continue;
       }
       std::string& path = is_config ? parsed.config_path : parsed.root_path;

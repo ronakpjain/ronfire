@@ -17,15 +17,18 @@ struct Args {
   bool config_explicit = false;                  ///< True when --config given.
   std::string root_path = ".";                   ///< Document root.
   std::optional<int> port;                       ///< TCP port instead of a Unix socket.
+  std::optional<std::string> tls_cert_path;      ///< PEM certificate chain for HTTPS.
+  std::optional<std::string> tls_key_path;       ///< PEM private key for HTTPS.
 };
 
 /**
- * @brief Parses one optional socket path and the @c --root, @c --config, and
- *        @c --port options.
+ * @brief Parses one optional socket path and the @c --root, @c --config,
+ *        @c --port, @c --tls-cert, and @c --tls-key options.
  *
  * Path options accept a separate argument or an equals sign, such as
  * @c --root=public. If an option appears more than once, its last value wins.
- * A positional socket path and @c --port are mutually exclusive.
+ * A positional socket path and @c --port are mutually exclusive. TLS flags
+ * are validated as a pair and require @c --port at startup.
  *
  * @param args Process arguments, with the program name at index zero when present.
  * @return Parsed options, or an error explaining an unknown option, missing

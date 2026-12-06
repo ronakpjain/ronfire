@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -15,6 +16,7 @@
 #include "http.h"
 #include "plugins.h"
 #include "static_files.h"
+#include "tls.h"
 #include "transport.h"
 
 namespace ronfire {
@@ -34,11 +36,12 @@ void PrependConnection(HttpResponse& response, bool keep_alive) {
 /**
  * @brief Writes an HTML error that advertises @c Connection: @c close.
  * @param fd Borrowed client descriptor; the caller closes it.
+ * @param ssl Established TLS session, or @c nullptr for plain transport.
  * @param status Complete status line including CRLF.
  * @param body HTML payload.
  * @return A task that completes after the send attempt.
  */
-runtime::Task<void> SendSimple(int fd, const std::string& status,
+runtime::Task<void> SendSimple(int fd, SSL* ssl, const std::string& status,
                                const std::string& body) {
   HttpResponse response;
   response.status = status;
@@ -46,7 +49,7 @@ runtime::Task<void> SendSimple(int fd, const std::string& status,
                      std::to_string(body.size()) +
                      "\r\nContent-Type: text/html\r\n\r\n";
   response.body.assign(body.begin(), body.end());
-  co_await send_response(fd, response, nullptr);
+  co_await send_response(fd, ssl, response, nullptr);
 }
 
 /**
@@ -84,33 +87,34 @@ runtime::Task<HttpResponse> HandleRequest(const HttpRequest& request,
 }
 
 /**
- * @brief Reads and serves requests in order on one connection.
+ * @brief Reads and serves HTTP/1.x requests in order on one connection.
  * @param fd Accepted descriptor, closed when the request loop exits normally.
+ * @param ssl Established TLS session, or @c nullptr for plain transport.
  * @param routes Plugin route table.
  * @param document_root Shared document root.
  * @param cache Shared cache.
  * @param logger Logger for read and write failures.
  * @return A task that finishes when the request loop ends.
  */
-runtime::Task<void> HandleConnection(int fd, RouteConfig& routes,
+runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
                                      const DocumentRoot& document_root,
                                      TtlCache& cache,
                                      const AsyncLogger& logger) {
-  BufferedReader reader(fd);
+  BufferedReader reader(fd, ssl);
   for (;;) {
     auto deadline = runtime::Clock::now() + kRequestIdleTimeout;
     auto request = co_await reader.read_next(deadline);
     if (!request.has_value()) {
       switch (request.error().kind) {
         case RequestReadError::Kind::HeaderTooLarge: {
-          co_await SendSimple(fd,
+          co_await SendSimple(fd, ssl,
                               "HTTP/1.1 431 Request Header Fields Too Large\r\n",
                               "<h1>431 Request Header Fields Too Large</h1>");
           break;
         }
         case RequestReadError::Kind::Malformed: {
           logger.log("Malformed request: " + request.error().message);
-          co_await SendSimple(fd, "HTTP/1.1 400 Bad Request\r\n",
+          co_await SendSimple(fd, ssl, "HTTP/1.1 400 Bad Request\r\n",
                               "<h1>400 Bad Request</h1>");
           break;
         }
@@ -120,7 +124,7 @@ runtime::Task<void> HandleConnection(int fd, RouteConfig& routes,
           break;
         }
         case RequestReadError::Kind::TimedOut: {
-          co_await SendSimple(fd, "HTTP/1.1 408 Request Timeout\r\n",
+          co_await SendSimple(fd, ssl, "HTTP/1.1 408 Request Timeout\r\n",
                               "<h1>408 Request Timeout</h1>");
           break;
         }
@@ -135,12 +139,57 @@ runtime::Task<void> HandleConnection(int fd, RouteConfig& routes,
     HttpResponse response =
         co_await HandleRequest(parsed, routes, document_root, cache);
     PrependConnection(response, keep_alive);
-    co_await send_response(fd, response, &logger);
+    co_await send_response(fd, ssl, response, &logger);
     if (!keep_alive) {
       break;
     }
   }
   ::close(fd);
+}
+
+/**
+ * @brief Performs an optional TLS handshake and dispatches the connection.
+ *
+ * One coroutine owns the descriptor and SSL session for the whole connection.
+ * HTTP/2 multiplexing is driven from the same owner in a later layer so no
+ * two coroutines ever wait on the same descriptor.
+ *
+ * @param fd Accepted non-blocking descriptor, closed on every path.
+ * @param tls Shared server context, or @c nullptr for plain TCP/Unix.
+ * @param routes Plugin route table.
+ * @param document_root Shared document root.
+ * @param cache Shared cache.
+ * @param logger Logger for handshake and request failures.
+ * @return A task that finishes when the connection closes.
+ */
+runtime::Task<void> ServeConnection(int fd, const TlsContext* tls,
+                                    RouteConfig& routes,
+                                    const DocumentRoot& document_root,
+                                    TtlCache& cache,
+                                    const AsyncLogger& logger) {
+  if (tls == nullptr) {
+    co_await HandleConnection(fd, nullptr, routes, document_root, cache,
+                              logger);
+    co_return;
+  }
+  SSL* ssl = SSL_new(tls->context());
+  if (ssl == nullptr) {
+    logger.log("TLS session setup failed");
+    ::close(fd);
+    co_return;
+  }
+  SSL_set_fd(ssl, fd);
+  SSL_set_accept_state(ssl);
+  auto handshake =
+      co_await tls_accept(ssl, fd, runtime::Clock::now() + kRequestIdleTimeout);
+  if (!handshake.has_value()) {
+    logger.log(handshake.error());
+    SSL_free(ssl);
+    ::close(fd);
+    co_return;
+  }
+  co_await HandleConnection(fd, ssl, routes, document_root, cache, logger);
+  SSL_free(ssl);
 }
 
 }  // namespace
@@ -151,6 +200,24 @@ runtime::Task<void> run(std::vector<std::string> args) {
     throw std::runtime_error(parsed.error());
   }
   const Args& options = parsed.value();
+  const bool have_cert = options.tls_cert_path.has_value();
+  const bool have_key = options.tls_key_path.has_value();
+  if (have_cert != have_key) {
+    throw std::runtime_error("--tls-cert and --tls-key must be used together");
+  }
+  if (have_cert && !options.port.has_value()) {
+    throw std::runtime_error("TLS requires --port");
+  }
+  std::shared_ptr<TlsContext> tls;
+  if (have_cert) {
+    auto created = TlsContext::make(*options.tls_cert_path,
+                                    *options.tls_key_path,
+                                    /*enable_http2=*/false);
+    if (!created.has_value()) {
+      throw std::runtime_error(created.error());
+    }
+    tls = std::move(created.value());
+  }
   const PluginRegistry registry = PluginRegistry::with_builtins();
   RouteConfig routes;
   try {
@@ -160,7 +227,11 @@ runtime::Task<void> run(std::vector<std::string> args) {
     throw std::runtime_error(error.what());
   }
   TtlCache cache;
-  auto document_root = DocumentRoot::make(options.root_path, options.config_path);
+  std::vector<std::string> denied{options.config_path};
+  if (options.tls_key_path.has_value()) {
+    denied.push_back(*options.tls_key_path);
+  }
+  auto document_root = DocumentRoot::make(options.root_path, denied);
   if (!document_root.has_value()) {
     throw std::runtime_error(document_root.error());
   }
@@ -181,8 +252,9 @@ runtime::Task<void> run(std::vector<std::string> args) {
       }
       throw std::runtime_error(std::strerror(accepted.error().err));
     }
-    runtime::EventLoop::current()->spawn(HandleConnection(
-        accepted.value(), routes, document_root.value(), cache, logger));
+    runtime::EventLoop::current()->spawn(ServeConnection(
+        accepted.value(), tls.get(), routes, document_root.value(), cache,
+        logger));
   }
 }
 

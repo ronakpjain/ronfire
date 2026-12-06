@@ -13,6 +13,8 @@
 #include "runtime/loop.h"
 #include "runtime/task.h"
 
+struct ssl_st;
+
 namespace ronfire {
 
 /** @brief Buffered response split into consecutive wire segments. */
@@ -110,10 +112,17 @@ inline constexpr auto kRequestIdleTimeout = std::chrono::seconds(30);
 class BufferedReader {
  public:
   /**
-   * @brief Attaches the reader to an existing connection.
+   * @brief Attaches the reader to an existing plain connection.
    * @param fd Borrowed non-blocking descriptor kept open by the caller.
    */
   explicit BufferedReader(int fd);
+
+  /**
+   * @brief Attaches the reader to a TLS connection.
+   * @param fd Borrowed non-blocking descriptor associated with @p ssl.
+   * @param ssl Borrowed established session kept alive by the caller.
+   */
+  BufferedReader(int fd, struct ssl_st* ssl);
 
   /**
    * @brief Consumes one header block and enforces #kMaxRequestHeaderBytes.
@@ -135,6 +144,7 @@ class BufferedReader {
 
  private:
   int fd_;
+  struct ssl_st* ssl_ = nullptr;
   std::string buffer_;
 };
 
