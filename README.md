@@ -234,7 +234,7 @@ the runtime guide explains scheduling, I/O, and task ownership. See
 
 Use a single-line commit message in the form `type(scope): describe the change`,
 for example `docs(readme): clarify socket setup`. Leave the message body empty.
-CI checks new commits; enable the same check locally from the repository root:
+Enable the local `commit-msg` hook from the repository root:
 
 ```sh
 git config --local core.hooksPath "$(git rev-parse --show-toplevel)/.githooks"
