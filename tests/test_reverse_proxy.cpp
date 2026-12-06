@@ -725,7 +725,7 @@ TEST(ReverseProxy, ForwardsRequestAndResponse) {
             std::string::npos);
   EXPECT_NE(captured.find("X-Keep: yes"), std::string::npos);
   EXPECT_NE(captured.find("Content-Length: 7"), std::string::npos);
-  EXPECT_NE(captured.find("Connection: close"), std::string::npos);
+  EXPECT_NE(captured.find("Connection: keep-alive"), std::string::npos);
   EXPECT_EQ(captured.find("X-Hop"), std::string::npos);
   EXPECT_EQ(captured.find("X-Forwarded-For"), std::string::npos);
   EXPECT_NE(captured.find("payload"), std::string::npos);
@@ -934,7 +934,7 @@ TEST(ReverseProxy, RejectsUpgrade) {
   };
   EXPECT_EQ(block_on(scenario()), "HTTP/1.1 502 Bad Gateway\r\n");
   EXPECT_EQ(captured.find("Upgrade:"), std::string::npos);
-  EXPECT_NE(captured.find("Connection: close"), std::string::npos);
+  EXPECT_NE(captured.find("Connection: keep-alive"), std::string::npos);
 }
 
 /** @brief Leaves a non-101 backend answer on the ordinary response path. */
@@ -968,6 +968,33 @@ TEST(ReverseProxy, WebSocketNonSwitchingResponsePassesThrough) {
                           std::to_string(server.port) + "\r\n"),
             std::string::npos);
   EXPECT_EQ(captured.find("Host: local\r\n"), std::string::npos);
+  EXPECT_EQ(server.accepted.load(), 1);
+}
+
+/** @brief Leaves an accepted upgrade connection outside the idle pool. */
+TEST(ReverseProxy, WebSocketUpgradeNeverPools) {
+  UpstreamServer server;
+  std::string captured;
+  const auto before = ronfire::upstream::default_connection_pool().stats();
+  const std::size_t idle_before =
+      ronfire::upstream::default_connection_pool().idle_count();
+  auto scenario = [&]() -> Task<std::optional<ronfire::PluginDispatchResult>> {
+    EventLoop::current()->spawn(ServeOnce(
+        &server,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+        &captured));
+    co_return co_await DispatchResult(
+        ConfigText("/ws", "", server.url()), WebSocketRequest("/ws"));
+  };
+  const auto result = block_on(scenario());
+  ASSERT_TRUE(result.has_value());
+  EXPECT_TRUE(result->upgrade.has_value());
+  const auto after = ronfire::upstream::default_connection_pool().stats();
+  EXPECT_EQ(after.released, before.released);
+  EXPECT_EQ(ronfire::upstream::default_connection_pool().idle_count(),
+            idle_before);
   EXPECT_EQ(server.accepted.load(), 1);
 }
 

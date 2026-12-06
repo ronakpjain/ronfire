@@ -71,6 +71,7 @@ if(BUILD_TESTING)
       tests/test_tls.cpp
       tests/test_transport.cpp
       tests/test_tunnel.cpp
+      tests/test_upstream_pool.cpp
       tests/test_websocket.cpp
       tests/test_websocket_proxy.cpp
       tests/test_plugins.cpp

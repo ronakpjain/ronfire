@@ -7,13 +7,19 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "plugins/upstream.h"
 #include "test_util.h"
 #include "tls.h"
 
@@ -650,4 +656,153 @@ TEST(Tls, SnapshotSwapKeepsAcceptedContext) {
   EXPECT_FALSE(empty.current());
   EXPECT_FALSE(empty.swap(old_store.value()));
   EXPECT_EQ(empty.current(), old_store.value());
+}
+
+namespace {
+
+/** @brief Owns an ephemeral loopback HTTPS listener for pool reuse tests. */
+struct TlsPoolListener {
+  int fd = -1;  ///< Owned listening descriptor.
+  int port = 0; ///< Ephemeral port assigned by the kernel.
+
+  TlsPoolListener() {
+    fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_GE(fd, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(0x7F000001u);
+    address.sin_port = 0;
+    EXPECT_TRUE(::bind(fd, reinterpret_cast<const sockaddr*>(&address),
+                       sizeof(address)) == 0);
+    EXPECT_TRUE(::listen(fd, 8) == 0);
+    socklen_t length = sizeof(address);
+    EXPECT_TRUE(::getsockname(fd, reinterpret_cast<sockaddr*>(&address),
+                              &length) == 0);
+    port = ntohs(address.sin_port);
+    set_nonblocking(fd);
+  }
+  ~TlsPoolListener() {
+    if (fd >= 0) {
+      ::close(fd);
+    }
+  }
+  TlsPoolListener(const TlsPoolListener&) = delete;
+  TlsPoolListener& operator=(const TlsPoolListener&) = delete;
+
+  /** @return An HTTPS origin for this listener. */
+  std::string url() const {
+    return "https://127.0.0.1:" + std::to_string(port);
+  }
+};
+
+/** @brief State shared with the detached TLS pool server. */
+struct TlsPoolState {
+  SSL_CTX* context = nullptr; ///< Borrowed server context.
+  int listener = -1; ///< Borrowed listening descriptor.
+  std::atomic<int> accepted{0}; ///< Number of accepted connections.
+  std::atomic<int> requests{0}; ///< Number of served requests.
+  bool done = false; ///< Set after the exchange finishes.
+};
+
+/**
+ * @brief Serves several keep-alive requests on one TLS connection.
+ * @param state Shared server state.
+ * @param request_count Number of requests to serve before closing.
+ * @return A task completing after the connection closes.
+ */
+Task<void> ServeTlsPool(TlsPoolState* state, int request_count) {
+  auto fd = co_await ronfire::accept_once(state->listener, std::nullopt);
+  if (!fd.has_value()) {
+    state->done = true;
+    co_return;
+  }
+  state->accepted.fetch_add(1);
+  SSL* ssl = SSL_new(state->context);
+  if (ssl == nullptr) {
+    ::close(fd.value());
+    state->done = true;
+    co_return;
+  }
+  SSL_set_fd(ssl, fd.value());
+  auto accepted = co_await ronfire::tls_accept(
+      ssl, fd.value(), Clock::now() + std::chrono::seconds(3));
+  if (accepted.has_value()) {
+    ronfire::BufferedReader reader(fd.value(), ssl);
+    for (int i = 0; i < request_count; ++i) {
+      auto request = co_await reader.read_next(
+          Clock::now() + std::chrono::seconds(3));
+      if (!request.has_value() || !request.value().has_value()) {
+        break;
+      }
+      state->requests.fetch_add(1);
+      ronfire::HttpResponse response;
+      response.status = "HTTP/1.1 200 OK\r\n";
+      response.headers = "Content-Length: 5\r\n\r\n";
+      response.body = {'h', 'e', 'l', 'l', 'o'};
+      auto sent = co_await ronfire::send_response(fd.value(), ssl, response,
+                                                  nullptr);
+      if (!sent.has_value()) {
+        break;
+      }
+    }
+  }
+  SSL_free(ssl);
+  ::close(fd.value());
+  state->done = true;
+}
+
+}  // namespace
+
+/** @brief Reuses one verified TLS connection for a second upstream request. */
+TEST(Tls, UpstreamPoolReusesTlsConnection) {
+  PemFiles files("tls-upstream-pool");
+  auto context = ronfire::TlsContext::make(files.cert.string(),
+                                           files.key.string(), false);
+  ASSERT_TRUE(context.has_value()) << context.error();
+  TlsPoolListener listener;
+  TlsPoolState state;
+  state.context = context.value()->context();
+  state.listener = listener.fd;
+
+  const char* previous = std::getenv("SSL_CERT_FILE");
+  const std::string previous_value = previous == nullptr ? "" : previous;
+  ASSERT_EQ(::setenv("SSL_CERT_FILE", files.cert.c_str(), 1), 0);
+  struct EnvironmentGuard {
+    bool had_previous = false;
+    std::string value;
+    ~EnvironmentGuard() {
+      if (had_previous) {
+        ::setenv("SSL_CERT_FILE", value.c_str(), 1);
+      } else {
+        ::unsetenv("SSL_CERT_FILE");
+      }
+    }
+  } guard{previous != nullptr, previous_value};
+
+  auto scenario = [&]() -> Task<bool> {
+    EventLoop::current()->spawn(ServeTlsPool(&state, 2));
+    std::string error;
+    auto url = ronfire::upstream::parse_url(listener.url(), error);
+    if (!url.has_value()) {
+      co_return false;
+    }
+    ronfire::upstream::ConnectionPool pool;
+    ronfire::upstream::Request request;
+    request.method = "GET";
+    request.target = "/one";
+    request.deadline = Clock::now() + std::chrono::seconds(3);
+    request.max_response_bytes = 1024;
+    auto first =
+        co_await ronfire::upstream::perform(*url, request, pool);
+    request.target = "/two";
+    auto second =
+        co_await ronfire::upstream::perform(*url, request, pool);
+    for (int i = 0; i < 100 && !state.done; ++i) {
+      co_await sleep(std::chrono::milliseconds(5));
+    }
+    co_return first.has_value() && second.has_value() &&
+        state.accepted.load() == 1 && state.requests.load() == 2 &&
+        pool.stats().hits == 1 && pool.stats().released == 2;
+  };
+  EXPECT_TRUE(block_on(scenario()));
 }
