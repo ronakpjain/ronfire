@@ -1,7 +1,10 @@
 /** @file test_tls.cpp @brief TLS context, ALPN, and encrypted request tests. */
 
+#include <openssl/bio.h>
 #include <openssl/err.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
+#include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
 #include <chrono>
@@ -17,6 +20,20 @@
 using namespace testutil;
 
 namespace {
+
+/**
+ * @brief Parses one null-terminated PEM certificate.
+ * @param pem Complete PEM certificate text.
+ * @return An owned certificate, or a null pointer with the deleter installed.
+ */
+std::unique_ptr<X509, decltype(&X509_free)> ReadCertificate(const char* pem) {
+  BIO* raw = BIO_new_mem_buf(pem, -1);
+  if (raw == nullptr) {
+    return {nullptr, &X509_free};
+  }
+  std::unique_ptr<BIO, decltype(&BIO_free)> bio(raw, &BIO_free);
+  return {PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr), &X509_free};
+}
 
 constexpr char kCertificate[] = R"CERT(-----BEGIN CERTIFICATE-----
 MIIDBDCCAeygAwIBAgIUAWYVgolSTb4/P5+KRd1Eu9HWRrkwDQYJKoZIhvcNAQEL
@@ -411,6 +428,8 @@ TEST(Tls, SniSelectsCertificateAndAlpn) {
        {"alpha.example.test", alpha_cert, alpha_key}},
       /*enable_http2=*/true);
   ASSERT_TRUE(store.has_value()) << store.error();
+  const auto expected_certificate = ReadCertificate(kAlphaCertificate);
+  ASSERT_NE(expected_certificate.get(), nullptr);
 
   SocketPair pair;
   auto state = std::make_shared<TlsScenarioState>();
@@ -447,8 +466,8 @@ TEST(Tls, SniSelectsCertificateAndAlpn) {
     if (connected) {
       X509* peer = SSL_get1_peer_certificate(client);
       certificate_ok =
-          peer != nullptr &&
-          X509_check_host(peer, "alpha.example.test", 0, 0, nullptr) == 1;
+          peer != nullptr && expected_certificate != nullptr &&
+          X509_cmp(peer, expected_certificate.get()) == 0;
       X509_free(peer);
     }
     const std::string request = "GET /secure HTTP/1.1\r\nHost: alpha.example.test\r\n"

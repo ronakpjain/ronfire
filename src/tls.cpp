@@ -3,6 +3,7 @@
 #include "tls.h"
 
 #include <openssl/err.h>
+#include <openssl/x509_vfy.h>
 #include <openssl/x509v3.h>
 #include <poll.h>
 
@@ -10,6 +11,7 @@
 #include <cerrno>
 #include <climits>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -225,9 +227,42 @@ TlsContext::~TlsContext() {
 
 bool TlsContext::matches_hostname(const std::string& hostname) const {
   X509* certificate = SSL_CTX_get0_certificate(context_);
-  return certificate != nullptr &&
-         X509_check_host(certificate, hostname.c_str(), hostname.size(), 0,
-                         nullptr) == 1;
+  if (certificate == nullptr) {
+    return false;
+  }
+  std::unique_ptr<X509_STORE, decltype(&X509_STORE_free)> store(
+      X509_STORE_new(), &X509_STORE_free);
+  if (!store) {
+    return false;
+  }
+  if (X509_STORE_add_cert(store.get(), certificate) != 1) {
+    return false;
+  }
+  std::unique_ptr<X509_STORE_CTX, decltype(&X509_STORE_CTX_free)> verify(
+      X509_STORE_CTX_new(), &X509_STORE_CTX_free);
+  if (!verify) {
+    return false;
+  }
+  if (X509_STORE_CTX_init(verify.get(), store.get(), certificate, nullptr) !=
+      1) {
+    return false;
+  }
+  X509_VERIFY_PARAM* param = X509_STORE_CTX_get0_param(verify.get());
+  if (param == nullptr) {
+    return false;
+  }
+  if (X509_VERIFY_PARAM_set_flags(
+          param, X509_V_FLAG_PARTIAL_CHAIN | X509_V_FLAG_NO_CHECK_TIME) != 1) {
+    return false;
+  }
+  X509_VERIFY_PARAM_set_hostflags(
+      param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS |
+                 X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
+  if (X509_VERIFY_PARAM_set1_host(param, hostname.c_str(), hostname.size()) !=
+      1) {
+    return false;
+  }
+  return X509_verify_cert(verify.get()) == 1;
 }
 
 runtime::Expected<std::shared_ptr<TlsContextStore>, std::string>
