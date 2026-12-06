@@ -153,6 +153,7 @@ TEST(Plugins, PrefixAndHostSelection) {
       "[plugin.test.s]\nprefix = /strict\nhost = s.example\n", registry);
   EXPECT_FALSE(strict.match_for("/strict/x", "").has_value());
   EXPECT_FALSE(strict.match_for("/strict/x", "other.example").has_value());
+  EXPECT_FALSE(strict.match_for("/strict/x", "s.example:99999").has_value());
   EXPECT_TRUE(strict.match_for("/strict/x", "S.EXAMPLE:80").has_value());
 
   // Same prefix and host is ambiguous configuration.

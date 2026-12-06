@@ -374,8 +374,12 @@ std::optional<std::string> normalize_authority_host(
     host = value.substr(1, close - 1);
     const std::string tail = value.substr(close + 1);
     if (!tail.empty()) {
-      if (tail.front() != ':' || tail.size() == 1 ||
-          tail.find_first_not_of("0123456789", 1) != std::string::npos) {
+      if (tail.front() != ':' || tail.size() == 1) {
+        return std::nullopt;
+      }
+      const std::string port = tail.substr(1);
+      std::uint64_t parsed = 0;
+      if (!ParseU64(port, parsed) || parsed > 65535) {
         return std::nullopt;
       }
     }
@@ -386,8 +390,8 @@ std::optional<std::string> normalize_authority_host(
         return std::nullopt;
       }
       const std::string port = value.substr(first_colon + 1);
-      if (port.empty() ||
-          port.find_first_not_of("0123456789") != std::string::npos) {
+      std::uint64_t parsed = 0;
+      if (port.empty() || !ParseU64(port, parsed) || parsed > 65535) {
         return std::nullopt;
       }
       host = value.substr(0, first_colon);
