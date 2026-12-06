@@ -7,9 +7,6 @@
 #include <set>
 #include <utility>
 
-#include "plugins/proxy.h"
-#include "plugins/reverse_proxy.h"
-
 namespace ronfire {
 namespace {
 
@@ -177,14 +174,6 @@ std::optional<std::shared_ptr<PluginFactory>> PluginRegistry::factory(
   return it->second;
 }
 
-PluginRegistry PluginRegistry::with_builtins() {
-  PluginRegistry registry;
-  registry.register_plugin("proxy", std::make_shared<proxy::ProxyFactory>());
-  registry.register_plugin(
-      "reverse_proxy", std::make_shared<reverse_proxy::ReverseProxyFactory>());
-  return registry;
-}
-
 // --- validators --------------------------------------------------------------
 
 void validate_route_path(const std::string& path) {
@@ -227,10 +216,6 @@ void validate_header_value(const std::string& value) {
 }
 
 // --- config parsing ----------------------------------------------------------
-
-RouteConfig RouteConfig::parse(const std::string& contents) {
-  return parse_with_registry(contents, PluginRegistry::with_builtins());
-}
 
 RouteConfig RouteConfig::parse_with_registry(
     const std::string& contents, const PluginRegistry& registry) {

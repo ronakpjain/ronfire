@@ -39,6 +39,27 @@ add_library(ronfire_http STATIC
 target_include_directories(ronfire_http PUBLIC src)
 target_link_libraries(ronfire_http PUBLIC ronfire_runtime PRIVATE ronfire_tls)
 
+add_library(ronfire_routes STATIC src/plugins.cpp)
+target_include_directories(ronfire_routes PUBLIC src)
+target_link_libraries(ronfire_routes PUBLIC ronfire_http)
+
+add_library(ronfire_http_client STATIC src/plugins/upstream.cpp)
+target_include_directories(ronfire_http_client PUBLIC src)
+target_link_libraries(ronfire_http_client PUBLIC ronfire_http PRIVATE OpenSSL::SSL)
+
+add_library(ronfire_reverse_proxy STATIC
+  src/auth.cpp
+  src/plugins/builtins.cpp
+  src/plugins/proxy.cpp
+  src/plugins/reverse_proxy.cpp
+  src/websocket.cpp
+)
+target_include_directories(ronfire_reverse_proxy PUBLIC src)
+target_link_libraries(ronfire_reverse_proxy
+  PUBLIC ronfire_routes
+  PRIVATE ronfire_http_client OpenSSL::SSL OpenSSL::Crypto
+)
+
 add_library(ronfire_lib STATIC
   src/acme/challenges.cpp
   src/acme/client.cpp
@@ -47,22 +68,19 @@ add_library(ronfire_lib STATIC
   src/acme/json.cpp
   src/acme/upstream_transport.cpp
   src/acme/state.cpp
-  src/auth.cpp
   src/cli.cpp
   src/handler.cpp
   src/http2.cpp
-  src/plugins.cpp
-  src/plugins/proxy.cpp
-  src/plugins/reverse_proxy.cpp
-  src/plugins/upstream.cpp
   src/redirect.cpp
   src/server.cpp
   src/static_files.cpp
   src/tunnel.cpp
-  src/websocket.cpp
 )
 target_include_directories(ronfire_lib PUBLIC src)
-target_link_libraries(ronfire_lib PUBLIC ronfire_http ronfire_tls OpenSSL::Crypto)
+target_link_libraries(ronfire_lib
+  PUBLIC ronfire_routes ronfire_tls
+  PRIVATE ronfire_reverse_proxy ronfire_http_client OpenSSL::Crypto
+)
 
 add_executable(ronfire src/main.cpp)
 target_link_libraries(ronfire PRIVATE ronfire_lib)

@@ -398,9 +398,10 @@ timeout semantics.
    [`src/plugins.h`](../src/plugins.h). The factory validates the fields for
    one instance and returns a handler. The handler exposes an exact route and
    returns a buffered `HttpResponse` from its `dispatch()` coroutine.
-2. Add the implementation to `ronfire_lib` in
+2. Add the implementation to `ronfire_reverse_proxy` in
    [`CMakeLists.txt`](../CMakeLists.txt) and register the factory by name in
-   `PluginRegistry::with_builtins()` in [`src/plugins.cpp`](../src/plugins.cpp).
+   `PluginRegistry::with_builtins()` in
+   [`src/plugins/builtins.cpp`](../src/plugins/builtins.cpp).
 3. Rebuild the server and configure an instance using
    `[plugin.NAME.INSTANCE]`. The server dispatches matching requests to the
    handler before it attempts static file resolution. The shared dispatch
