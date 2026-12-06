@@ -257,21 +257,22 @@ OpenTlsChannel(int fd, const Url& url, runtime::TimePoint deadline) {
         MakeError(Error::Kind::Tls, "TLS session setup failed"));
   }
   SSL_set_fd(channel->ssl, fd);
-  X509_VERIFY_PARAM_set_hostflags(SSL_get0_param(channel->ssl),
+  X509_VERIFY_PARAM* const verification = SSL_get0_param(channel->ssl);
+  X509_VERIFY_PARAM_set_hostflags(verification,
                                   X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
   in_addr ipv4{};
   in6_addr ipv6{};
   const bool is_ip = ::inet_pton(AF_INET, url.host.c_str(), &ipv4) == 1 ||
                      ::inet_pton(AF_INET6, url.host.c_str(), &ipv6) == 1;
   if (is_ip) {
-    if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(channel->ssl),
-                                      url.host.c_str()) != 1) {
+    if (X509_VERIFY_PARAM_set1_ip_asc(verification, url.host.c_str()) != 1) {
       co_return Result::fail(
           MakeError(Error::Kind::Tls, "TLS host verification setup failed"));
     }
   } else {
     if (SSL_set_tlsext_host_name(channel->ssl, url.host.c_str()) != 1 ||
-        SSL_set1_host(channel->ssl, url.host.c_str()) != 1) {
+        X509_VERIFY_PARAM_set1_host(verification, url.host.c_str(),
+                                   url.host.size()) != 1) {
       co_return Result::fail(
           MakeError(Error::Kind::Tls, "TLS host verification setup failed"));
     }
