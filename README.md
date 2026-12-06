@@ -20,7 +20,8 @@ Caddy in front.
 - **Listeners:** Unix stream socket by default, or a direct TCP port with
   `--port`.
 - **TLS:** native HTTPS with PEM certificate chains and private keys, TLS 1.2
-  or newer, and ALPN. The private key is excluded from static routing.
+  or newer, ALPN, and Server Name Indication (SNI) selection across multiple
+  configured hostnames. Every private key is excluded from static routing.
 - **HTTP:** HTTP/2 over TLS with multiplexed streams and flow control, plus
   HTTP/1.0 and HTTP/1.1 fallback, `GET` and `HEAD`, persistent connections,
   and single byte-range responses.
@@ -99,9 +100,29 @@ curl --cacert cert.pem --http2 -o /dev/null \
   -w 'HTTP/%{http_version} %{http_code}\n' https://localhost:8443/
 ```
 
-Keep the private key outside the document root. ronfire also denies the key's
-canonical path during static resolution, so a request for the exact file
-returns 404, but not placing it under `--root` is the primary protection.
+To serve several hostnames from one listener, keep the default pair for clients
+that send no SNI and add a repeatable `--tls-host` group for each hostname:
+
+```sh
+./build/ronfire --port 8443 \
+  --tls-cert default.pem --tls-key default.key \
+  --tls-host example.test --tls-cert example.pem --tls-key example.key \
+  --tls-host www.example.test --tls-cert www.pem --tls-key www.key \
+  --root ./static
+```
+
+The default pair must come before the first `--tls-host`. Each named identity
+starts with `--tls-host NAME` and is completed by the following
+`--tls-cert`/`--tls-key` pair. Names are exact DNS names: they are lowercased,
+one trailing dot is removed, and wildcards or malformed labels are rejected.
+The leaf certificate for a named identity must match its hostname. A client
+that requests an unknown name falls back to the default certificate, or the
+handshake fails when no default was configured.
+
+Keep every private key outside the document root. ronfire also denies each
+configured key's canonical path during static resolution, so a request for the
+exact file returns 404, but not placing keys under `--root` is the primary
+protection.
 
 For a prebuilt Linux x86-64 binary, see the [latest release](https://github.com/ronakpjain/ronfire/releases/latest).
 
@@ -110,7 +131,9 @@ For a prebuilt Linux x86-64 binary, see the [latest release](https://github.com/
 ### Command line
 
 ```text
-ronfire [socket-path] [--port PORT [--tls-cert PATH --tls-key PATH]]
+ronfire [socket-path] [--port PORT]
+        [--tls-cert PATH --tls-key PATH
+         [--tls-host NAME --tls-cert PATH --tls-key PATH]...]
         [--root PATH] [--config PATH]
 ```
 
@@ -118,13 +141,15 @@ ronfire [socket-path] [--port PORT [--tls-cert PATH --tls-key PATH]]
 | --- | --- | --- |
 | `socket-path` | `/tmp/ronfire.sock` | Unix socket to bind. Its parent directory must exist. Startup unlinks any existing entry at this path. |
 | `--port PORT` | Off | Bind a TCP listener on this port instead of a Unix socket. The wildcard address accepts IPv6 and, through a dual-stack listener, IPv4 clients. |
-| `--tls-cert PATH` | Off | PEM certificate chain for HTTPS. Requires `--port` and `--tls-key`. |
+| `--tls-cert PATH` | Off | PEM certificate chain for HTTPS. Requires `--port` and `--tls-key`. Before the first `--tls-host`, this is the default identity; afterwards it belongs to the current hostname. |
 | `--tls-key PATH` | Off | Unencrypted PEM private key matching the certificate. Keep it outside the document root. |
+| `--tls-host NAME` | Off | Starts a repeatable named identity selected by exact SNI. Names are lowercased and one trailing dot is removed; wildcards and malformed names are rejected. |
 | `--root PATH` | Current directory | Document root for static files. Use a directory containing only files intended for serving. |
 | `--config PATH` | `./ronfire.conf` | Plugin configuration loaded at startup. The default file is optional; an explicitly supplied file must be readable. |
 
 Path and port options also accept `--option=VALUE`. A positional socket path
-and `--port` are mutually exclusive. The TLS flags must be supplied together.
+and `--port` are mutually exclusive. The default TLS pair must be supplied
+together, and each `--tls-host` must be followed by a certificate and key.
 
 ### Static files
 

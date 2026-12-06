@@ -55,3 +55,66 @@ TEST(Cli, Errors) {
   EXPECT_FALSE(parse_args({"ronfire", "/a", "--port=80"}).has_value());
 }
 
+
+/** @brief Parses a default identity followed by repeatable named identities. */
+TEST(Cli, TlsHostIdentities) {
+  const auto parsed = parse_args(
+      {"ronfire", "--port=8443", "--tls-cert", "default.pem",
+       "--tls-key=default.key", "--tls-host", "Example.TEST.",
+       "--tls-cert=example.pem", "--tls-key", "example.key",
+       "--tls-host=api.example.test", "--tls-cert", "api.pem",
+       "--tls-key=api.key"});
+  ASSERT_TRUE(parsed.has_value()) << parsed.error();
+  ASSERT_TRUE(parsed.value().tls_cert_path.has_value());
+  ASSERT_TRUE(parsed.value().tls_key_path.has_value());
+  EXPECT_EQ(*parsed.value().tls_cert_path, "default.pem");
+  EXPECT_EQ(*parsed.value().tls_key_path, "default.key");
+  ASSERT_EQ(parsed.value().tls_identities.size(), 2u);
+  EXPECT_EQ(parsed.value().tls_identities[0].hostname, "example.test");
+  EXPECT_EQ(parsed.value().tls_identities[0].cert_path, "example.pem");
+  EXPECT_EQ(parsed.value().tls_identities[0].key_path, "example.key");
+  EXPECT_EQ(parsed.value().tls_identities[1].hostname, "api.example.test");
+  EXPECT_EQ(parsed.value().tls_identities[1].cert_path, "api.pem");
+  EXPECT_EQ(parsed.value().tls_identities[1].key_path, "api.key");
+}
+
+/** @brief Rejects malformed, duplicate, and incomplete named identities. */
+TEST(Cli, TlsHostErrors) {
+  const auto duplicate = parse_args(
+      {"ronfire", "--port=8443", "--tls-host", "alpha.example.test",
+       "--tls-cert=a.pem", "--tls-key=a.key", "--tls-host",
+       "ALPHA.EXAMPLE.TEST.", "--tls-cert=a.pem", "--tls-key=a.key"});
+  ASSERT_FALSE(duplicate.has_value());
+  EXPECT_EQ(duplicate.error(), "duplicate TLS hostname: alpha.example.test");
+
+  const auto wildcard = parse_args(
+      {"ronfire", "--port=8443", "--tls-host", "*.example.test",
+       "--tls-cert=a.pem", "--tls-key=a.key"});
+  ASSERT_FALSE(wildcard.has_value());
+  EXPECT_NE(wildcard.error().find("wildcard"), std::string::npos);
+
+  const auto missing_cert = parse_args(
+      {"ronfire", "--port=8443", "--tls-host", "alpha.example.test",
+       "--tls-key=a.key"});
+  ASSERT_FALSE(missing_cert.has_value());
+  EXPECT_EQ(missing_cert.error(),
+            "TLS hostname alpha.example.test requires --tls-cert");
+
+  const auto missing_key = parse_args(
+      {"ronfire", "--port=8443", "--tls-host", "alpha.example.test",
+       "--tls-cert=a.pem"});
+  ASSERT_FALSE(missing_key.has_value());
+  EXPECT_EQ(missing_key.error(),
+            "TLS hostname alpha.example.test requires --tls-key");
+
+  const auto duplicate_cert = parse_args(
+      {"ronfire", "--port=8443", "--tls-host", "alpha.example.test",
+       "--tls-cert=a.pem", "--tls-cert=b.pem", "--tls-key=a.key"});
+  ASSERT_FALSE(duplicate_cert.has_value());
+  EXPECT_EQ(duplicate_cert.error(),
+            "duplicate --tls-cert for TLS hostname: alpha.example.test");
+
+  const auto missing_name = parse_args({"ronfire", "--tls-host"});
+  ASSERT_FALSE(missing_name.has_value());
+  EXPECT_EQ(missing_name.error(), "--tls-host requires a hostname");
+}

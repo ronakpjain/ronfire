@@ -2,11 +2,21 @@
 
 #include "cli.h"
 
+#include <optional>
 #include <string_view>
 #include <utility>
 
+#include "tls.h"
+
 namespace ronfire {
 namespace {
+
+/** @brief A named identity still waiting for its certificate and key. */
+struct PendingTlsIdentity {
+  std::string hostname;
+  std::optional<std::string> cert_path;
+  std::optional<std::string> key_path;
+};
 
 /**
  * @brief Parses a decimal TCP port.
@@ -39,6 +49,23 @@ runtime::Expected<Args, std::string> parse_args(
   using Result = runtime::Expected<Args, std::string>;
   Args parsed;
   bool have_socket = false;
+  std::optional<PendingTlsIdentity> pending;
+  const auto finish_identity = [&parsed, &pending]() -> std::optional<std::string> {
+    if (!pending.has_value()) {
+      return std::nullopt;
+    }
+    if (!pending->cert_path.has_value()) {
+      return "TLS hostname " + pending->hostname + " requires --tls-cert";
+    }
+    if (!pending->key_path.has_value()) {
+      return "TLS hostname " + pending->hostname + " requires --tls-key";
+    }
+    parsed.tls_identities.push_back(
+        {std::move(pending->hostname), std::move(*pending->cert_path),
+         std::move(*pending->key_path)});
+    pending.reset();
+    return std::nullopt;
+  };
   for (std::size_t i = 1; i < args.size(); ++i) {
     const std::string& arg = args[i];
     const auto equals = arg.find('=');
@@ -48,7 +75,8 @@ runtime::Expected<Args, std::string> parse_args(
     const bool is_port = flag == "--port";
     const bool is_cert = flag == "--tls-cert";
     const bool is_key = flag == "--tls-key";
-    if (is_config || is_root || is_port || is_cert || is_key) {
+    const bool is_host = flag == "--tls-host";
+    if (is_config || is_root || is_port || is_cert || is_key || is_host) {
       std::string value;
       if (equals == std::string::npos && i + 1 < args.size()) {
         value = args[++i];
@@ -56,7 +84,9 @@ runtime::Expected<Args, std::string> parse_args(
         value = arg.substr(equals + 1);
       } else {
         return Result::fail(std::string(flag) +
-                            (is_port ? " requires a port" : " requires a path"));
+                            (is_port ? " requires a port"
+                                     : is_host ? " requires a hostname"
+                                               : " requires a path"));
       }
       if (is_port) {
         int port = 0;
@@ -66,12 +96,43 @@ runtime::Expected<Args, std::string> parse_args(
         parsed.port = port;
         continue;
       }
+      if (is_host) {
+        if (auto error = finish_identity()) {
+          return Result::fail(std::move(*error));
+        }
+        auto normalized = NormalizeDnsName(value);
+        if (!normalized.has_value()) {
+          return Result::fail(normalized.error());
+        }
+        const std::string& hostname = normalized.value();
+        for (const auto& identity : parsed.tls_identities) {
+          if (identity.hostname == hostname) {
+            return Result::fail("duplicate TLS hostname: " + hostname);
+          }
+        }
+        pending = PendingTlsIdentity{std::move(normalized.value()), {}, {}};
+        continue;
+      }
       if (is_cert) {
-        parsed.tls_cert_path = std::move(value);
+        if (!pending.has_value()) {
+          parsed.tls_cert_path = std::move(value);
+        } else if (pending->cert_path.has_value()) {
+          return Result::fail("duplicate --tls-cert for TLS hostname: " +
+                              pending->hostname);
+        } else {
+          pending->cert_path = std::move(value);
+        }
         continue;
       }
       if (is_key) {
-        parsed.tls_key_path = std::move(value);
+        if (!pending.has_value()) {
+          parsed.tls_key_path = std::move(value);
+        } else if (pending->key_path.has_value()) {
+          return Result::fail("duplicate --tls-key for TLS hostname: " +
+                              pending->hostname);
+        } else {
+          pending->key_path = std::move(value);
+        }
         continue;
       }
       std::string& path = is_config ? parsed.config_path : parsed.root_path;
@@ -87,6 +148,9 @@ runtime::Expected<Args, std::string> parse_args(
       parsed.socket_path = arg;
       have_socket = true;
     }
+  }
+  if (auto error = finish_identity()) {
+    return Result::fail(std::move(*error));
   }
   if (have_socket && parsed.port.has_value()) {
     return Result::fail("cannot combine a socket path with --port");

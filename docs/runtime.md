@@ -25,7 +25,10 @@ The accept and connection loops are in [`src/server.cpp`](../src/server.cpp).
 [`src/transport.cpp`](../src/transport.cpp) implements Unix and TCP listener
 setup plus socket I/O, including vectored response writes using `writev()`.
 With `--tls-cert` and `--tls-key`, `ServeConnection` runs the non-blocking
-OpenSSL handshake and then selects HTTP/2 or HTTP/1.x from ALPN.
+OpenSSL handshake and then selects HTTP/2 or HTTP/1.x from ALPN. A
+`TlsContextStore` keeps one `SSL_CTX` per configured identity and switches
+contexts from the SNI callback. Every context carries the same ALPN offer, and
+the store outlives each session it creates.
 [`src/tls.cpp`](../src/tls.cpp) maps `SSL_ERROR_WANT_READ` and
 `SSL_ERROR_WANT_WRITE` onto runtime readiness waits; one coroutine owns the
 descriptor and `SSL` object so the runtime never registers two waiters for the

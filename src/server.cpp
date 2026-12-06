@@ -230,14 +230,14 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
  * owner, so no two coroutines ever wait on the same client descriptor.
  *
  * @param fd Accepted non-blocking descriptor, closed on every path.
- * @param tls Shared server context, or @c nullptr for plain TCP/Unix.
+ * @param tls Shared identity store, or @c nullptr for plain TCP/Unix.
  * @param routes Plugin route table.
  * @param document_root Shared document root.
  * @param cache Shared cache.
  * @param logger Logger for handshake and request failures.
  * @return A task that finishes when the connection closes.
  */
-runtime::Task<void> ServeConnection(int fd, const TlsContext* tls,
+runtime::Task<void> ServeConnection(int fd, const TlsContextStore* tls,
                                     RouteConfig& routes,
                                     const DocumentRoot& document_root,
                                     TtlCache& cache,
@@ -247,7 +247,7 @@ runtime::Task<void> ServeConnection(int fd, const TlsContext* tls,
                               logger);
     co_return;
   }
-  SSL* ssl = SSL_new(tls->context());
+  SSL* ssl = SSL_new(tls->initial_context()->context());
   if (ssl == nullptr) {
     logger.log("TLS session setup failed");
     ::close(fd);
@@ -284,14 +284,23 @@ runtime::Task<void> run(std::vector<std::string> args) {
   if (have_cert != have_key) {
     throw std::runtime_error("--tls-cert and --tls-key must be used together");
   }
-  if (have_cert && !options.port.has_value()) {
+  const bool tls_configured = have_cert || !options.tls_identities.empty();
+  if (tls_configured && !options.port.has_value()) {
     throw std::runtime_error("TLS requires --port");
   }
-  std::shared_ptr<TlsContext> tls;
-  if (have_cert) {
-    auto created = TlsContext::make(*options.tls_cert_path,
-                                    *options.tls_key_path,
-                                    /*enable_http2=*/true);
+  std::shared_ptr<TlsContextStore> tls;
+  if (tls_configured) {
+    std::vector<TlsIdentity> identities;
+    identities.reserve(options.tls_identities.size() + (have_cert ? 1 : 0));
+    if (have_cert) {
+      identities.push_back(
+          {"", *options.tls_cert_path, *options.tls_key_path});
+    }
+    for (const auto& identity : options.tls_identities) {
+      identities.push_back(
+          {identity.hostname, identity.cert_path, identity.key_path});
+    }
+    auto created = TlsContextStore::make(identities, /*enable_http2=*/true);
     if (!created.has_value()) {
       throw std::runtime_error(created.error());
     }
@@ -309,6 +318,9 @@ runtime::Task<void> run(std::vector<std::string> args) {
   std::vector<std::string> denied{options.config_path};
   if (options.tls_key_path.has_value()) {
     denied.push_back(*options.tls_key_path);
+  }
+  for (const auto& identity : options.tls_identities) {
+    denied.push_back(identity.key_path);
   }
   auto document_root = DocumentRoot::make(options.root_path, denied);
   if (!document_root.has_value()) {
