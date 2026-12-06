@@ -115,10 +115,23 @@ class Es256Key {
    */
   static runtime::Expected<Es256Key, std::string> from_pem(std::string_view pem);
 
-  Es256Key(const Es256Key&) = default;
-  Es256Key& operator=(const Es256Key&) = default;
-  Es256Key(Es256Key&&) noexcept = default;
-  Es256Key& operator=(Es256Key&&) noexcept = default;
+  /** @param other Key whose ownership is shared. */
+  Es256Key(const Es256Key& other) = default;
+
+  /**
+   * @param other Key whose ownership is shared after releasing the old key.
+   * @return This key handle.
+   */
+  Es256Key& operator=(const Es256Key& other) = default;
+
+  /** @param other Key handle to take ownership from. */
+  Es256Key(Es256Key&& other) noexcept = default;
+
+  /**
+   * @param other Key handle to take ownership from after releasing the old key.
+   * @return This key handle.
+   */
+  Es256Key& operator=(Es256Key&& other) noexcept = default;
   ~Es256Key() = default;
 
   /**
