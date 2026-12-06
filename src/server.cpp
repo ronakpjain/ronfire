@@ -170,7 +170,10 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
       response.status = "HTTP/1.1 405 Method Not Allowed\r\n";
       response.headers = "Allow: GET, HEAD\r\nContent-Length: 0\r\n\r\n";
       PrependConnection(response, keep_alive);
-      co_await send_response(fd, ssl, response, &logger);
+      auto sent = co_await send_response(fd, ssl, response, &logger);
+      if (!sent.has_value() || !sent.value()) {
+        break;
+      }
       if (!keep_alive) {
         break;
       }
@@ -242,7 +245,10 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
       keep_alive = false;
     }
     PrependConnection(response, keep_alive);
-    co_await send_response(fd, ssl, response, &logger);
+    auto sent = co_await send_response(fd, ssl, response, &logger);
+    if (!sent.has_value() || !sent.value()) {
+      break;
+    }
     if (!keep_alive) {
       break;
     }
