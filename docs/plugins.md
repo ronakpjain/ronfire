@@ -183,7 +183,8 @@ Limitations:
   handling, or redirect following.
 - HTTP/1.1 is used to the upstream; HTTP/2 upstreams are not supported.
 - HTTP Basic authentication, path rewriting, and WebSocket proxying are not
-  part of this plugin.
+  part of this plugin. Do not expose an admin backend that relied on a front
+  proxy's authentication until replacement authentication is configured.
 - DNS resolution is synchronous on the event-loop thread.
 
 ## Add a compiled-in plugin
