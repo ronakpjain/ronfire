@@ -94,7 +94,8 @@ class TlsContext {
  * Every identity gets its own @c SSL_CTX with the same TLS version, options,
  * and ALPN offer, so switching contexts during a handshake does not change
  * protocol negotiation. The store must outlive every @c SSL created from
- * @ref context() because the SNI callback receives a borrowed pointer to it.
+ * @ref initial_context because the SNI callback receives a borrowed pointer to
+ * it.
  *
  * A client that sends no SNI, or a name that is not configured, uses the
  * default identity when one exists. When only named identities are configured,
