@@ -30,6 +30,8 @@ struct Args {
   std::string root_path = ".";                   ///< Document root.
   std::optional<int> port;                       ///< TCP port instead of a Unix socket.
   std::optional<int> http_port;                  ///< Additional plain HTTP port next to TLS.
+  bool redirect_to_https = false;                ///< Redirect the plain listener to HTTPS.
+  std::vector<std::string> redirect_hosts;       ///< Allowed normalized redirect hostnames.
   std::optional<std::string> tls_cert_path;      ///< PEM certificate chain for HTTPS.
   std::optional<std::string> tls_key_path;       ///< PEM private key for HTTPS.
   std::vector<TlsIdentityArgs> tls_identities;   ///< Explicit SNI identities.
@@ -37,7 +39,8 @@ struct Args {
 
 /**
  * @brief Parses one optional socket path and the @c --root, @c --config,
- *        @c --port, @c --http-port, @c --tls-cert, @c --tls-key, and
+ *        @c --port, @c --http-port, @c --redirect-to-https,
+ *        @c --redirect-host, @c --tls-cert, @c --tls-key, and
  *        @c --tls-host options.
  *
  * Path options accept a separate argument or an equals sign, such as
@@ -55,6 +58,12 @@ struct Args {
  *
  * @c --http-port adds a plaintext TCP listener beside the TLS listener on
  * @c --port. It requires @c --port with TLS and must name a different port.
+ *
+ * @c --redirect-to-https enables permanent redirects on the plaintext
+ * listener. It requires @c --http-port and at least one repeatable
+ * @c --redirect-host @c NAME. Redirect hostnames use the same normalization
+ * as TLS identities and must each be covered by a configured certificate at
+ * startup.
  *
  * @param args Process arguments, with the program name at index zero when present.
  * @return Parsed options, or an error explaining an unknown option, missing

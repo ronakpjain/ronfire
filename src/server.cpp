@@ -4,6 +4,7 @@
 
 #include <unistd.h>
 
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -18,6 +19,7 @@
 #include "http.h"
 #include "http2.h"
 #include "plugins.h"
+#include "redirect.h"
 #include "static_files.h"
 #include "tls.h"
 #include "transport.h"
@@ -80,12 +82,14 @@ runtime::Task<bool> SendContinue(int fd, SSL* ssl) {
  * @param routes Plugin route table.
  * @param document_root Shared document root.
  * @param cache Shared cache.
+ * @param redirect Plaintext-to-HTTPS policy, or @c nullptr to serve normally.
  * @param logger Logger for read and write failures.
  * @return A task that finishes when the request loop ends.
  */
 runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
                                      const DocumentRoot& document_root,
                                      TtlCache& cache,
+                                     const RedirectPolicy* redirect,
                                      const AsyncLogger& logger) {
   BufferedReader reader(fd, ssl);
   for (;;) {
@@ -123,6 +127,25 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
       break;
     }
     HttpRequest parsed = std::move(*request.value());
+    bool keep_alive = parsed.keep_alive();
+    if (redirect != nullptr) {
+      RedirectResult redirected = MakeHttpsRedirect(parsed, *redirect);
+      if (!redirected.redirected) {
+        logger.log("Rejected plaintext request without HTTPS redirect: " +
+                   redirected.reason);
+        keep_alive = false;
+      } else if (parsed.framing.present) {
+        // Redirect mode does not consume bodies; close after the response.
+        keep_alive = false;
+      }
+      PrependConnection(redirected.response, keep_alive);
+      co_await send_response(fd, ssl, redirected.response, &logger);
+      if (!keep_alive) {
+        break;
+      }
+      continue;
+    }
+
     const auto handler = routes.match_for(parsed.path, parsed.authority);
     const bool body_capable =
         handler.has_value() && (*handler)->accepts_request_body();
@@ -130,7 +153,6 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
         handler.has_value()
             ? (*handler)->accepts_method(parsed.method)
             : (parsed.method == "GET" || parsed.method == "HEAD");
-    bool keep_alive = parsed.keep_alive();
 
     if (parsed.framing.unsupported_expectation) {
       co_await SendSimple(fd, ssl, "HTTP/1.1 417 Expectation Failed\r\n",
@@ -234,6 +256,7 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
  * @param routes Plugin route table.
  * @param document_root Shared document root.
  * @param cache Shared cache.
+ * @param redirect Plaintext-to-HTTPS policy, or @c nullptr to serve normally.
  * @param logger Logger for handshake and request failures.
  * @return A task that finishes when the connection closes.
  */
@@ -241,10 +264,11 @@ runtime::Task<void> ServeConnection(int fd, const TlsContextStore* tls,
                                     RouteConfig& routes,
                                     const DocumentRoot& document_root,
                                     TtlCache& cache,
+                                    const RedirectPolicy* redirect,
                                     const AsyncLogger& logger) {
   if (tls == nullptr) {
     co_await HandleConnection(fd, nullptr, routes, document_root, cache,
-                              logger);
+                              redirect, logger);
     co_return;
   }
   SSL* ssl = SSL_new(tls->initial_context()->context());
@@ -266,7 +290,8 @@ runtime::Task<void> ServeConnection(int fd, const TlsContextStore* tls,
   if (tls_selected_protocol(ssl) == "h2") {
     co_await serve_http2(fd, ssl, routes, document_root, cache, logger);
   } else {
-    co_await HandleConnection(fd, ssl, routes, document_root, cache, logger);
+    co_await HandleConnection(fd, ssl, routes, document_root, cache, nullptr,
+                              logger);
   }
   SSL_free(ssl);
 }
@@ -284,6 +309,7 @@ runtime::Task<void> ServeConnection(int fd, const TlsContextStore* tls,
  * @param routes Plugin route table.
  * @param document_root Shared document root.
  * @param cache Shared cache.
+ * @param redirect Plaintext-to-HTTPS policy, or @c nullptr to serve normally.
  * @param logger Logger for connection failures.
  * @return A task that only finishes when accepting fails.
  */
@@ -291,6 +317,7 @@ runtime::Task<void> AcceptLoop(int listener, const TlsContextStore* tls,
                                RouteConfig& routes,
                                const DocumentRoot& document_root,
                                TtlCache& cache,
+                               const RedirectPolicy* redirect,
                                const AsyncLogger& logger) {
   for (;;) {
     auto accepted = co_await accept_once(listener, std::nullopt);
@@ -300,8 +327,9 @@ runtime::Task<void> AcceptLoop(int listener, const TlsContextStore* tls,
       }
       throw std::runtime_error(std::strerror(accepted.error().err));
     }
-    runtime::EventLoop::current()->spawn(ServeConnection(
-        accepted.value(), tls, routes, document_root, cache, logger));
+    runtime::EventLoop::current()->spawn(
+        ServeConnection(accepted.value(), tls, routes, document_root, cache,
+                        redirect, logger));
   }
 }
 
@@ -342,6 +370,31 @@ runtime::Task<void> run(std::vector<std::string> args) {
       throw std::runtime_error(created.error());
     }
     tls = std::move(created.value());
+  }
+  std::optional<RedirectPolicy> redirect;
+  if (options.redirect_to_https) {
+    if (!tls_configured) {
+      throw std::runtime_error("--redirect-to-https requires TLS");
+    }
+    if (!options.http_port.has_value()) {
+      throw std::runtime_error("--redirect-to-https requires --http-port");
+    }
+    if (!options.port.has_value() || *options.port == 0) {
+      throw std::runtime_error(
+          "--redirect-to-https requires a fixed --port");
+    }
+    if (options.redirect_hosts.empty()) {
+      throw std::runtime_error(
+          "--redirect-to-https requires at least one --redirect-host");
+    }
+    for (const auto& host : options.redirect_hosts) {
+      if (!tls->serves_hostname(host)) {
+        throw std::runtime_error(
+            "redirect host is not covered by a TLS certificate: " + host);
+      }
+    }
+    redirect = RedirectPolicy{
+        options.redirect_hosts, static_cast<std::uint16_t>(*options.port)};
   }
   const PluginRegistry registry = PluginRegistry::with_builtins();
   RouteConfig routes;
@@ -385,11 +438,12 @@ runtime::Task<void> run(std::vector<std::string> args) {
     http_listener = plain.value();
   }
   if (http_listener >= 0) {
-    runtime::EventLoop::current()->spawn(AcceptLoop(
-        http_listener, nullptr, routes, document_root.value(), cache, logger));
+    runtime::EventLoop::current()->spawn(
+        AcceptLoop(http_listener, nullptr, routes, document_root.value(), cache,
+                   redirect ? &*redirect : nullptr, logger));
   }
-  co_await AcceptLoop(listener.value(), tls.get(), routes, document_root.value(),
-                      cache, logger);
+  co_await AcceptLoop(listener.value(), tls.get(), routes,
+                      document_root.value(), cache, nullptr, logger);
 }
 
 }  // namespace ronfire

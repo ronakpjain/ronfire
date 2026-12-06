@@ -27,6 +27,7 @@ add_library(ronfire_lib STATIC
   src/plugins/proxy.cpp
   src/plugins/reverse_proxy.cpp
   src/plugins/upstream.cpp
+  src/redirect.cpp
   src/runtime/loop.cpp
   src/runtime/io.cpp
   src/server.cpp
@@ -51,6 +52,7 @@ if(BUILD_TESTING)
       tests/test_hpack.cpp
       tests/test_http.cpp
       tests/test_http2.cpp
+      tests/test_redirect.cpp
       tests/test_static.cpp
       tests/test_tls.cpp
       tests/test_transport.cpp

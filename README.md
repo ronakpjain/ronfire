@@ -22,6 +22,8 @@ Caddy in front.
 - **TLS:** native HTTPS with PEM certificate chains and private keys, TLS 1.2
   or newer, ALPN, and Server Name Indication (SNI) selection across multiple
   configured hostnames. Every private key is excluded from static routing.
+- **Redirects:** opt-in `308` redirects from the plaintext listener using an
+  explicit, certificate-backed hostname allow-list.
 - **HTTP:** HTTP/2 over TLS with multiplexed streams and flow control, plus
   HTTP/1.0 and HTTP/1.1 fallback, `GET` and `HEAD`, persistent connections,
   and single byte-range responses.
@@ -120,10 +122,11 @@ that requests an unknown name falls back to the default certificate, or the
 handshake fails when no default was configured.
 
 When TLS is active on `--port`, `--http-port` adds a simultaneous plaintext TCP
-listener. It serves the same routes over plain HTTP and does not redirect to
-HTTPS yet; redirect behavior is a separate follow-on. Both listeners must bind
-successfully before ronfire accepts connections, so a port conflict is
-reported at startup.
+listener. By default it serves the same routes over plain HTTP. Add
+`--redirect-to-https` with one or more `--redirect-host` names to redirect
+instead; without that flag the listener keeps serving normally. Both listeners
+must bind successfully before ronfire accepts connections, so a port conflict
+is reported at startup.
 
 ```sh
 ./build/ronfire --port 8443 --http-port 8080 \
@@ -131,6 +134,34 @@ reported at startup.
 curl --fail http://localhost:8080/
 curl --fail --insecure https://localhost:8443/
 ```
+
+### HTTPS redirects
+
+Redirects are opt-in and use an explicit allow-list. Each `--redirect-host`
+must be an exact DNS name covered by a configured TLS certificate; startup
+fails if a listed name is not served by the configured identities. Only a
+single, valid `Host` header matching that list is redirected. The response is
+`308 Permanent Redirect`, preserving the method, path, and query. The
+configured `--port` is used in `Location` and omitted when it is 443.
+
+```sh
+./build/ronfire --port 8443 --http-port 8080 \
+  --tls-cert example.pem --tls-key example.key \
+  --redirect-to-https --redirect-host example.test \
+  --root ./static
+curl -sI -H 'Host: example.test' 'http://localhost:8080/a?x=1'
+# Location: https://example.test:8443/a?x=1
+```
+
+Missing, repeated, malformed, or unconfigured `Host` values, including legacy
+HTTP/1.0 requests without Host, receive 400 instead of a redirect. An arbitrary
+client `Host` can never choose the redirect destination. Without
+`--redirect-to-https`, the plaintext listener keeps serving content directly.
+
+Native ACME is not implemented. A future HTTP-01 integration should bypass the
+redirect only for the exact `/.well-known/acme-challenge/` prefix on the
+plaintext listener and redirect every other request. No challenge path is
+special-cased today.
 
 Keep every private key outside the document root. ronfire also denies each
 configured key's canonical path during static resolution, so a request for the
@@ -145,6 +176,7 @@ For a prebuilt Linux x86-64 binary, see the [latest release](https://github.com/
 
 ```text
 ronfire [socket-path] [--port PORT [--http-port PORT]]
+        [--redirect-to-https --redirect-host NAME]...
         [--tls-cert PATH --tls-key PATH
          [--tls-host NAME --tls-cert PATH --tls-key PATH]...]
         [--root PATH] [--config PATH]
@@ -155,6 +187,8 @@ ronfire [socket-path] [--port PORT [--http-port PORT]]
 | `socket-path` | `/tmp/ronfire.sock` | Unix socket to bind. Its parent directory must exist. Startup unlinks any existing entry at this path. |
 | `--port PORT` | Off | Bind a TCP listener on this port instead of a Unix socket. The wildcard address accepts IPv6 and, through a dual-stack listener, IPv4 clients. |
 | `--http-port PORT` | Off | Add a plaintext TCP listener beside the TLS listener on `--port`. Requires TLS and a different port. Both listeners bind before serving. |
+| `--redirect-to-https` | Off | Redirect allowed plaintext requests to HTTPS with `308`. Requires `--http-port` and at least one `--redirect-host`. |
+| `--redirect-host NAME` | Off | Repeatable exact hostname allowed to redirect. It must be covered by a configured TLS certificate. |
 | `--tls-cert PATH` | Off | PEM certificate chain for HTTPS. Requires `--port` and `--tls-key`. Before the first `--tls-host`, this is the default identity; afterwards it belongs to the current hostname. |
 | `--tls-key PATH` | Off | Unencrypted PEM private key matching the certificate. Keep it outside the document root. |
 | `--tls-host NAME` | Off | Starts a repeatable named identity selected by exact SNI. Names are lowercased and one trailing dot is removed; wildcards and malformed names are rejected. |
@@ -164,6 +198,7 @@ ronfire [socket-path] [--port PORT [--http-port PORT]]
 Path and port options also accept `--option=VALUE`. A positional socket path
 and `--port` are mutually exclusive. The default TLS pair must be supplied
 together, and each `--tls-host` must be followed by a certificate and key.
+Every `--redirect-host` must be covered by a configured certificate.
 
 ### Static files
 
@@ -235,6 +270,32 @@ Open `https://localhost` from a client that trusts Caddy's local CA. The
 Caddy process needs permission to connect to the socket. If you change the
 socket path, update Caddy's `reverse_proxy` address to match:
 `unix//absolute/path/to/ronfire.sock`.
+
+### Docker
+
+On Linux with Docker Engine, build the image and bind-mount a directory for
+the Unix socket. Run these commands from the repository root:
+
+```sh
+socket_dir=$(mktemp -d /tmp/ronfire-docker.XXXXXX)
+docker build -t ronfire .
+docker run --rm -d --name ronfire \
+  --mount "type=bind,source=$PWD/static,target=/app,readonly" \
+  --mount "type=bind,source=$socket_dir,target=/run/ronfire" \
+  ronfire /run/ronfire/ronfire.sock --root /app
+```
+
+Once the socket appears, try a request and then stop the container:
+
+```sh
+curl --unix-socket "$socket_dir/ronfire.sock" http://localhost/
+docker stop ronfire
+rm -f "$socket_dir/ronfire.sock"
+rmdir "$socket_dir"
+```
+
+To load plugins in the container, mount the config file read-only and pass
+its container path with `--config`.
 
 ## Development
 

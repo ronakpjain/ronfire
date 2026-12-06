@@ -274,12 +274,17 @@ TEST(Tls, ContextStoreSelection) {
   ASSERT_NE(store.value()->find("beta.example.test"), nullptr);
   EXPECT_EQ(store.value()->find("unknown.example.test"), nullptr);
   EXPECT_EQ(store.value()->find(""), nullptr);
+  EXPECT_TRUE(store.value()->serves_hostname("alpha.example.test"));
+  EXPECT_TRUE(store.value()->serves_hostname("ALPHA.EXAMPLE.TEST."));
+  EXPECT_TRUE(store.value()->serves_hostname("localhost"));
+  EXPECT_FALSE(store.value()->serves_hostname("unknown.example.test"));
 
   auto named_only = ronfire::TlsContextStore::make(
       {{"alpha.example.test", alpha_cert, alpha_key}}, /*enable_http2=*/false);
   ASSERT_TRUE(named_only.has_value()) << named_only.error();
   EXPECT_FALSE(named_only.value()->has_default());
   EXPECT_NE(named_only.value()->initial_context(), nullptr);
+  EXPECT_FALSE(named_only.value()->serves_hostname("localhost"));
 }
 
 /** @brief Rejects duplicate, malformed, and certificate-mismatched identities. */

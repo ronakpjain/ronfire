@@ -2,6 +2,7 @@
 
 #include "cli.h"
 
+#include <algorithm>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -77,19 +78,28 @@ runtime::Expected<Args, std::string> parse_args(
     const bool is_cert = flag == "--tls-cert";
     const bool is_key = flag == "--tls-key";
     const bool is_host = flag == "--tls-host";
+    const bool is_redirect_host = flag == "--redirect-host";
+    if (flag == "--redirect-to-https") {
+      if (equals != std::string::npos) {
+        return Result::fail("--redirect-to-https does not take a value");
+      }
+      parsed.redirect_to_https = true;
+      continue;
+    }
     if (is_config || is_root || is_port || is_http_port || is_cert || is_key ||
-        is_host) {
+        is_host || is_redirect_host) {
       std::string value;
       if (equals == std::string::npos && i + 1 < args.size()) {
         value = args[++i];
       } else if (equals != std::string::npos && equals + 1 < arg.size()) {
         value = arg.substr(equals + 1);
       } else {
-        return Result::fail(std::string(flag) +
-                            (is_port || is_http_port
-                                 ? " requires a port"
-                                 : is_host ? " requires a hostname"
-                                           : " requires a path"));
+        return Result::fail(
+            std::string(flag) +
+            (is_port || is_http_port
+                 ? " requires a port"
+                 : (is_host || is_redirect_host) ? " requires a hostname"
+                                                 : " requires a path"));
       }
       if (is_port || is_http_port) {
         int port = 0;
@@ -101,6 +111,20 @@ runtime::Expected<Args, std::string> parse_args(
         } else {
           parsed.http_port = port;
         }
+        continue;
+      }
+      if (is_redirect_host) {
+        auto normalized = NormalizeDnsName(value);
+        if (!normalized.has_value()) {
+          return Result::fail(normalized.error());
+        }
+        if (std::find(parsed.redirect_hosts.begin(),
+                      parsed.redirect_hosts.end(),
+                      normalized.value()) != parsed.redirect_hosts.end()) {
+          return Result::fail("duplicate redirect hostname: " +
+                              normalized.value());
+        }
+        parsed.redirect_hosts.push_back(std::move(normalized.value()));
         continue;
       }
       if (is_host) {
@@ -158,6 +182,15 @@ runtime::Expected<Args, std::string> parse_args(
   }
   if (auto error = finish_identity()) {
     return Result::fail(std::move(*error));
+  }
+  if (parsed.redirect_to_https && parsed.redirect_hosts.empty()) {
+    return Result::fail("--redirect-to-https requires --redirect-host");
+  }
+  if (!parsed.redirect_to_https && !parsed.redirect_hosts.empty()) {
+    return Result::fail("--redirect-host requires --redirect-to-https");
+  }
+  if (parsed.redirect_to_https && !parsed.http_port.has_value()) {
+    return Result::fail("--redirect-to-https requires --http-port");
   }
   if (parsed.http_port.has_value() && !parsed.port.has_value()) {
     return Result::fail("cannot combine --http-port without --port");

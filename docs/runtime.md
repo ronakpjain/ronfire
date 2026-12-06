@@ -48,6 +48,13 @@ control in detail.
 The [proxy plugin](../src/plugins/proxy.cpp) uses the same runtime for upstream
 TCP connections and for OpenSSL operations waiting on a socket.
 
+With `--redirect-to-https`, the plaintext listener validates the single Host
+header against its allow-list before routing and returns either a `308` with an
+absolute HTTPS `Location` or a `400`. The TLS listener and plaintext listeners
+without the flag continue through the normal request dispatcher unchanged. A
+future ACME HTTP-01 handler would bypass the redirect only for the exact
+`/.well-known/acme-challenge/` prefix; no challenge path is special-cased now.
+
 ## Tasks and ownership
 
 [`Task<T>`](../src/runtime/task.h) owns a coroutine frame and is move-only.

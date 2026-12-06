@@ -299,6 +299,17 @@ const TlsContext* TlsContextStore::find(std::string_view hostname) const {
   return entry == named_.end() ? nullptr : entry->second.get();
 }
 
+bool TlsContextStore::serves_hostname(std::string_view hostname) const {
+  auto normalized = NormalizeDnsName(hostname);
+  if (!normalized.has_value()) {
+    return false;
+  }
+  if (named_.find(normalized.value()) != named_.end()) {
+    return true;
+  }
+  return default_ != nullptr && default_->matches_hostname(normalized.value());
+}
+
 std::string tls_selected_protocol(SSL* ssl) {
   const unsigned char* protocol = nullptr;
   unsigned int length = 0;

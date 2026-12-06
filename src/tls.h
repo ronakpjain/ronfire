@@ -126,6 +126,18 @@ class TlsContextStore {
    */
   const TlsContext* find(std::string_view hostname) const;
 
+  /**
+   * @brief Reports whether a certificate is configured for an exact hostname.
+   *
+   * Named identities are matched directly. The default identity is matched
+   * against its certificate, so a hostname covered by its subject alternative
+   * names or common name counts as served.
+   *
+   * @param hostname Raw DNS name; normalization is applied here.
+   * @return Whether the store can present a certificate for @p hostname.
+   */
+  bool serves_hostname(std::string_view hostname) const;
+
   /** @return Whether a context exists for clients that send no usable SNI. */
   bool has_default() const noexcept { return default_ != nullptr; }
 

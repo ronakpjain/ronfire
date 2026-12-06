@@ -149,3 +149,60 @@ TEST(Cli, HttpPort) {
   ASSERT_FALSE(invalid.has_value());
   EXPECT_EQ(invalid.error(), "invalid port: web");
 }
+
+/** @brief Parses the redirect flag and repeatable normalized host allow-list. */
+TEST(Cli, RedirectOptions) {
+  const auto parsed = parse_args(
+      {"ronfire", "--port=8443", "--http-port=8080", "--tls-cert=cert.pem",
+       "--tls-key=key.pem", "--redirect-to-https", "--redirect-host",
+       "Example.TEST.", "--redirect-host=www.example.test"});
+  ASSERT_TRUE(parsed.has_value()) << parsed.error();
+  EXPECT_TRUE(parsed.value().redirect_to_https);
+  ASSERT_EQ(parsed.value().redirect_hosts.size(), 2u);
+  EXPECT_EQ(parsed.value().redirect_hosts[0], "example.test");
+  EXPECT_EQ(parsed.value().redirect_hosts[1], "www.example.test");
+}
+
+/** @brief Rejects redirect options that cannot form a safe authority. */
+TEST(Cli, RedirectErrors) {
+  const auto without_host = parse_args(
+      {"ronfire", "--port=8443", "--http-port=8080", "--redirect-to-https"});
+  ASSERT_FALSE(without_host.has_value());
+  EXPECT_EQ(without_host.error(),
+            "--redirect-to-https requires --redirect-host");
+
+  const auto without_flag = parse_args(
+      {"ronfire", "--port=8443", "--http-port=8080",
+       "--redirect-host=example.test"});
+  ASSERT_FALSE(without_flag.has_value());
+  EXPECT_EQ(without_flag.error(),
+            "--redirect-host requires --redirect-to-https");
+
+  const auto without_http = parse_args(
+      {"ronfire", "--port=8443", "--redirect-to-https",
+       "--redirect-host=example.test"});
+  ASSERT_FALSE(without_http.has_value());
+  EXPECT_EQ(without_http.error(),
+            "--redirect-to-https requires --http-port");
+
+  const auto duplicate = parse_args(
+      {"ronfire", "--port=8443", "--http-port=8080", "--redirect-to-https",
+       "--redirect-host=Example.TEST.", "--redirect-host=example.test"});
+  ASSERT_FALSE(duplicate.has_value());
+  EXPECT_EQ(duplicate.error(), "duplicate redirect hostname: example.test");
+
+  const auto wildcard = parse_args(
+      {"ronfire", "--port=8443", "--http-port=8080", "--redirect-to-https",
+       "--redirect-host=*.example.test"});
+  ASSERT_FALSE(wildcard.has_value());
+  EXPECT_NE(wildcard.error().find("wildcard"), std::string::npos);
+
+  const auto value = parse_args({"ronfire", "--redirect-to-https=yes"});
+  ASSERT_FALSE(value.has_value());
+  EXPECT_EQ(value.error(), "--redirect-to-https does not take a value");
+
+  const auto missing = parse_args(
+      {"ronfire", "--port=8443", "--http-port=8080", "--redirect-host"});
+  ASSERT_FALSE(missing.has_value());
+  EXPECT_EQ(missing.error(), "--redirect-host requires a hostname");
+}
