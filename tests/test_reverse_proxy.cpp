@@ -334,25 +334,37 @@ TEST(ReverseProxy, DoesNotFollowRedirects) {
 
 /** @brief Does not wait for bodies that HEAD, 204, and 304 never carry. */
 TEST(ReverseProxy, NoBodyStatusesAndHeadDoNotWait) {
-  UpstreamServer server;
-  std::string captured;
-  auto scenario = [&]() -> Task<std::string> {
-    const std::string response =
-        "HTTP/1.1 200 OK\r\nContent-Length: 42\r\nX-Representation: yes\r\n\r\n";
+  const auto run = [](const std::string& request,
+                      const std::string& response) -> Task<std::string> {
+    UpstreamServer server;
+    std::string captured;
     EventLoop::current()->spawn(
         ServeOnce(&server, response, &captured, /*hold_open=*/true));
-    auto result = co_await Dispatch(
-        ConfigText("/", "", server.url()),
-        "HEAD /head HTTP/1.1\r\nHost: local\r\n\r\n");
+    auto result = co_await Dispatch(ConfigText("/", "", server.url()), request);
     if (!result.has_value()) {
       co_return std::string();
     }
     co_return result->status + result->headers;
   };
-  const std::string result = block_on(scenario());
-  EXPECT_NE(result.find("HTTP/1.1 200 OK"), std::string::npos);
-  EXPECT_NE(result.find("Content-Length: 42"), std::string::npos);
-  EXPECT_NE(result.find("X-Representation: yes"), std::string::npos);
+
+  const std::string head = block_on(run(
+      "HEAD /head HTTP/1.1\r\nHost: local\r\n\r\n",
+      "HTTP/1.1 200 OK\r\nContent-Length: 42\r\nX-Representation: yes\r\n\r\n"));
+  EXPECT_NE(head.find("HTTP/1.1 200 OK"), std::string::npos);
+  EXPECT_NE(head.find("Content-Length: 42"), std::string::npos);
+  EXPECT_NE(head.find("X-Representation: yes"), std::string::npos);
+
+  const std::string no_content = block_on(run(
+      "GET /nc HTTP/1.1\r\nHost: local\r\n\r\n",
+      "HTTP/1.1 204 No Content\r\nContent-Length: 42\r\n\r\n"));
+  EXPECT_NE(no_content.find("HTTP/1.1 204 No Content"), std::string::npos);
+  EXPECT_EQ(no_content.find("Content-Length"), std::string::npos);
+
+  const std::string not_modified = block_on(run(
+      "GET /nm HTTP/1.1\r\nHost: local\r\n\r\n",
+      "HTTP/1.1 304 Not Modified\r\nContent-Length: 42\r\n\r\n"));
+  EXPECT_NE(not_modified.find("HTTP/1.1 304 Not Modified"), std::string::npos);
+  EXPECT_NE(not_modified.find("Content-Length: 42"), std::string::npos);
 }
 
 /** @brief Maps connect failures and oversized bodies to Bad Gateway. */
@@ -423,6 +435,27 @@ TEST(ReverseProxy, ChunkedBodiesAreReframed) {
   EXPECT_NE(captured.find("Content-Length: 7"), std::string::npos);
   EXPECT_EQ(captured.find("Transfer-Encoding"), std::string::npos);
   EXPECT_NE(captured.find("payload"), std::string::npos);
+}
+
+/** @brief Refuses protocol upgrades instead of tunnelling. */
+TEST(ReverseProxy, RejectsUpgrade) {
+  UpstreamServer server;
+  std::string captured;
+  auto scenario = [&]() -> Task<std::string> {
+    EventLoop::current()->spawn(ServeOnce(
+        &server,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+        "Connection: Upgrade\r\n\r\n",
+        &captured));
+    auto result = co_await Dispatch(
+        ConfigText("/", "", server.url()),
+        "GET /ws HTTP/1.1\r\nHost: local\r\nConnection: Upgrade\r\n"
+        "Upgrade: websocket\r\n\r\n");
+    co_return result.has_value() ? result->status : std::string();
+  };
+  EXPECT_EQ(block_on(scenario()), "HTTP/1.1 502 Bad Gateway\r\n");
+  EXPECT_EQ(captured.find("Upgrade:"), std::string::npos);
+  EXPECT_NE(captured.find("Connection: close"), std::string::npos);
 }
 
 /** @brief Rejects CONNECT and invalid local targets. */
