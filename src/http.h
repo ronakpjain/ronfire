@@ -43,14 +43,45 @@ struct RequestRange {
   std::optional<ByteRangeSpec> spec; ///< Present for @c Kind::Single.
 };
 
-/** @brief Parsed HTTP/1.0 or HTTP/1.1 request headers, without a request body. */
+/**
+ * @brief Policy for request body framing while parsing one header block.
+ *
+ * @c Reject preserves the historical server contract: any request that
+ * declares a body with @c Content-Length or @c Transfer-Encoding is malformed.
+ * @c Allow accepts well-formed bounded framing so a route that explicitly
+ * supports bodies can read it after header parsing.
+ */
+enum class RequestBodyPolicy {
+  Reject, ///< Reject all request body framing.
+  Allow   ///< Accept unambiguous Content-Length or chunked framing.
+};
+
+/**
+ * @brief Request body framing derived from the header block.
+ *
+ * Framing is validated while parsing, but no body bytes are consumed until
+ * @ref BufferedReader::read_body is called. A request with neither
+ * @c Content-Length nor @c Transfer-Encoding has @c present equal to false.
+ */
+struct RequestBodyFraming {
+  bool present = false; ///< Whether the request declares a body.
+  bool chunked = false; ///< Whether the body uses chunked transfer coding.
+  std::optional<std::uint64_t> content_length; ///< Exact byte count, if known.
+  bool expects_continue = false; ///< Whether @c Expect: @c 100-continue was sent.
+  bool unsupported_expectation = false; ///< Whether another Expect value was sent.
+};
+
+/** @brief Parsed HTTP/1.0 or HTTP/1.1 request headers and optional body. */
 struct HttpRequest {
   std::string method;  ///< The HTTP method as received.
   std::string target;  ///< Original origin-form target, including the query.
   std::string path;    ///< Routing path before the query string, with escapes left intact.
   std::string version; ///< Accepted HTTP protocol version.
+  std::string authority; ///< Raw Host or HTTP/2 :authority value, if unambiguous.
   std::vector<std::pair<std::string, std::string>> headers; ///< Wire order.
   RequestRange range;   ///< Parsed single-range request state.
+  RequestBodyFraming framing; ///< Validated body framing, if any.
+  std::vector<std::uint8_t> body; ///< Body bytes, populated by the server.
 
   /**
    * @brief Looks up the first occurrence of a header by ASCII-insensitive name.
@@ -68,6 +99,19 @@ struct HttpRequest {
   /** @return Whether the method matches @c HEAD case-insensitively. */
   bool is_head() const;
 };
+
+/**
+ * @brief Extracts a lowercase hostname from a Host or @c :authority value.
+ *
+ * The value may contain an optional numeric port. Bracketed IPv6 literals are
+ * accepted and returned without brackets. OWS is trimmed. Values containing
+ * user information, paths, control bytes, or an invalid port are rejected.
+ *
+ * @param authority Raw Host header or HTTP/2 pseudo-header value.
+ * @return A lowercase hostname without a port, or @c nullopt if invalid.
+ */
+std::optional<std::string> normalize_authority_host(
+    const std::string& authority);
 
 /** @brief Read/parse failure for one header block. */
 struct RequestReadError {
@@ -108,6 +152,38 @@ inline constexpr std::size_t kMaxRequestHeaderBytes = 16 * 1024;
 /** @brief Max time for one complete header block. */
 inline constexpr auto kRequestIdleTimeout = std::chrono::seconds(30);
 
+/**
+ * @brief Failure while reading a declared request body.
+ */
+struct RequestBodyReadError {
+  /** @brief Reason a body could not be read completely. */
+  enum class Kind {
+    Io,        ///< Descriptor read failed.
+    TimedOut,  ///< The body-read wait expired.
+    TooLarge,  ///< The body exceeded the caller's byte limit.
+    Malformed  ///< Invalid framing or premature EOF.
+  };
+
+  Kind kind = Kind::Malformed; ///< Failure category.
+  runtime::IoError io{};       ///< Underlying I/O error for @c Kind::Io.
+  std::string message;         ///< Diagnostic text.
+
+  /**
+   * @param error Descriptor failure to preserve.
+   * @return An error with kind @c Kind::Io.
+   */
+  static RequestBodyReadError io_error(runtime::IoError error);
+  /** @return An error with kind @c Kind::TimedOut. */
+  static RequestBodyReadError timed_out();
+  /** @return An error with kind @c Kind::TooLarge. */
+  static RequestBodyReadError too_large();
+  /**
+   * @param message Explanation of invalid or incomplete framing.
+   * @return An error with kind @c Kind::Malformed.
+   */
+  static RequestBodyReadError malformed(std::string message);
+};
+
 /** @brief Reads header blocks in order, preserving bytes belonging to later requests. */
 class BufferedReader {
  public:
@@ -133,6 +209,35 @@ class BufferedReader {
   runtime::Task<runtime::Expected<std::optional<HttpRequest>, RequestReadError>>
   read_next(std::optional<runtime::TimePoint> deadline);
 
+  /**
+   * @brief Consumes one header block under an explicit body framing policy.
+   * @param deadline Absolute read deadline, or @c nullopt to wait indefinitely.
+   * @param policy Whether body framing is accepted or rejected.
+   * @return A task yielding a parsed request, @c nullopt for clean EOF, or an
+   *         error. With @c RequestBodyPolicy::Allow, body bytes remain
+   *         unread for a subsequent @ref read_body call.
+   */
+  runtime::Task<runtime::Expected<std::optional<HttpRequest>, RequestReadError>>
+  read_next(std::optional<runtime::TimePoint> deadline,
+            RequestBodyPolicy policy);
+
+  /**
+   * @brief Reads exactly the body declared by a parsed request.
+   *
+   * Consumes only the bytes belonging to this request, leaving pipelined bytes
+   * in the reader's buffer. Content-Length bodies are read verbatim; chunked
+   * bodies are decoded and their trailers discarded.
+   *
+   * @param request Parsed request carrying validated framing.
+   * @param max_bytes Maximum decoded body size.
+   * @param deadline Absolute read deadline.
+   * @return A task yielding the decoded body, or a framing or read error.
+   */
+  runtime::Task<runtime::Expected<std::vector<std::uint8_t>,
+                                  RequestBodyReadError>>
+  read_body(const HttpRequest& request, std::size_t max_bytes,
+            runtime::TimePoint deadline);
+
   /** @return A reference to bytes retained in this reader's buffer. */
   const std::string& buffered() const noexcept { return buffer_; }
 
@@ -143,6 +248,36 @@ class BufferedReader {
   void append(std::string bytes) { buffer_ += bytes; }
 
  private:
+  /**
+   * @brief Appends the next available bytes to the buffer.
+   * @param deadline Absolute deadline for a readiness wait.
+   * @return A task yielding @c true for bytes, @c false for clean EOF, or a
+   *         read error.
+   */
+  runtime::Task<runtime::Expected<bool, RequestBodyReadError>> fill_body(
+      std::optional<runtime::TimePoint> deadline);
+
+  /**
+   * @brief Reads one CRLF-terminated body-framing line.
+   * @param deadline Absolute deadline for a readiness wait.
+   * @param max_bytes Maximum line bytes, excluding CRLF.
+   * @return A task yielding the line without its delimiter, or an error.
+   */
+  runtime::Task<runtime::Expected<std::string, RequestBodyReadError>>
+  read_body_line(std::optional<runtime::TimePoint> deadline,
+                 std::size_t max_bytes);
+
+  /**
+   * @brief Consumes an exact byte count into a destination.
+   * @param count Bytes to consume.
+   * @param[out] out Destination appended to as bytes arrive.
+   * @param deadline Absolute deadline for readiness waits.
+   * @return A task yielding @c true on success, or an I/O or EOF error.
+   */
+  runtime::Task<runtime::Expected<bool, RequestBodyReadError>> read_exact(
+      std::uint64_t count, std::vector<std::uint8_t>& out,
+      std::optional<runtime::TimePoint> deadline);
+
   int fd_;
   struct ssl_st* ssl_ = nullptr;
   std::string buffer_;
@@ -162,6 +297,21 @@ class BufferedReader {
  */
 runtime::Expected<HttpRequest, RequestReadError> parse_http_request(
     const std::string& bytes);
+
+/**
+ * @brief Parses one request header block under an explicit body policy.
+ *
+ * With @c RequestBodyPolicy::Allow, unambiguous @c Content-Length or chunked
+ * framing is recorded in @ref HttpRequest::framing. Conflicting duplicate
+ * lengths, transfer codings other than a single @c chunked token, and
+ * simultaneous @c Transfer-Encoding and @c Content-Length are always rejected.
+ *
+ * @param bytes One complete block ending in CRLF CRLF.
+ * @param policy Whether body framing is accepted.
+ * @return A parsed request or a malformed-request error.
+ */
+runtime::Expected<HttpRequest, RequestReadError> parse_http_request(
+    const std::string& bytes, RequestBodyPolicy policy);
 
 /** @brief Marker for invalid or unsupported byte range syntax. */
 struct RangeParseError {};

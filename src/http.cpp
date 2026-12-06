@@ -23,6 +23,17 @@ char ToLowerAscii(char c) {
 }
 
 /**
+ * @param s Input text.
+ * @return A copy with ASCII uppercase letters folded to lowercase.
+ */
+std::string ToLowerAsciiString(std::string s) {
+  for (char& c : s) {
+    c = ToLowerAscii(c);
+  }
+  return s;
+}
+
+/**
  * @param a First string.
  * @param b Second string.
  * @return Whether both strings match with ASCII case folded.
@@ -246,6 +257,90 @@ std::vector<std::uint8_t> ToBytes(const std::string& s) {
   return std::vector<std::uint8_t>(s.begin(), s.end());
 }
 
+/**
+ * @brief Validates and records request body framing from parsed headers.
+ * @param headers Wire-order headers.
+ * @param policy Whether body framing is accepted.
+ * @param[out] framing Framing fields populated on success.
+ * @return A diagnostic when framing is unsupported or ambiguous, otherwise
+ *         @c nullopt.
+ */
+std::optional<std::string> ParseRequestBodyFraming(
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    RequestBodyPolicy policy, RequestBodyFraming& framing) {
+  std::vector<std::string> transfer_encodings;
+  std::vector<std::string> content_lengths;
+  std::vector<std::string> expectations;
+  for (const auto& [name, value] : headers) {
+    if (EqIgnoreCase(name, "transfer-encoding")) {
+      transfer_encodings.push_back(value);
+    } else if (EqIgnoreCase(name, "content-length")) {
+      content_lengths.push_back(value);
+    } else if (EqIgnoreCase(name, "expect")) {
+      expectations.push_back(value);
+    }
+  }
+
+  if (!expectations.empty()) {
+    if (expectations.size() != 1) {
+      framing.unsupported_expectation = true;
+    } else {
+      const std::string value = Trim(expectations.front());
+      if (EqIgnoreCase(value, "100-continue")) {
+        framing.expects_continue = true;
+      } else {
+        framing.unsupported_expectation = true;
+      }
+    }
+  }
+
+  if (!transfer_encodings.empty() && !content_lengths.empty()) {
+    return "ambiguous request framing: both transfer-encoding and content-length";
+  }
+
+  if (!transfer_encodings.empty()) {
+    std::vector<std::string> codings;
+    for (const auto& value : transfer_encodings) {
+      for (const auto& piece : Split(value, ",")) {
+        const std::string coding = Trim(piece);
+        if (coding.empty() || coding.find(';') != std::string::npos) {
+          return "unsupported transfer-encoding";
+        }
+        codings.push_back(ToLowerAsciiString(coding));
+      }
+    }
+    if (codings.size() != 1 || codings.front() != "chunked") {
+      return "unsupported transfer-encoding";
+    }
+    if (policy == RequestBodyPolicy::Reject) {
+      return "transfer-encoding is not supported";
+    }
+    framing.chunked = true;
+    framing.present = true;
+  }
+
+  if (!content_lengths.empty()) {
+    std::optional<std::uint64_t> length;
+    for (const auto& raw : content_lengths) {
+      const std::string value = Trim(raw);
+      std::uint64_t parsed = 0;
+      if (!ParseU64(value, parsed)) {
+        return "invalid Content-Length header";
+      }
+      if (length.has_value() && *length != parsed) {
+        return "ambiguous Content-Length headers";
+      }
+      length = parsed;
+    }
+    if (policy == RequestBodyPolicy::Reject) {
+      return "GET and HEAD bodies or content-length framing are not supported";
+    }
+    framing.content_length = length;
+    framing.present = true;
+  }
+  return std::nullopt;
+}
+
 }  // namespace
 
 std::optional<std::string> HttpRequest::header(const std::string& name) const {
@@ -255,6 +350,55 @@ std::optional<std::string> HttpRequest::header(const std::string& name) const {
     }
   }
   return std::nullopt;
+}
+
+std::optional<std::string> normalize_authority_host(
+    const std::string& authority) {
+  const std::string value = Trim(authority);
+  if (value.empty()) {
+    return std::nullopt;
+  }
+  for (char c : value) {
+    const auto byte = static_cast<unsigned char>(c);
+    if (byte <= 0x20 || byte == 0x7f || c == '@' || c == '/' || c == '\\' ||
+        c == '?' || c == '#' || c == ',') {
+      return std::nullopt;
+    }
+  }
+  std::string host;
+  if (value.front() == '[') {
+    const std::size_t close = value.find(']');
+    if (close == std::string::npos || close == 1) {
+      return std::nullopt;
+    }
+    host = value.substr(1, close - 1);
+    const std::string tail = value.substr(close + 1);
+    if (!tail.empty()) {
+      if (tail.front() != ':' || tail.size() == 1 ||
+          tail.find_first_not_of("0123456789", 1) != std::string::npos) {
+        return std::nullopt;
+      }
+    }
+  } else {
+    const std::size_t first_colon = value.find(':');
+    if (first_colon != std::string::npos) {
+      if (value.find(':', first_colon + 1) != std::string::npos) {
+        return std::nullopt;
+      }
+      const std::string port = value.substr(first_colon + 1);
+      if (port.empty() ||
+          port.find_first_not_of("0123456789") != std::string::npos) {
+        return std::nullopt;
+      }
+      host = value.substr(0, first_colon);
+    } else {
+      host = value;
+    }
+  }
+  if (host.empty()) {
+    return std::nullopt;
+  }
+  return ToLowerAsciiString(std::move(host));
 }
 
 bool HttpRequest::keep_alive() const {
@@ -307,6 +451,32 @@ RequestReadError RequestReadError::timed_out() {
   return result;
 }
 
+RequestBodyReadError RequestBodyReadError::io_error(runtime::IoError error) {
+  RequestBodyReadError result;
+  result.kind = Kind::Io;
+  result.io = error;
+  return result;
+}
+
+RequestBodyReadError RequestBodyReadError::timed_out() {
+  RequestBodyReadError result;
+  result.kind = Kind::TimedOut;
+  return result;
+}
+
+RequestBodyReadError RequestBodyReadError::too_large() {
+  RequestBodyReadError result;
+  result.kind = Kind::TooLarge;
+  return result;
+}
+
+RequestBodyReadError RequestBodyReadError::malformed(std::string message) {
+  RequestBodyReadError result;
+  result.kind = Kind::Malformed;
+  result.message = std::move(message);
+  return result;
+}
+
 BufferedReader::BufferedReader(int fd) : fd_(fd) {}
 
 BufferedReader::BufferedReader(int fd, struct ssl_st* ssl)
@@ -314,6 +484,12 @@ BufferedReader::BufferedReader(int fd, struct ssl_st* ssl)
 
 runtime::Task<runtime::Expected<std::optional<HttpRequest>, RequestReadError>>
 BufferedReader::read_next(std::optional<runtime::TimePoint> deadline) {
+  return read_next(deadline, RequestBodyPolicy::Reject);
+}
+
+runtime::Task<runtime::Expected<std::optional<HttpRequest>, RequestReadError>>
+BufferedReader::read_next(std::optional<runtime::TimePoint> deadline,
+                          RequestBodyPolicy policy) {
   using Result =
       runtime::Expected<std::optional<HttpRequest>, RequestReadError>;
   for (;;) {
@@ -322,7 +498,7 @@ BufferedReader::read_next(std::optional<runtime::TimePoint> deadline) {
     if (pos != std::string::npos && pos + kTerminator.size() <= kMaxRequestHeaderBytes) {
       const std::string block = buffer_.substr(0, pos + kTerminator.size());
       buffer_.erase(0, pos + kTerminator.size());
-      auto parsed = parse_http_request(block);
+      auto parsed = parse_http_request(block, policy);
       if (parsed.has_value()) {
         co_return Result::ok(std::optional<HttpRequest>(std::move(parsed.value())));
       }
@@ -355,6 +531,173 @@ BufferedReader::read_next(std::optional<runtime::TimePoint> deadline) {
 
 runtime::Expected<HttpRequest, RequestReadError> parse_http_request(
     const std::string& bytes) {
+  return parse_http_request(bytes, RequestBodyPolicy::Reject);
+}
+
+runtime::Task<runtime::Expected<bool, RequestBodyReadError>>
+BufferedReader::fill_body(std::optional<runtime::TimePoint> deadline) {
+  using Result = runtime::Expected<bool, RequestBodyReadError>;
+  char chunk[16384];
+  auto got = co_await runtime::read_once(fd_, chunk, sizeof(chunk), deadline);
+  if (!got.has_value()) {
+    if (got.error().timed_out) {
+      co_return Result::fail(RequestBodyReadError::timed_out());
+    }
+    co_return Result::fail(RequestBodyReadError::io_error(got.error()));
+  }
+  if (got.value() == 0) {
+    co_return Result::ok(false);
+  }
+  buffer_.append(chunk, static_cast<std::size_t>(got.value()));
+  co_return Result::ok(true);
+}
+
+runtime::Task<runtime::Expected<std::string, RequestBodyReadError>>
+BufferedReader::read_body_line(std::optional<runtime::TimePoint> deadline,
+                               std::size_t max_bytes) {
+  using Result = runtime::Expected<std::string, RequestBodyReadError>;
+  for (;;) {
+    const std::size_t pos = buffer_.find("\r\n");
+    if (pos != std::string::npos) {
+      if (pos > max_bytes) {
+        co_return Result::fail(
+            RequestBodyReadError::malformed("request body framing line too long"));
+      }
+      std::string line = buffer_.substr(0, pos);
+      buffer_.erase(0, pos + 2);
+      co_return Result::ok(std::move(line));
+    }
+    if (buffer_.size() > max_bytes) {
+      co_return Result::fail(
+          RequestBodyReadError::malformed("request body framing line too long"));
+    }
+    auto more = co_await fill_body(deadline);
+    if (!more.has_value()) {
+      co_return Result::fail(more.error());
+    }
+    if (!more.value()) {
+      co_return Result::fail(RequestBodyReadError::malformed(
+          "connection closed before request body completed"));
+    }
+  }
+}
+
+runtime::Task<runtime::Expected<bool, RequestBodyReadError>>
+BufferedReader::read_exact(std::uint64_t count,
+                           std::vector<std::uint8_t>& out,
+                           std::optional<runtime::TimePoint> deadline) {
+  using Result = runtime::Expected<bool, RequestBodyReadError>;
+  while (count > 0) {
+    if (buffer_.empty()) {
+      auto more = co_await fill_body(deadline);
+      if (!more.has_value()) {
+        co_return Result::fail(more.error());
+      }
+      if (!more.value()) {
+        co_return Result::fail(RequestBodyReadError::malformed(
+            "connection closed before request body completed"));
+      }
+      continue;
+    }
+    const std::uint64_t take =
+        std::min<std::uint64_t>(count, buffer_.size());
+    out.insert(out.end(), buffer_.begin(),
+               buffer_.begin() + static_cast<std::ptrdiff_t>(take));
+    buffer_.erase(0, static_cast<std::size_t>(take));
+    count -= take;
+  }
+  co_return Result::ok(true);
+}
+
+runtime::Task<runtime::Expected<std::vector<std::uint8_t>,
+                                RequestBodyReadError>>
+BufferedReader::read_body(const HttpRequest& request, std::size_t max_bytes,
+                          runtime::TimePoint deadline) {
+  using Result =
+      runtime::Expected<std::vector<std::uint8_t>, RequestBodyReadError>;
+  std::vector<std::uint8_t> body;
+  if (!request.framing.present) {
+    co_return Result::ok(std::move(body));
+  }
+  if (!request.framing.chunked) {
+    const std::uint64_t length =
+        request.framing.content_length.value_or(0);
+    if (length > static_cast<std::uint64_t>(max_bytes)) {
+      co_return Result::fail(RequestBodyReadError::too_large());
+    }
+    auto got = co_await read_exact(length, body, deadline);
+    if (!got.has_value()) {
+      co_return Result::fail(got.error());
+    }
+    co_return Result::ok(std::move(body));
+  }
+
+  for (;;) {
+    auto size_line = co_await read_body_line(deadline, 4096);
+    if (!size_line.has_value()) {
+      co_return Result::fail(size_line.error());
+    }
+    const std::string& raw = size_line.value();
+    const std::size_t semicolon = raw.find(';');
+    std::string hex = Trim(raw.substr(0, semicolon));
+    if (hex.empty() ||
+        hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
+      co_return Result::fail(
+          RequestBodyReadError::malformed("malformed chunked request body"));
+    }
+    std::uint64_t chunk_size = 0;
+    for (char c : hex) {
+      const std::uint64_t digit =
+          (c >= '0' && c <= '9')
+              ? static_cast<std::uint64_t>(c - '0')
+              : static_cast<std::uint64_t>(ToLowerAscii(c) - 'a' + 10);
+      if (chunk_size >
+          (std::numeric_limits<std::uint64_t>::max() - digit) / 16) {
+        co_return Result::fail(RequestBodyReadError::too_large());
+      }
+      chunk_size = chunk_size * 16 + digit;
+    }
+    if (chunk_size == 0) {
+      std::size_t trailer_bytes = 0;
+      for (;;) {
+        auto trailer = co_await read_body_line(deadline, 8192);
+        if (!trailer.has_value()) {
+          co_return Result::fail(trailer.error());
+        }
+        trailer_bytes += trailer.value().size() + 2;
+        if (trailer_bytes > kMaxRequestHeaderBytes) {
+          co_return Result::fail(RequestBodyReadError::malformed(
+              "chunked request trailers too large"));
+        }
+        if (trailer.value().empty()) {
+          break;
+        }
+      }
+      co_return Result::ok(std::move(body));
+    }
+    if (chunk_size >
+        static_cast<std::uint64_t>(max_bytes) - body.size()) {
+      co_return Result::fail(RequestBodyReadError::too_large());
+    }
+    auto got = co_await read_exact(chunk_size, body, deadline);
+    if (!got.has_value()) {
+      co_return Result::fail(got.error());
+    }
+    std::vector<std::uint8_t> delimiter;
+    auto terminator = co_await read_exact(2, delimiter, deadline);
+    if (!terminator.has_value()) {
+      co_return Result::fail(terminator.error());
+    }
+    if (delimiter.size() != 2 || delimiter[0] != '\r' ||
+        delimiter[1] != '\n') {
+      co_return Result::fail(
+          RequestBodyReadError::malformed("malformed chunked request body"));
+    }
+  }
+}
+
+runtime::Expected<HttpRequest, RequestReadError> parse_http_request(
+    const std::string& bytes, RequestBodyPolicy policy) {
   using Result = runtime::Expected<HttpRequest, RequestReadError>;
   if (!IsValidUtf8(bytes)) {
     return Result::fail(
@@ -427,6 +770,26 @@ runtime::Expected<HttpRequest, RequestReadError> parse_http_request(
           RequestReadError::malformed("invalid header"));
     }
     request.headers.emplace_back(name, value);
+    if (EqIgnoreCase(name, "host")) {
+      if (request.authority.empty()) {
+        request.authority = value;
+      } else {
+        // Multiple Host fields are ambiguous for virtual-host selection.
+        request.authority.clear();
+        request.authority.shrink_to_fit();
+      }
+    }
+  }
+
+  std::size_t host_fields = 0;
+  for (const auto& [name, value] : request.headers) {
+    (void)value;
+    if (EqIgnoreCase(name, "host")) {
+      ++host_fields;
+    }
+  }
+  if (host_fields > 1) {
+    request.authority.clear();
   }
 
   std::vector<std::string> ranges;
@@ -449,16 +812,10 @@ runtime::Expected<HttpRequest, RequestReadError> parse_http_request(
     request.range.kind = RequestRange::Kind::Invalid;
   }
 
-  if (request.header("transfer-encoding").has_value()) {
-    return Result::fail(RequestReadError::malformed(
-        "transfer-encoding is not supported"));
-  }
-  for (const auto& [name, value] : request.headers) {
-    (void)value;
-    if (EqIgnoreCase(name, "content-length")) {
-      return Result::fail(RequestReadError::malformed(
-          "GET and HEAD bodies or content-length framing are not supported"));
-    }
+  if (auto framing_error =
+          ParseRequestBodyFraming(request.headers, policy, request.framing);
+      framing_error.has_value()) {
+    return Result::fail(RequestReadError::malformed(*framing_error));
   }
   return Result::ok(std::move(request));
 }

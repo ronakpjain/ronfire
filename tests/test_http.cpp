@@ -158,3 +158,122 @@ TEST(Http, Framing) {
   EXPECT_TRUE(block_on(partial_scenario()));
 }
 
+/** @brief Checks opt-in body framing, exact reads, and pipelined preservation. */
+TEST(Http, BodyFramingAndPipelining) {
+  const auto cl = parse_http_request(
+      "POST /x HTTP/1.1\r\nContent-Length: 5\r\n\r\n",
+      ronfire::RequestBodyPolicy::Allow);
+  ASSERT_TRUE(cl.has_value());
+  EXPECT_TRUE(cl.value().framing.present);
+  EXPECT_FALSE(cl.value().framing.chunked);
+  EXPECT_EQ(cl.value().framing.content_length,
+            std::optional<std::uint64_t>(5));
+  // The default policy remains body-free.
+  EXPECT_FALSE(parse_http_request(
+                   "POST /x HTTP/1.1\r\nContent-Length: 5\r\n\r\n")
+                   .has_value());
+  EXPECT_FALSE(parse_http_request(
+                   "POST /x HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
+                   ronfire::RequestBodyPolicy::Allow)
+                   .has_value());
+  EXPECT_FALSE(parse_http_request(
+                   "POST /x HTTP/1.1\r\nContent-Length: 1\r\n"
+                   "Transfer-Encoding: chunked\r\n\r\n",
+                   ronfire::RequestBodyPolicy::Allow)
+                   .has_value());
+  EXPECT_FALSE(parse_http_request(
+                   "POST /x HTTP/1.1\r\nContent-Length: 1\r\n"
+                   "Content-Length: 2\r\n\r\n",
+                   ronfire::RequestBodyPolicy::Allow)
+                   .has_value());
+  EXPECT_TRUE(parse_http_request(
+                  "POST /x HTTP/1.1\r\nContent-Length: 1\r\n"
+                  "Content-Length: 1\r\n\r\n",
+                  ronfire::RequestBodyPolicy::Allow)
+                  .has_value());
+  const auto expect = parse_http_request(
+      "POST /x HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 0\r\n\r\n",
+      ronfire::RequestBodyPolicy::Allow);
+  ASSERT_TRUE(expect.has_value());
+  EXPECT_TRUE(expect.value().framing.expects_continue);
+  EXPECT_FALSE(expect.value().framing.unsupported_expectation);
+  const auto unknown_expect = parse_http_request(
+      "POST /x HTTP/1.1\r\nExpect: something\r\n\r\n",
+      ronfire::RequestBodyPolicy::Allow);
+  ASSERT_TRUE(unknown_expect.has_value());
+  EXPECT_TRUE(unknown_expect.value().framing.unsupported_expectation);
+
+  SocketPair pair;
+  auto scenario = [&]() -> Task<bool> {
+    const std::string wire =
+        "POST /one HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello"
+        "GET /two HTTP/1.1\r\n\r\n";
+    auto written =
+        co_await write_all(pair.second(), wire.data(), wire.size(), std::nullopt);
+    if (!written.has_value()) co_return false;
+    ronfire::BufferedReader reader(pair.first());
+    auto first = co_await reader.read_next(
+        std::nullopt, ronfire::RequestBodyPolicy::Allow);
+    if (!(first.has_value() && first.value().has_value())) co_return false;
+    auto body = co_await reader.read_body(
+        *first.value(), 64, Clock::now() + std::chrono::seconds(2));
+    if (!body.has_value() ||
+        std::string(body.value().begin(), body.value().end()) != "hello") {
+      co_return false;
+    }
+    auto second = co_await reader.read_next(std::nullopt);
+    co_return second.has_value() && second.value().has_value() &&
+              second.value()->path == "/two";
+  };
+  EXPECT_TRUE(block_on(scenario()));
+
+  SocketPair chunked;
+  auto chunked_scenario = [&]() -> Task<bool> {
+    const std::string wire =
+        "POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "4\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Trailer: v\r\n\r\n"
+        "GET /after HTTP/1.1\r\n\r\n";
+    auto written = co_await write_all(chunked.second(), wire.data(), wire.size(),
+                                      std::nullopt);
+    if (!written.has_value()) co_return false;
+    ronfire::BufferedReader reader(chunked.first());
+    auto first = co_await reader.read_next(
+        std::nullopt, ronfire::RequestBodyPolicy::Allow);
+    if (!(first.has_value() && first.value().has_value() &&
+          first.value()->framing.chunked)) {
+      co_return false;
+    }
+    auto body = co_await reader.read_body(
+        *first.value(), 64, Clock::now() + std::chrono::seconds(2));
+    if (!body.has_value() ||
+        std::string(body.value().begin(), body.value().end()) != "Wikipedia") {
+      co_return false;
+    }
+    auto second = co_await reader.read_next(std::nullopt);
+    co_return second.has_value() && second.value().has_value() &&
+              second.value()->path == "/after";
+  };
+  EXPECT_TRUE(block_on(chunked_scenario()));
+
+  // A declared body shorter than its Content-Length is rejected.
+  SocketPair truncated;
+  auto truncated_scenario = [&]() -> Task<bool> {
+    const std::string wire =
+        "POST /t HTTP/1.1\r\nContent-Length: 5\r\n\r\nhi";
+    auto written = co_await write_all(truncated.second(), wire.data(),
+                                      wire.size(), std::nullopt);
+    if (!written.has_value()) co_return false;
+    ::shutdown(truncated.second(), SHUT_WR);
+    ronfire::BufferedReader reader(truncated.first());
+    auto first = co_await reader.read_next(
+        std::nullopt, ronfire::RequestBodyPolicy::Allow);
+    if (!(first.has_value() && first.value().has_value())) co_return false;
+    auto body = co_await reader.read_body(
+        *first.value(), 64, Clock::now() + std::chrono::seconds(2));
+    co_return !body.has_value() &&
+              body.error().kind ==
+                  ronfire::RequestBodyReadError::Kind::Malformed;
+  };
+  EXPECT_TRUE(block_on(truncated_scenario()));
+}
+
