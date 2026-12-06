@@ -5,7 +5,9 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <string_view>
 
+#include "acme/crypto.h"
 #include "runtime/io.h"
 
 namespace ronfire::acme {
@@ -35,9 +37,14 @@ struct CertificateBundle {
  * @c O_NOFOLLOW where the platform provides it. No configuration or
  * environment-derived location is used.
  *
- * Account metadata persistence, including directory-URL-scoped subdirectories,
- * is intentionally a separate follow-on. This foundation owns only verified
- * certificate-bundle state.
+ * Account keys are scoped by the SHA-256 fingerprint of the exact configured
+ * ACME directory URL and stored as private @c account-&lt;hex&gt;.key files.
+ * The future manager obtains an identity with
+ * @ref load_or_create_account_key. Creation is atomic create-if-absent, so
+ * concurrent startup issuers cannot silently replace each other's account
+ * key; an order-state mutation should still be serialized by a separate
+ * advisory issuance lock. Persisted @c kid metadata is optional because an
+ * idempotent @c newAccount request can recover it from the stored key.
  */
 class StateDirectory {
  public:
@@ -94,6 +101,54 @@ class StateDirectory {
    */
   runtime::Expected<bool, std::string> commit_certificate_bundle(
       const CertificateBundle& bundle);
+
+  /**
+   * @brief Derives the account-key file name for an exact directory URL.
+   *
+   * The name is @c account-HHH.key where @c HHH is the lowercase hexadecimal
+   * SHA-256 digest of the supplied bytes. The URL is used verbatim; callers
+   * must pass the exact configured ACME directory URL rather than a normalized
+   * or environment-derived substitute.
+   *
+   * @param directory_url Exact configured ACME directory URL.
+   * @return A state-directory file name, or a diagnostic for an empty URL or
+   *         digest failure.
+   */
+  static runtime::Expected<std::string, std::string> account_key_name(
+      std::string_view directory_url);
+
+  /**
+   * @brief Loads the persisted ES256 account key for one directory URL.
+   *
+   * The file must be a regular @c 0600 file without symbolic-link following.
+   * A missing file reports @c "account key is not installed"; malformed,
+   * oversized, wrong-mode, or unsupported-key content reports a distinct
+   * corruption diagnostic.
+   *
+   * @param directory_url Exact configured ACME directory URL.
+   * @return The stored key, or a diagnostic distinguishing missing from
+   *         corrupt state.
+   */
+  runtime::Expected<Es256Key, std::string> load_account_key(
+      std::string_view directory_url) const;
+
+  /**
+   * @brief Loads or atomically creates the ES256 account key for one URL.
+   *
+   * A missing key is generated, serialized with the existing ES256 helpers,
+   * and installed with an exclusive create-if-absent operation. An existing
+   * file is never overwritten: if another process wins the creation race, its
+   * key is loaded instead. Corrupt or unreadable existing state fails without
+   * replacing it. No advisory lock is required for account-key identity; the
+   * future issuance manager should serialize order-state mutations with its
+   * own advisory lock.
+   *
+   * @param directory_url Exact configured ACME directory URL.
+   * @return The existing or newly created key, or a diagnostic for corrupt
+   *         state, generation failure, or storage failure.
+   */
+  runtime::Expected<Es256Key, std::string> load_or_create_account_key(
+      std::string_view directory_url);
 
  private:
   /**

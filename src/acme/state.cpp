@@ -40,6 +40,13 @@ constexpr std::string_view kBundleMagic = "RONFIRE-ACME-BUNDLE 1\n";
 constexpr std::size_t kMaxSerializedBundleBytes =
     kMaxCertificateBundleBytes + 256;
 
+/** @brief Upper bound for one persisted PEM account key. */
+constexpr std::size_t kMaxAccountKeyBytes = 16 * 1024;
+
+/** @brief Prefix and suffix for directory-URL-scoped account key files. */
+constexpr std::string_view kAccountKeyPrefix = "account-";
+constexpr std::string_view kAccountKeySuffix = ".key";
+
 /** @brief Owns a file descriptor and closes it on scope exit. */
 class ScopedFd {
  public:
@@ -284,11 +291,12 @@ std::string SerializeBundle(const CertificateBundle& bundle) {
 }
 
 /**
+ * @param stem Human-readable temporary-file stem.
  * @return A unique private temporary name in the state directory.
  */
-std::string TemporaryName() {
+std::string TemporaryName(std::string_view stem) {
   static std::atomic<unsigned long long> sequence{0};
-  return std::string(kCertificateBundleName) + ".tmp." +
+  return std::string(stem) + ".tmp." +
          std::to_string(static_cast<long long>(::getpid())) + "." +
          std::to_string(sequence.fetch_add(1));
 }
@@ -312,26 +320,26 @@ bool WriteAll(int fd, std::string_view data, std::string& error) {
     if (result < 0 && errno == EINTR) {
       continue;
     }
-    error = SystemError("cannot write certificate bundle", errno);
+    error = SystemError("cannot write state file", errno);
     return false;
   }
   return true;
 }
 
 /**
- * @brief Atomically replaces #kCertificateBundleName in a directory.
+ * @brief Writes a durable private temporary file in a state directory.
  * @param directory_fd Borrowed state-directory descriptor.
- * @param data Complete serialized bundle.
- * @return True on success, or a diagnostic; the previous file is untouched on
- *         any failure before the final rename.
+ * @param stem Human-readable temporary-file stem.
+ * @param data Complete bytes to write.
+ * @return The temporary file name, or a diagnostic after cleaning up.
  */
-runtime::Expected<bool, std::string> AtomicWrite(
-    int directory_fd, std::string_view data) {
-  using Result = runtime::Expected<bool, std::string>;
+runtime::Expected<std::string, std::string> WriteTemporaryFile(
+    int directory_fd, std::string_view stem, std::string_view data) {
+  using Result = runtime::Expected<std::string, std::string>;
   std::string temporary;
   ScopedFd file;
   for (int attempt = 0; attempt < 16; ++attempt) {
-    temporary = TemporaryName();
+    temporary = TemporaryName(stem);
     file.reset(::openat(directory_fd, temporary.c_str(),
                         O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC |
                             O_NOFOLLOW,
@@ -341,18 +349,18 @@ runtime::Expected<bool, std::string> AtomicWrite(
     }
     if (errno != EEXIST) {
       return Result::fail(
-          SystemError("cannot create temporary certificate bundle", errno));
+          SystemError("cannot create temporary state file", errno));
     }
   }
   if (file.get() < 0) {
-    return Result::fail("cannot allocate a temporary certificate bundle");
+    return Result::fail("cannot allocate a temporary state file");
   }
   if (::fchmod(file.get(), 0600) != 0) {
     const int error = errno;
     file.reset();
     ::unlinkat(directory_fd, temporary.c_str(), 0);
     return Result::fail(
-        SystemError("cannot set certificate bundle permissions", error));
+        SystemError("cannot set state-file permissions", error));
   }
 
   std::string error;
@@ -366,7 +374,7 @@ runtime::Expected<bool, std::string> AtomicWrite(
     file.reset();
     ::unlinkat(directory_fd, temporary.c_str(), 0);
     return Result::fail(
-        SystemError("cannot sync certificate bundle", sync_error));
+        SystemError("cannot sync state file", sync_error));
   }
 
   const int raw_fd = file.release();
@@ -374,12 +382,30 @@ runtime::Expected<bool, std::string> AtomicWrite(
     const int close_error = errno;
     ::unlinkat(directory_fd, temporary.c_str(), 0);
     return Result::fail(
-        SystemError("cannot close certificate bundle", close_error));
+        SystemError("cannot close state file", close_error));
   }
-  if (::renameat(directory_fd, temporary.c_str(), directory_fd,
+  return Result::ok(std::move(temporary));
+}
+
+/**
+ * @brief Atomically replaces #kCertificateBundleName in a directory.
+ * @param directory_fd Borrowed state-directory descriptor.
+ * @param data Complete serialized bundle.
+ * @return True on success, or a diagnostic; the previous file is untouched on
+ *         any failure before the final rename.
+ */
+runtime::Expected<bool, std::string> AtomicWrite(
+    int directory_fd, std::string_view data) {
+  using Result = runtime::Expected<bool, std::string>;
+  auto temporary = WriteTemporaryFile(
+      directory_fd, kCertificateBundleName, data);
+  if (!temporary.has_value()) {
+    return Result::fail(temporary.error());
+  }
+  if (::renameat(directory_fd, temporary.value().c_str(), directory_fd,
                  kCertificateBundleName) != 0) {
     const int rename_error = errno;
-    ::unlinkat(directory_fd, temporary.c_str(), 0);
+    ::unlinkat(directory_fd, temporary.value().c_str(), 0);
     return Result::fail(
         SystemError("cannot install certificate bundle", rename_error));
   }
@@ -387,6 +413,133 @@ runtime::Expected<bool, std::string> AtomicWrite(
   // because some supported filesystems reject it.
   (void)::fsync(directory_fd);
   return Result::ok(true);
+}
+
+/**
+ * @brief Atomically creates a state file only when the target is absent.
+ * @param directory_fd Borrowed state-directory descriptor.
+ * @param stem Human-readable temporary-file stem.
+ * @param target Existing target name to preserve on collision.
+ * @param data Complete bytes to write.
+ * @return @c true when created, @c false when @p target already existed, or a
+ *         diagnostic for another failure.
+ */
+runtime::Expected<bool, std::string> AtomicCreateIfAbsent(
+    int directory_fd, std::string_view stem, const std::string& target,
+    std::string_view data) {
+  using Result = runtime::Expected<bool, std::string>;
+  auto temporary = WriteTemporaryFile(directory_fd, stem, data);
+  if (!temporary.has_value()) {
+    return Result::fail(temporary.error());
+  }
+  if (::linkat(directory_fd, temporary.value().c_str(), directory_fd,
+               target.c_str(), 0) != 0) {
+    const int link_error = errno;
+    ::unlinkat(directory_fd, temporary.value().c_str(), 0);
+    if (link_error == EEXIST) {
+      return Result::ok(false);
+    }
+    return Result::fail(
+        SystemError("cannot create account key", link_error));
+  }
+  ::unlinkat(directory_fd, temporary.value().c_str(), 0);
+  (void)::fsync(directory_fd);
+  return Result::ok(true);
+}
+
+/**
+ * @brief Derives the account-key file name from an exact directory URL.
+ * @param directory_url Exact configured ACME directory URL.
+ * @return A private state-file name, or a diagnostic for empty input or a
+ *         digest failure.
+ */
+runtime::Expected<std::string, std::string> AccountKeyFileName(
+    std::string_view directory_url) {
+  using Result = runtime::Expected<std::string, std::string>;
+  if (directory_url.empty()) {
+    return Result::fail("ACME directory URL is empty");
+  }
+  unsigned char digest[EVP_MAX_MD_SIZE];
+  unsigned int length = 0;
+  if (EVP_Digest(directory_url.data(), directory_url.size(), digest, &length,
+                 EVP_sha256(), nullptr) != 1) {
+    return Result::fail(
+        OpenSslError("cannot fingerprint the ACME directory URL"));
+  }
+  if (length != 32) {
+    return Result::fail("unexpected ACME directory URL digest length");
+  }
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string name(kAccountKeyPrefix);
+  name.reserve(name.size() + length * 2 + kAccountKeySuffix.size());
+  for (unsigned int index = 0; index < length; ++index) {
+    name.push_back(kHex[digest[index] >> 4]);
+    name.push_back(kHex[digest[index] & 0x0f]);
+  }
+  name.append(kAccountKeySuffix);
+  return Result::ok(std::move(name));
+}
+
+/**
+ * @brief Loads one account key file without following symbolic links.
+ * @param directory_fd Borrowed state-directory descriptor.
+ * @param name Account-key file name.
+ * @param[out] missing Set when the file does not exist.
+ * @return The parsed ES256 key, or a distinct corruption diagnostic.
+ */
+runtime::Expected<Es256Key, std::string> LoadAccountKeyFile(
+    int directory_fd, const std::string& name, bool& missing) {
+  using Result = runtime::Expected<Es256Key, std::string>;
+  missing = false;
+  ScopedFd file(::openat(directory_fd, name.c_str(),
+                         O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+  if (file.get() < 0) {
+    if (errno == ENOENT) {
+      missing = true;
+      return Result::fail("account key is not installed");
+    }
+    return Result::fail(
+        SystemError("cannot open account key", errno));
+  }
+  struct stat info {};
+  if (::fstat(file.get(), &info) != 0) {
+    return Result::fail(
+        SystemError("cannot inspect account key", errno));
+  }
+  if (!S_ISREG(info.st_mode)) {
+    return Result::fail("account key is corrupt: not a regular file");
+  }
+  if ((info.st_mode & 0777) != 0600) {
+    return Result::fail("account key is corrupt: permissions must be 0600");
+  }
+  if (info.st_size <= 0 ||
+      static_cast<std::uint64_t>(info.st_size) > kMaxAccountKeyBytes) {
+    return Result::fail("account key is corrupt: invalid size");
+  }
+
+  std::string data(static_cast<std::size_t>(info.st_size), '\0');
+  std::size_t consumed = 0;
+  while (consumed < data.size()) {
+    const ssize_t result =
+        ::read(file.get(), data.data() + consumed, data.size() - consumed);
+    if (result > 0) {
+      consumed += static_cast<std::size_t>(result);
+      continue;
+    }
+    if (result < 0 && errno == EINTR) {
+      continue;
+    }
+    if (result == 0) {
+      return Result::fail("account key is corrupt: truncated");
+    }
+    return Result::fail(
+        SystemError("cannot read account key", errno));
+  }
+  auto key = Es256Key::from_pem(data);
+  if (!key.has_value()) {
+    return Result::fail("account key is corrupt: " + key.error());
+  }
+  return Result::ok(std::move(key.value()));
 }
 
 }  // namespace
@@ -524,6 +677,69 @@ StateDirectory::commit_certificate_bundle(const CertificateBundle& bundle) {
   }
   return AtomicWrite(directory_fd_,
                      SerializeBundle(verified.value()));
+}
+
+runtime::Expected<std::string, std::string> StateDirectory::account_key_name(
+    std::string_view directory_url) {
+  return AccountKeyFileName(directory_url);
+}
+
+runtime::Expected<Es256Key, std::string> StateDirectory::load_account_key(
+    std::string_view directory_url) const {
+  using Result = runtime::Expected<Es256Key, std::string>;
+  auto name = AccountKeyFileName(directory_url);
+  if (!name.has_value()) {
+    return Result::fail(name.error());
+  }
+  bool missing = false;
+  return LoadAccountKeyFile(directory_fd_, name.value(), missing);
+}
+
+runtime::Expected<Es256Key, std::string>
+StateDirectory::load_or_create_account_key(std::string_view directory_url) {
+  using Result = runtime::Expected<Es256Key, std::string>;
+  auto name = AccountKeyFileName(directory_url);
+  if (!name.has_value()) {
+    return Result::fail(name.error());
+  }
+
+  bool missing = false;
+  auto loaded = LoadAccountKeyFile(directory_fd_, name.value(), missing);
+  if (loaded.has_value()) {
+    return loaded;
+  }
+  if (!missing) {
+    // Existing but unreadable or corrupt state must never be replaced.
+    return Result::fail(loaded.error());
+  }
+
+  auto generated = Es256Key::generate();
+  if (!generated.has_value()) {
+    return Result::fail(generated.error());
+  }
+  auto pem = generated.value().to_pem();
+  if (!pem.has_value()) {
+    return Result::fail(pem.error());
+  }
+  auto created = AtomicCreateIfAbsent(directory_fd_, name.value(),
+                                      name.value(), pem.value());
+  if (!created.has_value()) {
+    return Result::fail(created.error());
+  }
+  if (created.value()) {
+    return Result::ok(std::move(generated.value()));
+  }
+
+  // Another issuer won the exclusive create. Load that identity instead of
+  // replacing it with our discarded local key.
+  bool ignored_missing = false;
+  auto raced = LoadAccountKeyFile(directory_fd_, name.value(), ignored_missing);
+  if (raced.has_value()) {
+    return raced;
+  }
+  return Result::fail(
+      "account key creation race did not produce readable state: " +
+      raced.error());
 }
 
 }  // namespace ronfire::acme
