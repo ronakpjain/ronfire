@@ -313,13 +313,21 @@ ctest --test-dir build --output-on-failure --no-tests=error
 Configure with `-DBUILD_TESTING=OFF` for a binary-only build. You can still
 run `sh tests/smoke.sh ./build/ronfire` directly.
 
-[`src/server.cpp`](src/server.cpp) wires the request loop to
-[`src/handler.cpp`](src/handler.cpp), [`src/http.cpp`](src/http.cpp), the
-hand-written [HTTP/2 connection owner](docs/http2.md), and the
-[plugin registry](src/plugins.cpp). The
-[coroutine runtime](docs/runtime.md) uses a single-threaded `poll()` loop;
-the runtime guide explains scheduling, I/O, and task ownership. See
-[`tests/`](tests/) for test and benchmark code, the
+[`src/server.cpp`](src/server.cpp) wires the listeners and
+[HTTP/2 connection handling](docs/http2.md) to
+[`src/handler.cpp`](src/handler.cpp), which dispatches to the configured plugins
+before falling back to the website. The build separates these responsibilities:
+
+- `ronfire_runtime`: the single-threaded [coroutine scheduler and I/O](docs/runtime.md).
+- `ronfire_tls` and `ronfire_http`: TLS identities and session I/O, HTTP parsing
+  and framing, HPACK, and downstream transport.
+- `ronfire_reverse_proxy`: the built-in proxy plugins, using `ronfire_routes`
+  for configuration and dispatch and `ronfire_http_client` for pooled upstream
+  HTTP. The ACME adapter also uses that HTTP client.
+- `ronfire_website`: [static file resolution and responses](src/static_files.cpp),
+  including indexes, MIME types, file caching, and range and HEAD handling.
+
+See [`tests/`](tests/) for test and benchmark code, the
 [plugin guide](docs/plugins.md#add-a-compiled-in-plugin) for extension points,
 and the [ACME protocol guide](docs/acme.md) for the offline client layers and
 their current limits.

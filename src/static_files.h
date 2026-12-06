@@ -80,6 +80,15 @@ class DocumentRoot {
 HttpResponse generate_response(const std::string& full_path);
 
 /**
+ * @brief Serves a static website request after routing and method checks.
+ * @param request Parsed GET or HEAD request.
+ * @param document_root Root used to resolve the request path.
+ * @return A file or 404 response with range and HEAD semantics applied.
+ */
+HttpResponse serve_static_request(const HttpRequest& request,
+                                  const DocumentRoot& document_root);
+
+/**
  * @brief Looks up Content-Type by case-sensitive filename extension.
  * @param path File path.
  * @return MIME type (application/octet-stream when unknown).

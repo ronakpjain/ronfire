@@ -2,7 +2,6 @@
 
 #include "handler.h"
 
-#include <string>
 #include <utility>
 
 namespace ronfire {
@@ -28,17 +27,7 @@ runtime::Task<PluginDispatchResult> handle_request_result(
     result.response.headers = "Allow: GET, HEAD\r\nContent-Length: 0\r\n\r\n";
     co_return result;
   }
-  if (auto full_path = document_root.resolve(request.path)) {
-    result.response =
-        finalize_response(generate_response(*full_path), request);
-    co_return result;
-  }
-  const std::string body = "<h1>404 Not Found</h1>";
-  result.response.status = "HTTP/1.1 404 Not Found\r\n";
-  result.response.headers = "Content-Length: " + std::to_string(body.size()) +
-                            "\r\nContent-Type: text/html\r\n\r\n";
-  result.response.body.assign(body.begin(), body.end());
-  result.response = finalize_response(std::move(result.response), request);
+  result.response = serve_static_request(request, document_root);
   co_return result;
 }
 

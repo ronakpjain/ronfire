@@ -60,6 +60,10 @@ target_link_libraries(ronfire_reverse_proxy
   PRIVATE ronfire_http_client OpenSSL::SSL OpenSSL::Crypto
 )
 
+add_library(ronfire_website STATIC src/static_files.cpp)
+target_include_directories(ronfire_website PUBLIC src)
+target_link_libraries(ronfire_website PUBLIC ronfire_http)
+
 add_library(ronfire_lib STATIC
   src/acme/challenges.cpp
   src/acme/client.cpp
@@ -73,12 +77,11 @@ add_library(ronfire_lib STATIC
   src/http2.cpp
   src/redirect.cpp
   src/server.cpp
-  src/static_files.cpp
   src/tunnel.cpp
 )
 target_include_directories(ronfire_lib PUBLIC src)
 target_link_libraries(ronfire_lib
-  PUBLIC ronfire_routes ronfire_tls
+  PUBLIC ronfire_routes ronfire_tls ronfire_website
   PRIVATE ronfire_reverse_proxy ronfire_http_client OpenSSL::Crypto
 )
 

@@ -112,6 +112,17 @@ bool CacheValid(const CachedResponse& entry, const struct stat& info) {
          entry.mtime.tv_nsec == mtime.tv_nsec;
 }
 
+/** @return The website's response for a missing or unreadable resource. */
+HttpResponse NotFoundResponse() {
+  HttpResponse response;
+  response.status = "HTTP/1.1 404 Not Found\r\n";
+  const std::string body = "<h1>404 Not Found</h1>";
+  response.headers = "Content-Length: " + std::to_string(body.size()) +
+                     "\r\nContent-Type: text/html\r\n\r\n";
+  response.body.assign(body.begin(), body.end());
+  return response;
+}
+
 }  // namespace
 
 std::optional<std::string> parse_request_path(const std::string& request,
@@ -285,12 +296,14 @@ HttpResponse generate_response(const std::string& full_path) {
       return response;
     }
   }
-  response.status = "HTTP/1.1 404 Not Found\r\n";
-  const std::string body = "<h1>404 Not Found</h1>";
-  response.headers = "Content-Length: " + std::to_string(body.size()) +
-                     "\r\nContent-Type: text/html\r\n\r\n";
-  response.body.assign(body.begin(), body.end());
-  return response;
+  return NotFoundResponse();
+}
+
+HttpResponse serve_static_request(const HttpRequest& request,
+                                  const DocumentRoot& document_root) {
+  const auto full_path = document_root.resolve(request.path);
+  return finalize_response(
+      full_path ? generate_response(*full_path) : NotFoundResponse(), request);
 }
 
 std::string guess_mime_type(const std::string& path) {
