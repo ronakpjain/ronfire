@@ -763,6 +763,32 @@ TEST(AcmeProtocol, ParsesRetryAfterDeltaSeconds) {
   EXPECT_FALSE(authorization.value().retry_after.has_value());
 }
 
+TEST(AcmeProtocol, WaitOrderHandlesReadyProcessingAndValid) {
+  auto generated = Es256Key::generate();
+  ASSERT_TRUE(generated.has_value()) << generated.error();
+  FakeTransport transport;
+  ClientOptions options;
+  options.max_poll_attempts = 3;
+  Client client(options, generated.value(), transport);
+  QueueAccount(options, transport);
+  transport.replies.push_back(Reply(Response(
+      200, OrderBody("ready"), "application/json",
+      {{"Replay-Nonce", "n3"}, {"Retry-After", "0"}})));
+  transport.replies.push_back(Reply(Response(
+      200, OrderBody("processing"), "application/json",
+      {{"Replay-Nonce", "n4"}, {"Retry-After", "0"}})));
+  transport.replies.push_back(Reply(Response(
+      200, OrderBody("valid", kCertificateUrl), "application/json",
+      {{"Replay-Nonce", "n5"}})));
+  ASSERT_TRUE(block_on(client.discover(kDirectoryUrl)).has_value());
+  ASSERT_TRUE(block_on(client.new_account(NewAccountRequest{true, {}, false}))
+                  .has_value());
+  auto order = block_on(client.wait_order(kOrderUrl));
+  ASSERT_TRUE(order.has_value()) << order.error().message();
+  EXPECT_EQ(order.value().status, "valid");
+  EXPECT_EQ(order.value().certificate, kCertificateUrl);
+}
+
 TEST(AcmeProtocol, MissingAccountLocationIsRejected) {
   auto generated = Es256Key::generate();
   ASSERT_TRUE(generated.has_value()) << generated.error();
