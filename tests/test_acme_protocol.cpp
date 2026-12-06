@@ -737,6 +737,32 @@ TEST(AcmeProtocol, MapsTransportTimeoutAndHttpProblem) {
   }
 }
 
+TEST(AcmeProtocol, ParsesRetryAfterDeltaSeconds) {
+  auto generated = Es256Key::generate();
+  ASSERT_TRUE(generated.has_value()) << generated.error();
+  FakeTransport transport;
+  ClientOptions options;
+  Client client(options, generated.value(), transport);
+  QueueAccount(options, transport);
+  transport.replies.push_back(Reply(Response(
+      200, OrderBody("processing"), "application/json",
+      {{"Replay-Nonce", "n3"}, {"Retry-After", "2"}})));
+  transport.replies.push_back(Reply(Response(
+      200, AuthorizationBody("pending", "pending"), "application/json",
+      {{"Replay-Nonce", "n4"},
+       {"Retry-After", "Wed, 21 Oct 2015 07:28:00 GMT"}})));
+  ASSERT_TRUE(block_on(client.discover(kDirectoryUrl)).has_value());
+  ASSERT_TRUE(block_on(client.new_account(NewAccountRequest{true, {}, false}))
+                  .has_value());
+  auto order = block_on(client.order(kOrderUrl));
+  ASSERT_TRUE(order.has_value()) << order.error().message();
+  ASSERT_TRUE(order.value().retry_after.has_value());
+  EXPECT_EQ(order.value().retry_after->count(), 2);
+  auto authorization = block_on(client.authorization(kAuthzUrl));
+  ASSERT_TRUE(authorization.has_value()) << authorization.error().message();
+  EXPECT_FALSE(authorization.value().retry_after.has_value());
+}
+
 TEST(AcmeProtocol, MissingAccountLocationIsRejected) {
   auto generated = Es256Key::generate();
   ASSERT_TRUE(generated.has_value()) << generated.error();
