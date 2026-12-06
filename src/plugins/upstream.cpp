@@ -811,15 +811,30 @@ std::optional<Url> parse_url(const std::string& value, std::string& error) {
   }
   if (authority_end != std::string::npos) {
     const std::string tail = rest.substr(authority_end);
-    if (tail.front() != '/' || tail.find('?') != std::string::npos ||
-        tail.find('#') != std::string::npos) {
-      error = "origin URL path must not contain a query or fragment";
+    if (tail.find('#') != std::string::npos) {
+      error = "origin URL fragments are not supported";
       return std::nullopt;
     }
-    url.base_path = tail;
+    std::string path = tail;
+    std::string query;
+    const std::size_t question = tail.find('?');
+    if (question != std::string::npos) {
+      path = tail.substr(0, question);
+      query = tail.substr(question + 1);
+      if (query.empty()) {
+        error = "origin URL contains an empty query";
+        return std::nullopt;
+      }
+    }
+    if (!path.empty() && path.front() != '/') {
+      error = "origin URL contains an invalid path";
+      return std::nullopt;
+    }
+    url.base_path = path;
     if (url.base_path == "/") {
       url.base_path.clear();
     }
+    url.base_query = std::move(query);
   }
   return url;
 }

@@ -68,7 +68,7 @@ following redirects or caching.
 
 ```ini
 [plugin.reverse_proxy.api]
-host = api.example.com
+host = api.example.test
 prefix = /api
 url = http://127.0.0.1:9000
 timeout_seconds = 10
@@ -79,7 +79,7 @@ max_response_bytes = 10485760
 ```sh
 ./build/ronfire --root ./static --config ./ronfire.conf
 curl --unix-socket /tmp/ronfire.sock \
-  -H 'Host: api.example.com' \
+  -H 'Host: api.example.test' \
   -H 'Content-Type: application/json' \
   --data '{"ok":true}' \
   http://localhost/api/items?limit=10
@@ -90,27 +90,19 @@ unique; the same prefix may be reused on different hosts, and distinct hosts
 may share a path.
 
 ```ini
-# Host-based ingress equivalent.
+# Two virtual hosts sharing the same path prefix.
 [plugin.reverse_proxy.one]
 host = one.example.test
 prefix = /
 url = http://127.0.0.1:9000
-timeout_seconds = 30
-max_request_body_bytes = 1048576
-max_response_bytes = 104857600
-
-[plugin.reverse_proxy.two]
-host = two.example.test
-prefix = /
-url = http://127.0.0.1:8080
 timeout_seconds = 10
 max_request_body_bytes = 1048576
 max_response_bytes = 10485760
 
-[plugin.reverse_proxy.three]
-host = three.example.test
+[plugin.reverse_proxy.two]
+host = two.example.test
 prefix = /
-url = http://127.0.0.1:8080
+url = https://backend.example.test
 timeout_seconds = 10
 max_request_body_bytes = 1048576
 max_response_bytes = 10485760
@@ -120,7 +112,7 @@ max_response_bytes = 10485760
 | --- | --- | --- |
 | `prefix` | Yes | Case-sensitive local path prefix beginning with `/`. `/` is the catchall. Other values match only on segment boundaries, so `/api` matches `/api` and `/api/x`, not `/apix`. No trailing slash except `/`. |
 | `host` | No | Exact virtual host. Matching is ASCII-case-insensitive and ignores an optional request port. Wildcards, ports in the configured value, and host-agnostic fallback from a mismatched host are not supported. Omit it for a host-agnostic route. |
-| `url` | Yes | Fixed `http://` or `https://` origin with a host, optional numeric port, and optional base path. User information, queries, and fragments are rejected. |
+| `url` | Yes | Fixed `http://` or `https://` origin with a hostname, IPv4/IPv6 address, or `localhost`, an optional numeric port, an optional base path, and an optional query. User information and fragments are rejected. |
 | `timeout_seconds` | Yes | Positive readiness budget for one upstream request. DNS resolution is synchronous. |
 | `max_request_body_bytes` | Yes | Positive maximum decoded request body size. |
 | `max_response_bytes` | Yes | Positive maximum decoded upstream response body size. |
@@ -140,12 +132,18 @@ dispatch; routing and the plugin do not depend on the wire protocol. Multiple
 `Host` fields are treated as ambiguous and cannot select a host-specific route.
 
 The plugin preserves the original path and query. If `url` contains a base
-path, that path is prepended; it is never stripped:
+path or query, they are joined deterministically; nothing is stripped:
 
 ```ini
-url = http://backend:8080/base
-# client /api/items?q=1 -> upstream /base/api/items?q=1
+url = http://backend.example.test:8080/base?origin=1
+# client /api/items?q=1 -> upstream /base/api/items?origin=1&q=1
+# client /api/items       -> upstream /base/api/items?origin=1
 ```
+
+Origin query parameters come first, then incoming parameters, separated by
+`&`. A present-but-empty incoming query is preserved. The client never chooses
+the upstream authority: `Host` is fixed from `url`, and request targets remain
+origin-form paths.
 
 Forwarding behavior:
 

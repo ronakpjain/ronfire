@@ -191,7 +191,7 @@ TEST(ReverseProxy, ConfigValidation) {
   EXPECT_NO_THROW(ronfire::RouteConfig::parse(base));
   EXPECT_NO_THROW(ronfire::RouteConfig::parse(
       "[plugin.reverse_proxy.api]\nprefix = /\nhost = Example.COM\n"
-      "url = https://example.com/\ntimeout_seconds = 1\n"
+      "url = https://example.com/base?origin=1\ntimeout_seconds = 1\n"
       "max_request_body_bytes = 1\nmax_response_bytes = 1\n"));
   const auto bad = [](const std::string& text) {
     try {
@@ -218,6 +218,9 @@ TEST(ReverseProxy, ConfigValidation) {
                   "url = http://::1/\ntimeout_seconds = 1\n"
                   "max_request_body_bytes = 1\nmax_response_bytes = 1\n"));
   EXPECT_TRUE(bad("[plugin.reverse_proxy.api]\nprefix = /api\n"
+                  "url = http://127.0.0.1/#fragment\ntimeout_seconds = 1\n"
+                  "max_request_body_bytes = 1\nmax_response_bytes = 1\n"));
+  EXPECT_TRUE(bad("[plugin.reverse_proxy.api]\nprefix = /api\n"
                   "host = example.com:8080\nurl = http://127.0.0.1/\n"
                   "timeout_seconds = 1\nmax_request_body_bytes = 1\n"
                   "max_response_bytes = 1\n"));
@@ -237,7 +240,7 @@ TEST(ReverseProxy, ForwardsRequestAndResponse) {
   auto scenario = [&]() -> Task<std::string> {
     EventLoop::current()->spawn(ServeOnce(&server, response, &captured));
     auto result = co_await Dispatch(
-        ConfigText("/api", "api.example", server.url() + "/base"),
+        ConfigText("/api", "api.example", server.url() + "/base?origin=1"),
         "POST /api/items?q=1 HTTP/1.1\r\nHost: API.EXAMPLE:8080\r\n"
         "Content-Length: 7\r\nConnection: X-Hop\r\nX-Hop: nope\r\n"
         "X-Forwarded-For: 1.2.3.4\r\nX-Keep: yes\r\n"
@@ -257,7 +260,7 @@ TEST(ReverseProxy, ForwardsRequestAndResponse) {
   EXPECT_EQ(result.find("Keep-Alive"), std::string::npos);
   EXPECT_NE(result.find("hello"), std::string::npos);
 
-  EXPECT_NE(captured.find("POST /base/api/items?q=1 HTTP/1.1\r\n"),
+  EXPECT_NE(captured.find("POST /base/api/items?origin=1&q=1 HTTP/1.1\r\n"),
             std::string::npos);
   EXPECT_NE(captured.find("Host: 127.0.0.1:" + std::to_string(server.port)),
             std::string::npos);
@@ -268,6 +271,23 @@ TEST(ReverseProxy, ForwardsRequestAndResponse) {
   EXPECT_EQ(captured.find("X-Forwarded-For"), std::string::npos);
   EXPECT_NE(captured.find("payload"), std::string::npos);
   EXPECT_EQ(server.accepted.load(), 1);
+}
+
+/** @brief Preserves configured origin query parameters when the client sends none. */
+TEST(ReverseProxy, OriginQueryIsNeverDropped) {
+  UpstreamServer server;
+  std::string captured;
+  auto scenario = [&]() -> Task<bool> {
+    EventLoop::current()->spawn(ServeOnce(
+        &server, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", &captured));
+    auto result = co_await Dispatch(
+        ConfigText("/", "", server.url() + "/base?origin=1"),
+        "GET /items HTTP/1.1\r\nHost: local\r\n\r\n");
+    co_return result.has_value();
+  };
+  EXPECT_TRUE(block_on(scenario()));
+  EXPECT_NE(captured.find("GET /base/items?origin=1 HTTP/1.1\r\n"),
+            std::string::npos);
 }
 
 /** @brief Selects distinct backends by strict host for the same prefix. */

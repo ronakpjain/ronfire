@@ -24,6 +24,7 @@ struct Url {
   std::string port;      ///< Explicit port text, or empty for the scheme default.
   std::string host_header; ///< Host header value including brackets and non-default port.
   std::string base_path; ///< Optional origin path prefix, or empty for none.
+  std::string base_query; ///< Optional origin query without @c ?, or empty.
 };
 
 /**

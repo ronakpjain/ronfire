@@ -257,26 +257,50 @@ bool IsSafeTarget(const std::string& target) {
 }
 
 /**
- * @brief Joins an origin base path with the preserved local target.
- * @param base_path Origin path prefix, or empty.
+ * @brief Joins an origin base path/query with the preserved local target.
+ *
+ * The incoming path is appended to the base path. Query strings are merged
+ * deterministically: origin parameters come first, then incoming parameters,
+ * separated by @c &. A present-but-empty incoming query is preserved.
+ *
+ * @param origin Fixed origin.
  * @param target Original local target including query.
  * @return The upstream origin-form target.
  */
-std::string JoinTarget(const std::string& base_path, const std::string& target) {
-  if (base_path.empty()) {
-    return target;
+std::string JoinTarget(const upstream::Url& origin,
+                       const std::string& target) {
+  const std::size_t question = target.find('?');
+  const std::string incoming_path =
+      question == std::string::npos ? target : target.substr(0, question);
+  const bool incoming_has_query = question != std::string::npos;
+  const std::string incoming_query =
+      incoming_has_query ? target.substr(question + 1) : std::string();
+
+  std::string path = incoming_path;
+  if (!origin.base_path.empty()) {
+    std::string base = origin.base_path;
+    while (base.size() > 1 && base.back() == '/') {
+      base.pop_back();
+    }
+    if (path == "/") {
+      path = base + "/";
+    } else if (path.front() == '/') {
+      path = base + path;
+    } else {
+      path = base + "/" + path;
+    }
   }
-  std::string base = base_path;
-  while (base.size() > 1 && base.back() == '/') {
-    base.pop_back();
+  if (origin.base_query.empty() && !incoming_has_query) {
+    return path;
   }
-  if (target == "/") {
-    return base + "/";
+  std::string query = origin.base_query;
+  if (incoming_has_query) {
+    if (!query.empty()) {
+      query += '&';
+    }
+    query += incoming_query;
   }
-  if (target.front() == '/') {
-    return base + target;
-  }
-  return base + "/" + target;
+  return path + "?" + query;
 }
 
 /**
@@ -411,7 +435,7 @@ class ReverseProxyHandler final : public PluginHandler {
       co_return ErrorResponse("HTTP/1.1 400 Bad Request\r\n",
                               "invalid request target", head);
     }
-    const std::string target = JoinTarget(origin_.base_path, request.target);
+    const std::string target = JoinTarget(origin_, request.target);
     if (!IsSafeTarget(target)) {
       co_return ErrorResponse("HTTP/1.1 400 Bad Request\r\n",
                               "invalid upstream request target", head);
