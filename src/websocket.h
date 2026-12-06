@@ -85,7 +85,7 @@ struct RequestValidation {
  * is negotiated here.
  *
  * The function never reads a body and never reflects attacker-controlled text
- * in @ref RequestValidation::error.
+ * in the validation result's @c error field.
  *
  * @param request Parsed HTTP/1.x request, including validated body framing.
  * @return Classification and, for a valid handshake, its offer values.
@@ -149,7 +149,7 @@ struct ResponseValidation {
 /**
  * @brief Validates a backend response against a client upgrade offer.
  *
- * A status other than @c 101 is reported as @ref ResponseKind::NotSwitchingProtocols
+ * A status other than @c 101 is reported as @c ResponseKind::NotSwitchingProtocols
  * so the caller can relay the ordinary response unchanged. A @c 101 must carry
  * exactly one @c websocket Upgrade token with @c Connection: @c Upgrade, a
  * single Sec-WebSocket-Accept equal to the value computed from the offer, and
@@ -158,7 +158,7 @@ struct ResponseValidation {
  * top-level extension name was offered; the selected text is returned
  * unmodified because this layer does not negotiate extension parameters.
  *
- * @param offer Offer produced by @ref ValidateRequest.
+ * @param offer Offer produced by @c ValidateRequest.
  * @param status Upstream status code.
  * @param headers Upstream response headers in wire order.
  * @param body_present Whether the upstream response carries body bytes.

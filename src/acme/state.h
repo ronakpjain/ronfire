@@ -54,7 +54,14 @@ class StateDirectory {
   ~StateDirectory();
   StateDirectory(const StateDirectory&) = delete;
   StateDirectory& operator=(const StateDirectory&) = delete;
+
+  /** @param other State directory whose open descriptor is transferred. */
   StateDirectory(StateDirectory&& other) noexcept;
+
+  /**
+   * @param other State directory whose descriptor replaces the current one.
+   * @return This directory handle.
+   */
   StateDirectory& operator=(StateDirectory&& other) noexcept;
 
   /** @return Canonical state-directory path. */
