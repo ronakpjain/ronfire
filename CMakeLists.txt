@@ -64,6 +64,7 @@ if(BUILD_TESTING)
       tests/test_static.cpp
       tests/test_tls.cpp
       tests/test_transport.cpp
+      tests/test_tunnel.cpp
       tests/test_websocket.cpp
       tests/test_plugins.cpp
       tests/test_proxy.cpp
