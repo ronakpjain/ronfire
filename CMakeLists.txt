@@ -22,6 +22,7 @@ add_library(ronfire_lib STATIC
   src/acme/crypto.cpp
   src/acme/http01.cpp
   src/acme/json.cpp
+  src/acme/upstream_transport.cpp
   src/acme/state.cpp
   src/auth.cpp
   src/cli.cpp
