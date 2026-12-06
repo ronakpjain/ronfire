@@ -7,10 +7,14 @@
 #include <openssl/core_names.h>
 #include <openssl/ec.h>
 #include <openssl/ecdsa.h>
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include <climits>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -76,6 +80,91 @@ StringResult Sha256(std::string_view data) {
   }
   return StringResult::ok(
       std::string(reinterpret_cast<const char*>(digest), length));
+}
+
+/** @brief Frees a buffer returned by an OpenSSL DER encoder. */
+struct OpenSslBufferDeleter {
+  void operator()(unsigned char* data) const noexcept { OPENSSL_free(data); }
+};
+
+/** @brief Frees a stack of X.509 extensions and each extension it owns. */
+struct ExtensionStackDeleter {
+  void operator()(STACK_OF(X509_EXTENSION) * extensions) const {
+    sk_X509_EXTENSION_pop_free(extensions, X509_EXTENSION_free);
+  }
+};
+
+/** @return Whether @p character is an ASCII letter or digit. */
+bool IsAsciiAlphanumeric(char character) {
+  return (character >= 'a' && character <= 'z') ||
+         (character >= 'A' && character <= 'Z') ||
+         (character >= '0' && character <= '9');
+}
+
+/**
+ * @brief Validates one DNS identifier before it is encoded as a SAN.
+ *
+ * The rules are deliberately conservative and ASCII-only: ACME identifiers
+ * are A-labels, not Unicode host names. A wildcard may only occupy the entire
+ * leftmost label. Empty labels, overlong labels, and leading or trailing
+ * hyphens are rejected so a malformed request fails before signing.
+ *
+ * @param name Borrowed DNS identifier.
+ * @param error Receives a diagnostic when the name is unusable.
+ * @return True when the name can be placed in a dNSName SAN.
+ */
+bool ValidateDnsName(std::string_view name, std::string* error) {
+  if (name.empty()) {
+    *error = "DNS name is empty";
+    return false;
+  }
+  if (name.size() > 253) {
+    *error = "DNS name exceeds 253 characters";
+    return false;
+  }
+  std::string_view host = name;
+  if (host.size() >= 2 && host[0] == '*' && host[1] == '.') {
+    host.remove_prefix(2);
+  }
+  if (host.empty()) {
+    *error = "DNS name has no label after the wildcard";
+    return false;
+  }
+  if (host.find('*') != std::string_view::npos) {
+    *error = "DNS name has a wildcard outside the first label";
+    return false;
+  }
+  std::size_t label_length = 0;
+  char previous = '\0';
+  for (const char character : host) {
+    if (character == '.') {
+      if (label_length == 0 || previous == '-') {
+        *error = "DNS name has an empty or malformed label";
+        return false;
+      }
+      label_length = 0;
+      previous = character;
+      continue;
+    }
+    if (!IsAsciiAlphanumeric(character) && character != '-') {
+      *error = "DNS name contains a non-ASCII or unsupported character";
+      return false;
+    }
+    if (label_length == 0 && character == '-') {
+      *error = "DNS label starts with a hyphen";
+      return false;
+    }
+    if (++label_length > 63) {
+      *error = "DNS label exceeds 63 characters";
+      return false;
+    }
+    previous = character;
+  }
+  if (label_length == 0 || previous == '-') {
+    *error = "DNS name has an empty or malformed final label";
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -361,6 +450,100 @@ runtime::Expected<FlattenedJws, std::string> Es256Key::sign_jws(
   }
   jws.signature_b64 = base64url_encode(raw.value());
   return Result::ok(std::move(jws));
+}
+
+runtime::Expected<std::string, std::string> make_csr_der(
+    const Es256Key& key, const std::vector<std::string>& dns_names) {
+  ERR_clear_error();
+  using Result = runtime::Expected<std::string, std::string>;
+  if (key.key_ == nullptr) {
+    return Result::fail("CSR signing key is empty");
+  }
+  if (dns_names.empty()) {
+    return Result::fail("CSR requires at least one DNS name");
+  }
+  std::set<std::string> seen;
+  for (const std::string& name : dns_names) {
+    std::string error;
+    if (!ValidateDnsName(name, &error)) {
+      return Result::fail(std::move(error));
+    }
+    if (!seen.insert(name).second) {
+      return Result::fail("CSR contains a duplicate DNS name");
+    }
+  }
+
+  std::unique_ptr<X509_REQ, decltype(&X509_REQ_free)> request(X509_REQ_new(),
+                                                             &X509_REQ_free);
+  if (!request) {
+    return Result::fail(CryptoError("cannot allocate a certificate request"));
+  }
+  if (X509_REQ_set_version(request.get(), 0) != 1) {
+    return Result::fail(CryptoError("cannot set the certificate request version"));
+  }
+
+  std::unique_ptr<GENERAL_NAMES, decltype(&GENERAL_NAMES_free)> names(
+      sk_GENERAL_NAME_new_null(), &GENERAL_NAMES_free);
+  if (!names) {
+    return Result::fail(CryptoError("cannot allocate subjectAltName entries"));
+  }
+  for (const std::string& name : dns_names) {
+    GENERAL_NAME* entry = GENERAL_NAME_new();
+    if (entry == nullptr) {
+      return Result::fail(CryptoError("cannot allocate a subjectAltName"));
+    }
+    ASN1_IA5STRING* text = ASN1_IA5STRING_new();
+    if (text == nullptr) {
+      GENERAL_NAME_free(entry);
+      return Result::fail(CryptoError("cannot allocate a DNS name value"));
+    }
+    if (ASN1_STRING_set(text, name.data(), static_cast<int>(name.size())) != 1) {
+      ASN1_IA5STRING_free(text);
+      GENERAL_NAME_free(entry);
+      return Result::fail(CryptoError("cannot set a DNS name value"));
+    }
+    GENERAL_NAME_set0_value(entry, GEN_DNS, text);
+    if (sk_GENERAL_NAME_push(names.get(), entry) <= 0) {
+      GENERAL_NAME_free(entry);
+      return Result::fail(CryptoError("cannot add a subjectAltName"));
+    }
+  }
+
+  X509_EXTENSION* raw_extension =
+      X509V3_EXT_i2d(NID_subject_alt_name, 0, names.get());
+  if (raw_extension == nullptr) {
+    return Result::fail(CryptoError("cannot encode subjectAltName"));
+  }
+  std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> extension(
+      raw_extension, &X509_EXTENSION_free);
+  std::unique_ptr<STACK_OF(X509_EXTENSION), ExtensionStackDeleter> extensions(
+      sk_X509_EXTENSION_new_null());
+  if (!extensions) {
+    return Result::fail(CryptoError("cannot allocate an extension stack"));
+  }
+  if (sk_X509_EXTENSION_push(extensions.get(), extension.release()) <= 0) {
+    return Result::fail(CryptoError("cannot add the subjectAltName extension"));
+  }
+  if (X509_REQ_add_extensions(request.get(), extensions.get()) != 1) {
+    return Result::fail(
+        CryptoError("cannot attach extensions to the certificate request"));
+  }
+  if (X509_REQ_set_pubkey(request.get(), key.key_.get()) != 1) {
+    return Result::fail(
+        CryptoError("cannot attach the public key to the certificate request"));
+  }
+  if (X509_REQ_sign(request.get(), key.key_.get(), EVP_sha256()) <= 0) {
+    return Result::fail(CryptoError("cannot sign the certificate request"));
+  }
+
+  unsigned char* encoded = nullptr;
+  const int length = i2d_X509_REQ(request.get(), &encoded);
+  if (length <= 0) {
+    return Result::fail(CryptoError("cannot encode the certificate request"));
+  }
+  std::unique_ptr<unsigned char, OpenSslBufferDeleter> der(encoded);
+  return Result::ok(std::string(reinterpret_cast<const char*>(encoded),
+                                static_cast<std::size_t>(length)));
 }
 
 }  // namespace ronfire::acme

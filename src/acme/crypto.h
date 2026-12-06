@@ -169,7 +169,30 @@ class Es256Key {
  private:
   Es256Key() = default;
 
+  friend runtime::Expected<std::string, std::string> make_csr_der(
+      const Es256Key& key, const std::vector<std::string>& dns_names);
+
   std::shared_ptr<EVP_PKEY> key_;
 };
+
+/**
+ * @brief Creates a DER-encoded PKCS#10 certificate request for ACME finalize.
+ *
+ * The request has an empty subject and carries every name as a @c dNSName in
+ * a critical-free subjectAltName extension, which is how RFC 8555 section 7.4
+ * communicates the identifiers being authorized. The request is signed with
+ * the key using ECDSA/SHA-256. An empty name list is rejected, as are
+ * duplicate or syntactically unusable DNS names; a single leading @c *. label
+ * is allowed for wildcard certificates.
+ *
+ * The caller owns the returned DER bytes. No ACME order state is stored or
+ * derived here, so the same helper can be used for any finalize request.
+ *
+ * @param key Borrowed ES256 key that signs the request and is not retained.
+ * @param dns_names Borrowed identifiers in the order they should be encoded.
+ * @return DER bytes, or a diagnostic for invalid names or OpenSSL failures.
+ */
+runtime::Expected<std::string, std::string> make_csr_der(
+    const Es256Key& key, const std::vector<std::string>& dns_names);
 
 }  // namespace ronfire::acme
