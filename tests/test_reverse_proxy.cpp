@@ -167,6 +167,19 @@ Task<std::optional<ronfire::HttpResponse>> Dispatch(
   co_return co_await ronfire::dispatch_request(routes, parsed.value(), cache);
 }
 
+/**
+ * @brief Dispatches an already parsed request through a fresh config.
+ * @param config Config text.
+ * @param request Parsed request, including any body.
+ * @return The response, or @c nullopt if no route matched.
+ */
+Task<std::optional<ronfire::HttpResponse>> DispatchParsed(
+    const std::string& config, ronfire::HttpRequest request) {
+  auto routes = ronfire::RouteConfig::parse(config);
+  ronfire::TtlCache cache;
+  co_return co_await ronfire::dispatch_request(routes, request, cache);
+}
+
 }  // namespace
 
 /** @brief Validates required fields, URL shape, host, prefix, and limits. */
@@ -359,6 +372,51 @@ TEST(ReverseProxy, UpstreamFailuresBecomeBadGateway) {
   };
   // The later max_response_bytes value replaces the default.
   EXPECT_EQ(block_on(oversize()), "HTTP/1.1 502 Bad Gateway\r\n");
+}
+
+/** @brief Decodes chunked input and reframes chunked upstream responses. */
+TEST(ReverseProxy, ChunkedBodiesAreReframed) {
+  UpstreamServer server;
+  std::string captured;
+  SocketPair client;
+  auto scenario = [&]() -> Task<std::string> {
+    EventLoop::current()->spawn(ServeOnce(
+        &server,
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Test: yes\r\n\r\n"
+        "5\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ignored\r\n\r\n",
+        &captured));
+    const std::string wire =
+        "POST /chunk HTTP/1.1\r\nHost: local\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n"
+        "7\r\npayload\r\n0\r\n\r\n";
+    auto written = co_await write_all(client.second(), wire.data(), wire.size(),
+                                      std::nullopt);
+    if (!written.has_value()) co_return std::string();
+    ronfire::BufferedReader reader(client.first());
+    auto parsed = co_await reader.read_next(
+        std::nullopt, ronfire::RequestBodyPolicy::Allow);
+    if (!(parsed.has_value() && parsed.value().has_value())) {
+      co_return std::string();
+    }
+    auto body = co_await reader.read_body(
+        *parsed.value(), 1024, Clock::now() + std::chrono::seconds(2));
+    if (!body.has_value()) co_return std::string();
+    parsed.value()->body = std::move(body.value());
+    auto result = co_await DispatchParsed(
+        ConfigText("/", "", server.url()), std::move(*parsed.value()));
+    if (!result.has_value()) co_return std::string();
+    co_return result->status + result->headers +
+              std::string(result->body.begin(), result->body.end());
+  };
+  const std::string result = block_on(scenario());
+  EXPECT_NE(result.find("HTTP/1.1 200 OK"), std::string::npos);
+  EXPECT_NE(result.find("Content-Length: 11"), std::string::npos);
+  EXPECT_NE(result.find("X-Test: yes"), std::string::npos);
+  EXPECT_NE(result.find("hello world"), std::string::npos);
+  EXPECT_EQ(result.find("Transfer-Encoding"), std::string::npos);
+  EXPECT_NE(captured.find("Content-Length: 7"), std::string::npos);
+  EXPECT_EQ(captured.find("Transfer-Encoding"), std::string::npos);
+  EXPECT_NE(captured.find("payload"), std::string::npos);
 }
 
 /** @brief Rejects CONNECT and invalid local targets. */

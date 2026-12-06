@@ -523,6 +523,117 @@ struct Reader {
       }
     }
   }
+
+  /**
+   * @brief Reads one CRLF-terminated framing line.
+   * @param max_bytes Maximum line length excluding CRLF.
+   * @return A task yielding the line or a protocol error.
+   */
+  runtime::Task<runtime::Expected<std::string, Error>> read_line(
+      std::size_t max_bytes) {
+    using Result = runtime::Expected<std::string, Error>;
+    for (;;) {
+      const std::size_t pos = buffer.find("\r\n");
+      if (pos != std::string::npos) {
+        if (pos > max_bytes) {
+          co_return Result::fail(MakeError(
+              Error::Kind::Protocol, "upstream framing line too long"));
+        }
+        std::string line = buffer.substr(0, pos);
+        buffer.erase(0, pos + 2);
+        co_return Result::ok(std::move(line));
+      }
+      if (buffer.size() > max_bytes) {
+        co_return Result::fail(MakeError(
+            Error::Kind::Protocol, "upstream framing line too long"));
+      }
+      auto more = co_await fill();
+      if (!more.has_value()) {
+        co_return Result::fail(more.error());
+      }
+      if (!more.value()) {
+        co_return Result::fail(MakeError(
+            Error::Kind::Protocol,
+            "connection closed before upstream chunked body completed"));
+      }
+    }
+  }
+
+  /**
+   * @brief Decodes a chunked response body and discards its trailers.
+   * @param[out] out Destination appended to.
+   * @param max_bytes Maximum decoded body size.
+   * @return A task yielding success or a protocol or size error.
+   */
+  runtime::Task<runtime::Expected<bool, Error>> read_chunked(
+      std::vector<std::uint8_t>& out, std::size_t max_bytes) {
+    using Result = runtime::Expected<bool, Error>;
+    for (;;) {
+      auto size_line = co_await read_line(4096);
+      if (!size_line.has_value()) {
+        co_return Result::fail(size_line.error());
+      }
+      const std::string& raw = size_line.value();
+      const std::size_t semicolon = raw.find(';');
+      const std::string hex = Trim(raw.substr(0, semicolon));
+      if (hex.empty() ||
+          hex.find_first_not_of("0123456789abcdefABCDEF") !=
+              std::string::npos) {
+        co_return Result::fail(MakeError(
+            Error::Kind::Protocol, "malformed upstream chunked body"));
+      }
+      std::uint64_t chunk_size = 0;
+      for (char c : hex) {
+        const std::uint64_t digit =
+            (c >= '0' && c <= '9')
+                ? static_cast<std::uint64_t>(c - '0')
+                : static_cast<std::uint64_t>(ToLowerAscii(c) - 'a' + 10);
+        if (chunk_size >
+            (std::numeric_limits<std::uint64_t>::max() - digit) / 16) {
+          co_return Result::fail(MakeError(
+              Error::Kind::TooLarge, "upstream response exceeded limit"));
+        }
+        chunk_size = chunk_size * 16 + digit;
+      }
+      if (chunk_size == 0) {
+        std::size_t trailer_bytes = 0;
+        for (;;) {
+          auto trailer = co_await read_line(8192);
+          if (!trailer.has_value()) {
+            co_return Result::fail(trailer.error());
+          }
+          trailer_bytes += trailer.value().size() + 2;
+          if (trailer_bytes > kMaxResponseHeaderBytes) {
+            co_return Result::fail(MakeError(
+                Error::Kind::Protocol, "upstream chunked trailers too large"));
+          }
+          if (trailer.value().empty()) {
+            break;
+          }
+        }
+        co_return Result::ok(true);
+      }
+      if (chunk_size >
+          static_cast<std::uint64_t>(max_bytes) - out.size()) {
+        co_return Result::fail(MakeError(
+            Error::Kind::TooLarge, "upstream response exceeded limit"));
+      }
+      auto got = co_await read_exact(chunk_size, out, max_bytes);
+      if (!got.has_value()) {
+        co_return Result::fail(got.error());
+      }
+      std::vector<std::uint8_t> delimiter;
+      auto terminator = co_await read_exact(2, delimiter, max_bytes);
+      if (!terminator.has_value()) {
+        co_return Result::fail(terminator.error());
+      }
+      if (delimiter.size() != 2 || delimiter[0] != '\r' ||
+          delimiter[1] != '\n') {
+        co_return Result::fail(MakeError(
+            Error::Kind::Protocol, "malformed upstream chunked body"));
+      }
+    }
+  }
 };
 
 /** @brief Parsed upstream status line and header fields. */
@@ -810,40 +921,69 @@ runtime::Task<runtime::Expected<Response, Error>> perform(
 
   const bool no_body = EqIgnoreCase(request.method, "HEAD") ||
                        response.status == 204 || response.status == 304;
-  if (!no_body) {
-    std::optional<std::uint64_t> content_length;
-    bool transfer_encoding = false;
-    for (const auto& [name, value] : response.headers) {
-      if (EqIgnoreCase(name, "transfer-encoding")) {
-        transfer_encoding = true;
-        (void)value;
-      } else if (EqIgnoreCase(name, "content-length")) {
-        std::uint64_t parsed = 0;
-        if (!ParseU64(Trim(value), parsed)) {
+  std::optional<std::uint64_t> content_length;
+  bool transfer_encoding = false;
+  bool chunked = false;
+  for (const auto& [name, value] : response.headers) {
+    if (EqIgnoreCase(name, "transfer-encoding")) {
+      transfer_encoding = true;
+      std::size_t at = 0;
+      for (;;) {
+        const std::size_t comma = value.find(',', at);
+        const std::string coding = Trim(value.substr(
+            at, comma == std::string::npos ? std::string::npos : comma - at));
+        if (coding.empty() || !EqIgnoreCase(coding, "chunked")) {
           CloseDescriptor(fd, channel);
           co_return Result::fail(MakeError(
-              Error::Kind::Protocol, "invalid upstream Content-Length"));
+              Error::Kind::Protocol,
+              "unsupported upstream transfer-encoding"));
         }
-        if (content_length.has_value() && *content_length != parsed) {
+        if (chunked) {
           CloseDescriptor(fd, channel);
           co_return Result::fail(MakeError(
-              Error::Kind::Protocol, "ambiguous upstream Content-Length"));
+              Error::Kind::Protocol,
+              "multiple upstream transfer codings are not supported"));
         }
-        content_length = parsed;
+        chunked = true;
+        if (comma == std::string::npos) {
+          break;
+        }
+        at = comma + 1;
       }
+    } else if (EqIgnoreCase(name, "content-length")) {
+      std::uint64_t parsed = 0;
+      if (!ParseU64(Trim(value), parsed)) {
+        CloseDescriptor(fd, channel);
+        co_return Result::fail(MakeError(
+            Error::Kind::Protocol, "invalid upstream Content-Length"));
+      }
+      if (content_length.has_value() && *content_length != parsed) {
+        CloseDescriptor(fd, channel);
+        co_return Result::fail(MakeError(
+            Error::Kind::Protocol, "ambiguous upstream Content-Length"));
+      }
+      content_length = parsed;
     }
-    if (transfer_encoding && content_length.has_value()) {
-      CloseDescriptor(fd, channel);
-      co_return Result::fail(MakeError(
-          Error::Kind::Protocol,
-          "upstream response has both transfer-encoding and content-length"));
-    }
-    if (transfer_encoding) {
+  }
+  if (transfer_encoding && content_length.has_value()) {
+    CloseDescriptor(fd, channel);
+    co_return Result::fail(MakeError(
+        Error::Kind::Protocol,
+        "upstream response has both transfer-encoding and content-length"));
+  }
+  if (!no_body) {
+    if (chunked) {
+      auto got = co_await reader.read_chunked(response.body,
+                                              request.max_response_bytes);
+      if (!got.has_value()) {
+        CloseDescriptor(fd, channel);
+        co_return Result::fail(got.error());
+      }
+    } else if (transfer_encoding) {
       CloseDescriptor(fd, channel);
       co_return Result::fail(MakeError(
           Error::Kind::Protocol, "upstream transfer-encoding is not supported"));
-    }
-    if (content_length.has_value()) {
+    } else if (content_length.has_value()) {
       auto got =
           co_await reader.read_exact(*content_length, response.body,
                                      request.max_response_bytes);
@@ -859,6 +999,15 @@ runtime::Task<runtime::Expected<Response, Error>> perform(
         co_return Result::fail(got.error());
       }
     }
+  } else if (chunked) {
+    // A HEAD/204/304 response must not carry a chunked body. The connection is
+    // closed below, so any claimed body is ignored rather than awaited.
+    response.headers.erase(
+        std::remove_if(response.headers.begin(), response.headers.end(),
+                       [](const auto& field) {
+                         return EqIgnoreCase(field.first, "transfer-encoding");
+                       }),
+        response.headers.end());
   }
   CloseDescriptor(fd, channel);
   co_return Result::ok(std::move(response));
