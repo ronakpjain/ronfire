@@ -354,6 +354,68 @@ TEST(Tls, ContextValidation) {
   EXPECT_FALSE(missing.has_value());
 }
 
+/** @brief Loads in-memory PEM chains and rejects malformed or mismatched input. */
+TEST(Tls, PemContextValidation) {
+  auto context = ronfire::TlsContext::make_from_pem(
+      kCertificate, kPrivateKey, /*enable_http2=*/false);
+  ASSERT_TRUE(context.has_value()) << context.error();
+
+  const std::string chain = std::string(kCertificate) + kAlphaCertificate;
+  auto chained = ronfire::TlsContext::make_from_pem(
+      chain, kPrivateKey, /*enable_http2=*/false);
+  ASSERT_TRUE(chained.has_value()) << chained.error();
+  STACK_OF(X509)* extra = nullptr;
+  SSL_CTX_get_extra_chain_certs(chained.value()->context(), &extra);
+  ASSERT_NE(extra, nullptr);
+  EXPECT_EQ(sk_X509_num(extra), 1);
+
+  EXPECT_FALSE(
+      ronfire::TlsContext::make_from_pem("", kPrivateKey, false).has_value());
+  EXPECT_FALSE(ronfire::TlsContext::make_from_pem(kCertificate, "", false)
+                   .has_value());
+  EXPECT_FALSE(ronfire::TlsContext::make_from_pem("not a certificate",
+                                                  kPrivateKey, false)
+                   .has_value());
+  EXPECT_FALSE(ronfire::TlsContext::make_from_pem(kCertificate, "not a key",
+                                                  false)
+                   .has_value());
+  EXPECT_FALSE(ronfire::TlsContext::make_from_pem(kCertificate,
+                                                  kAlphaPrivateKey, false)
+                   .has_value());
+  EXPECT_FALSE(ronfire::TlsContext::make_from_pem(chain + "trailing",
+                                                  kPrivateKey, false)
+                   .has_value());
+  EXPECT_FALSE(ronfire::TlsContext::make_from_pem(
+                   kCertificate, std::string(kPrivateKey) + "trailing", false)
+                   .has_value());
+}
+
+/** @brief Applies PEM-store hostname validation and duplicate rejection. */
+TEST(Tls, PemContextStoreValidation) {
+  auto store = ronfire::TlsContextStore::make_from_pem(
+      {{"", kCertificate, kPrivateKey},
+       {"Alpha.Example.Test.", kAlphaCertificate, kAlphaPrivateKey}},
+      /*enable_http2=*/true);
+  ASSERT_TRUE(store.has_value()) << store.error();
+  EXPECT_TRUE(store.value()->has_default());
+  ASSERT_NE(store.value()->find("alpha.example.test"), nullptr);
+  EXPECT_TRUE(store.value()->serves_hostname("localhost"));
+
+  const auto mismatch = ronfire::TlsContextStore::make_from_pem(
+      {{"beta.example.test", kAlphaCertificate, kAlphaPrivateKey}}, false);
+  ASSERT_FALSE(mismatch.has_value());
+  EXPECT_NE(mismatch.error().find("does not match hostname"),
+            std::string::npos);
+
+  const auto duplicate = ronfire::TlsContextStore::make_from_pem(
+      {{"alpha.example.test", kAlphaCertificate, kAlphaPrivateKey},
+       {"ALPHA.EXAMPLE.TEST.", kAlphaCertificate, kAlphaPrivateKey}},
+      false);
+  ASSERT_FALSE(duplicate.has_value());
+  EXPECT_NE(duplicate.error().find("duplicate TLS hostname"),
+            std::string::npos);
+}
+
 /** @brief Completes an ALPN-negotiated TLS hello and serves one HTTP request. */
 TEST(Tls, AlpnHttp11Request) {
   PemFiles files("tls-request");
@@ -417,15 +479,12 @@ TEST(Tls, AlpnHttp11Request) {
 }
 
 /**
- * @brief Selects a host certificate by SNI while preserving the h2 ALPN offer.
+ * @brief Selects a PEM host certificate by SNI while preserving h2 ALPN.
  */
 TEST(Tls, SniSelectsCertificateAndAlpn) {
-  PemFiles files("tls-sni");
-  const std::string alpha_cert = files.Add("alpha.crt", kAlphaCertificate).string();
-  const std::string alpha_key = files.Add("alpha.key", kAlphaPrivateKey).string();
-  auto store = ronfire::TlsContextStore::make(
-      {{"", files.cert.string(), files.key.string()},
-       {"alpha.example.test", alpha_cert, alpha_key}},
+  auto store = ronfire::TlsContextStore::make_from_pem(
+      {{"", kCertificate, kPrivateKey},
+       {"alpha.example.test", kAlphaCertificate, kAlphaPrivateKey}},
       /*enable_http2=*/true);
   ASSERT_TRUE(store.has_value()) << store.error();
   const auto expected_certificate = ReadCertificate(kAlphaCertificate);
@@ -499,4 +558,96 @@ TEST(Tls, SniSelectsCertificateAndAlpn) {
   EXPECT_TRUE(state->handshake_ok);
   EXPECT_TRUE(state->request_ok);
   EXPECT_TRUE(state->response_ok);
+}
+
+/**
+ * @brief Swapping a snapshot keeps an already accepted connection's store
+ *        and SNI callback alive while new connections see the replacement.
+ */
+TEST(Tls, SnapshotSwapKeepsAcceptedContext) {
+  auto old_store = ronfire::TlsContextStore::make_from_pem(
+      {{"", kCertificate, kPrivateKey}}, /*enable_http2=*/false);
+  auto new_store = ronfire::TlsContextStore::make_from_pem(
+      {{"", kAlphaCertificate, kAlphaPrivateKey}}, /*enable_http2=*/false);
+  ASSERT_TRUE(old_store.has_value()) << old_store.error();
+  ASSERT_TRUE(new_store.has_value()) << new_store.error();
+
+  ronfire::TlsContextSnapshot snapshot(old_store.value());
+  auto accepted = snapshot.current();
+  ASSERT_EQ(accepted, old_store.value());
+  const auto expected_old = ReadCertificate(kCertificate);
+  const auto expected_new = ReadCertificate(kAlphaCertificate);
+  ASSERT_NE(expected_old.get(), nullptr);
+  ASSERT_NE(expected_new.get(), nullptr);
+
+  SocketPair pair;
+  auto state = std::make_shared<TlsScenarioState>();
+  state->server_ssl = SSL_new(accepted->initial_context()->context());
+  ASSERT_NE(state->server_ssl, nullptr);
+  SSL_set_fd(state->server_ssl, pair.first());
+  SSL_set_accept_state(state->server_ssl);
+  const int server_fd = pair.first();
+  const int client_fd = pair.second();
+
+  const auto previous = snapshot.swap(new_store.value());
+  EXPECT_EQ(previous, old_store.value());
+  EXPECT_EQ(snapshot.current(), new_store.value());
+  ASSERT_NE(snapshot.current()->initial_context(), nullptr);
+  EXPECT_EQ(X509_cmp(
+                SSL_CTX_get0_certificate(
+                    snapshot.current()->initial_context()->context()),
+                expected_new.get()),
+            0);
+
+  auto scenario = [&, state]() -> Task<bool> {
+    EventLoop::current()->spawn(ServeTlsRequest(state, server_fd));
+
+    SSL_CTX* client_context = SSL_CTX_new(TLS_client_method());
+    if (client_context == nullptr) co_return false;
+    SSL_CTX_set_verify(client_context, SSL_VERIFY_NONE, nullptr);
+    SSL* client = SSL_new(client_context);
+    if (client == nullptr) {
+      SSL_CTX_free(client_context);
+      co_return false;
+    }
+    SSL_set_fd(client, client_fd);
+    const bool connected = co_await ClientHandshake(client, client_fd);
+    bool certificate_ok = false;
+    if (connected) {
+      X509* peer = SSL_get1_peer_certificate(client);
+      certificate_ok =
+          peer != nullptr && X509_cmp(peer, expected_old.get()) == 0;
+      X509_free(peer);
+    }
+    const std::string request = "GET /secure HTTP/1.1\r\nHost: localhost\r\n"
+                                "Connection: close\r\n\r\n";
+    bool wrote = false;
+    if (connected) {
+      auto sent = co_await ronfire::tls_write_all(
+          client, client_fd, request.data(), request.size(),
+          Clock::now() + std::chrono::seconds(2));
+      wrote = sent.has_value();
+    }
+    std::string response;
+    if (wrote) {
+      response = co_await ClientRead(client, client_fd);
+    }
+    SSL_free(client);
+    SSL_CTX_free(client_context);
+    for (int spins = 0; spins < 100 && !state->server_done; ++spins) {
+      co_await sleep(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(certificate_ok);
+    EXPECT_NE(response.find("HTTP/1.1 200 OK"), std::string::npos);
+    co_return connected && wrote && certificate_ok && state->server_done;
+  };
+  EXPECT_TRUE(block_on(scenario()));
+  EXPECT_TRUE(state->handshake_ok);
+  EXPECT_TRUE(state->request_ok);
+  EXPECT_TRUE(state->response_ok);
+
+  ronfire::TlsContextSnapshot empty;
+  EXPECT_FALSE(empty.current());
+  EXPECT_FALSE(empty.swap(old_store.value()));
+  EXPECT_EQ(empty.current(), old_store.value());
 }
