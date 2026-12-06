@@ -2,6 +2,7 @@
 
 #include "acme/client.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -317,17 +318,6 @@ Error StatusError(const HttpResponse& response, std::size_t max_bytes) {
 }
 
 /**
- * @param response Candidate response.
- * @param max_bytes JSON body limit.
- * @return Whether the response carries an ACME badNonce problem.
- */
-bool IsBadNonce(const HttpResponse& response, std::size_t max_bytes) {
-  auto problem = ParseProblem(response.body, max_bytes);
-  return problem.has_value() &&
-         problem->type == "urn:ietf:params:acme:error:badNonce";
-}
-
-/**
  * @param nonce Candidate Replay-Nonce header value.
  * @return Whether the value is nonempty, bounded, and printable ASCII.
  */
@@ -404,6 +394,209 @@ runtime::Expected<std::string, Error> RequiredString(const JsonValue& object,
   return Result::ok(std::string(member->string().value()));
 }
 
+/** @return Whether @p character is an ASCII letter or digit. */
+bool IsAsciiAlphanumeric(char character) {
+  return (character >= 'a' && character <= 'z') ||
+         (character >= 'A' && character <= 'Z') ||
+         (character >= '0' && character <= '9');
+}
+
+/**
+ * @brief Rejects DNS identifiers that cannot be safely sent to newOrder.
+ *
+ * This mirrors the CSR validator's ASCII-only rules. A leading wildcard label
+ * is allowed because wildcard orders are valid ACME identifiers.
+ *
+ * @param name Borrowed identifier.
+ * @param[out] error Diagnostic when the name is unusable.
+ * @return Whether the identifier has usable DNS label syntax.
+ */
+bool ValidateDnsIdentifier(std::string_view name, std::string& error) {
+  if (name.empty()) {
+    error = "DNS identifier is empty";
+    return false;
+  }
+  if (name.size() > 253) {
+    error = "DNS identifier exceeds 253 characters";
+    return false;
+  }
+  std::string_view host = name;
+  if (host.size() >= 2 && host[0] == '*' && host[1] == '.') {
+    host.remove_prefix(2);
+  }
+  if (host.empty()) {
+    error = "DNS identifier has no label after the wildcard";
+    return false;
+  }
+  if (host.find('*') != std::string_view::npos) {
+    error = "DNS identifier has a wildcard outside the first label";
+    return false;
+  }
+  std::size_t label_length = 0;
+  char previous = '\0';
+  for (const char character : host) {
+    if (character == '.') {
+      if (label_length == 0 || previous == '-') {
+        error = "DNS identifier has an empty or malformed label";
+        return false;
+      }
+      label_length = 0;
+      previous = character;
+      continue;
+    }
+    if (!IsAsciiAlphanumeric(character) && character != '-') {
+      error = "DNS identifier contains an unsupported character";
+      return false;
+    }
+    if (label_length == 0 && character == '-') {
+      error = "DNS label starts with a hyphen";
+      return false;
+    }
+    if (++label_length > 63) {
+      error = "DNS label exceeds 63 characters";
+      return false;
+    }
+    previous = character;
+  }
+  if (label_length == 0 || previous == '-') {
+    error = "DNS identifier has an empty or malformed final label";
+    return false;
+  }
+  return true;
+}
+
+/**
+ * @brief Parses the order fields used by this client.
+ * @param document Parsed JSON response.
+ * @param[out] order Order fields to populate.
+ * @return @c nullopt on success, or a protocol error.
+ */
+std::optional<Error> ParseOrderDocument(const JsonValue& document,
+                                        Order& order) {
+  if (!document.is_object()) {
+    return MakeError(Error::Kind::Protocol, "order is not a JSON object");
+  }
+  const JsonValue* status = document.member("status");
+  if (status == nullptr || !status->is_string()) {
+    return MakeError(Error::Kind::Protocol,
+                     "order status is missing or not a string");
+  }
+  const JsonValue* finalize = document.member("finalize");
+  if (finalize == nullptr || !finalize->is_string()) {
+    return MakeError(Error::Kind::Protocol,
+                     "order finalize URL is missing or not a string");
+  }
+  const JsonValue* authorizations = document.member("authorizations");
+  if (authorizations == nullptr || !authorizations->is_array()) {
+    return MakeError(
+        Error::Kind::Protocol,
+        "order authorizations are missing or not an array");
+  }
+  std::vector<std::string> authorization_urls;
+  authorization_urls.reserve(authorizations->size());
+  for (std::size_t index = 0; index < authorizations->size(); ++index) {
+    const JsonValue* element = authorizations->element(index);
+    if (element == nullptr || !element->is_string()) {
+      return MakeError(Error::Kind::Protocol,
+                       "order authorization URL is not a string");
+    }
+    authorization_urls.emplace_back(element->string().value());
+  }
+  const JsonValue* certificate = document.member("certificate");
+  if (certificate != nullptr && !certificate->is_string()) {
+    return MakeError(Error::Kind::Protocol,
+                     "order certificate URL is not a string");
+  }
+
+  order.status = std::string(status->string().value());
+  order.finalize = std::string(finalize->string().value());
+  order.authorizations = std::move(authorization_urls);
+  order.certificate =
+      certificate == nullptr ? std::string() : std::string(certificate->string().value());
+  return std::nullopt;
+}
+
+/**
+ * @brief Parses the authorization and challenge fields used by this client.
+ * @param document Parsed JSON response.
+ * @param[out] authorization Authorization fields to populate.
+ * @return @c nullopt on success, or a protocol error.
+ */
+std::optional<Error> ParseAuthorizationDocument(const JsonValue& document,
+                                                Authorization& authorization) {
+  if (!document.is_object()) {
+    return MakeError(Error::Kind::Protocol,
+                     "authorization is not a JSON object");
+  }
+  const JsonValue* status = document.member("status");
+  if (status == nullptr || !status->is_string()) {
+    return MakeError(Error::Kind::Protocol,
+                     "authorization status is missing or not a string");
+  }
+  const JsonValue* identifier = document.member("identifier");
+  if (identifier == nullptr || !identifier->is_object()) {
+    return MakeError(Error::Kind::Protocol,
+                     "authorization identifier is missing or not an object");
+  }
+  const JsonValue* identifier_type = identifier->member("type");
+  const JsonValue* identifier_value = identifier->member("value");
+  if (identifier_type == nullptr || !identifier_type->is_string() ||
+      identifier_value == nullptr || !identifier_value->is_string()) {
+    return MakeError(
+        Error::Kind::Protocol,
+        "authorization identifier type or value is missing or not a string");
+  }
+  const JsonValue* wildcard = document.member("wildcard");
+  if (wildcard != nullptr && !wildcard->is_boolean()) {
+    return MakeError(Error::Kind::Protocol,
+                     "authorization wildcard flag is not a boolean");
+  }
+  const JsonValue* challenges = document.member("challenges");
+  if (challenges == nullptr || !challenges->is_array()) {
+    return MakeError(Error::Kind::Protocol,
+                     "authorization challenges are missing or not an array");
+  }
+  std::vector<Challenge> parsed_challenges;
+  parsed_challenges.reserve(challenges->size());
+  for (std::size_t index = 0; index < challenges->size(); ++index) {
+    const JsonValue* entry = challenges->element(index);
+    if (entry == nullptr || !entry->is_object()) {
+      return MakeError(Error::Kind::Protocol,
+                       "authorization challenge is not an object");
+    }
+    const JsonValue* type = entry->member("type");
+    const JsonValue* url = entry->member("url");
+    const JsonValue* challenge_status = entry->member("status");
+    if (type == nullptr || !type->is_string() || url == nullptr ||
+        !url->is_string() || challenge_status == nullptr ||
+        !challenge_status->is_string()) {
+      return MakeError(Error::Kind::Protocol,
+                       "authorization challenge fields are malformed");
+    }
+    const JsonValue* token = entry->member("token");
+    if (token != nullptr && !token->is_string()) {
+      return MakeError(Error::Kind::Protocol,
+                       "authorization challenge token is not a string");
+    }
+    Challenge challenge;
+    challenge.type = std::string(type->string().value());
+    challenge.url = std::string(url->string().value());
+    challenge.status = std::string(challenge_status->string().value());
+    if (token != nullptr) {
+      challenge.token = std::string(token->string().value());
+    }
+    parsed_challenges.push_back(std::move(challenge));
+  }
+
+  authorization.status = std::string(status->string().value());
+  authorization.identifier_type = std::string(identifier_type->string().value());
+  authorization.identifier_value =
+      std::string(identifier_value->string().value());
+  authorization.wildcard = wildcard != nullptr && wildcard->boolean().value();
+  authorization.challenges = std::move(parsed_challenges);
+  return std::nullopt;
+}
+
 }  // namespace
 
 std::string Error::message() const {
@@ -433,6 +626,9 @@ std::string Error::message() const {
     case Kind::Nonce:
       result = "nonce";
       break;
+    case Kind::Publisher:
+      result = "HTTP-01 publisher";
+      break;
   }
   if (http_status != 0) {
     result += " " + std::to_string(http_status);
@@ -447,10 +643,11 @@ std::string Error::message() const {
 }
 
 Client::Client(ClientOptions options, Es256Key account_key,
-               HttpTransport& transport)
+               HttpTransport& transport, Http01Publisher* publisher)
     : options_(options),
       key_(std::move(account_key)),
-      transport_(&transport) {}
+      transport_(&transport),
+      publisher_(publisher) {}
 
 bool Client::validate_endpoint(std::string_view url, std::string& error) const {
   AcmeUrl parsed;
@@ -460,6 +657,39 @@ bool Client::validate_endpoint(std::string_view url, std::string& error) const {
   if (!origin_.empty() && parsed.origin != origin_) {
     error = "endpoint origin does not match the directory origin";
     return false;
+  }
+  return true;
+}
+
+bool Client::validate_order_urls(const Order& order, std::string& error) const {
+  if (!order.url.empty() && !validate_endpoint(order.url, error)) {
+    return false;
+  }
+  if (!validate_endpoint(order.finalize, error)) {
+    return false;
+  }
+  for (const std::string& authorization : order.authorizations) {
+    if (!validate_endpoint(authorization, error)) {
+      return false;
+    }
+  }
+  if (!order.certificate.empty() &&
+      !validate_endpoint(order.certificate, error)) {
+    return false;
+  }
+  return true;
+}
+
+bool Client::validate_authorization_urls(const Authorization& authorization,
+                                         std::string& error) const {
+  if (!authorization.url.empty() &&
+      !validate_endpoint(authorization.url, error)) {
+    return false;
+  }
+  for (const Challenge& challenge : authorization.challenges) {
+    if (!validate_endpoint(challenge.url, error)) {
+      return false;
+    }
   }
   return true;
 }
@@ -554,7 +784,7 @@ runtime::Task<runtime::Expected<HttpResponse, Error>> Client::post(
       co_return Result::fail(
           MakeError(Error::Kind::InvalidInput, jwk.error()));
     }
-    protected_header = "{\"alg\":\"ES256\",\"";
+    protected_header = "{\"alg\":\"ES256\",";
     if (use_jwk) {
       protected_header += "\"jwk\":";
       protected_header += jwk.value().canonical_json();
@@ -586,10 +816,20 @@ runtime::Task<runtime::Expected<HttpResponse, Error>> Client::post(
     if (!response.has_value()) {
       co_return Result::fail(response.error());
     }
-    if (!IsSuccess(response.value().status) &&
-        IsBadNonce(response.value(), options_.max_json_bytes) &&
-        attempt < options_.max_bad_nonce_retries) {
-      continue;
+    if (!IsSuccess(response.value().status)) {
+      auto problem = ParseProblem(response.value().body, options_.max_json_bytes);
+      if (problem.has_value() &&
+          problem->type == "urn:ietf:params:acme:error:badNonce") {
+        if (attempt < options_.max_bad_nonce_retries) {
+          continue;
+        }
+        Error error;
+        error.kind = Error::Kind::Nonce;
+        error.http_status = response.value().status;
+        error.problem_type = std::move(problem->type);
+        error.detail = "badNonce retries exhausted";
+        co_return Result::fail(std::move(error));
+      }
     }
     co_return response;
   }
@@ -622,6 +862,13 @@ runtime::Task<runtime::Expected<std::string, Error>> Client::fetch_nonce(
 runtime::Task<runtime::Expected<Directory, Error>> Client::discover(
     std::string_view directory_url) {
   using Result = runtime::Expected<Directory, Error>;
+  // A new discovery starts a fresh session: drop the old origin and nonce
+  // before validating the new directory URL.
+  origin_.clear();
+  directory_ = Directory{};
+  account_url_.clear();
+  nonce_.clear();
+  discovered_ = false;
   AcmeUrl parsed;
   std::string error;
   if (!ParseAcmeUrl(directory_url, parsed, error)) {
@@ -791,6 +1038,393 @@ runtime::Task<runtime::Expected<Account, Error>> Client::new_account(
   account.url = *location;
   account.status = std::move(status).value();
   co_return Result::ok(std::move(account));
+}
+
+runtime::Task<runtime::Expected<Order, Error>> Client::new_order(
+    const std::vector<std::string>& dns_names) {
+  using Result = runtime::Expected<Order, Error>;
+  if (!discovered_ || account_url_.empty()) {
+    co_return Result::fail(MakeError(Error::Kind::InvalidInput,
+                                     "account is not available"));
+  }
+  if (dns_names.empty()) {
+    co_return Result::fail(MakeError(
+        Error::Kind::InvalidInput, "newOrder requires at least one identifier"));
+  }
+  for (const std::string& name : dns_names) {
+    std::string error;
+    if (!ValidateDnsIdentifier(name, error)) {
+      co_return Result::fail(
+          MakeError(Error::Kind::InvalidInput, std::move(error)));
+    }
+  }
+  std::string payload = "{\"identifiers\":[";
+  for (std::size_t index = 0; index < dns_names.size(); ++index) {
+    if (index != 0) {
+      payload.push_back(',');
+    }
+    payload += "{\"type\":\"dns\",\"value\":";
+    AppendJsonString(payload, dns_names[index]);
+    payload.push_back('}');
+  }
+  payload += "]}";
+
+  const auto deadline = runtime::Clock::now() + options_.request_timeout;
+  auto response =
+      co_await post(directory_.new_order, payload, false, deadline);
+  if (!response.has_value()) {
+    co_return Result::fail(response.error());
+  }
+  if (response.value().status != 201) {
+    co_return Result::fail(
+        StatusError(response.value(), options_.max_json_bytes));
+  }
+  const auto location = response.value().header("Location");
+  if (!location.has_value()) {
+    co_return Result::fail(
+        MakeError(Error::Kind::Protocol, "newOrder response has no Location"));
+  }
+  std::string url_error;
+  if (!validate_endpoint(*location, url_error)) {
+    co_return Result::fail(
+        MakeError(Error::Kind::Url, std::move(url_error)));
+  }
+  auto document =
+      ParseJsonBody(response.value().body, options_.max_json_bytes);
+  if (!document.has_value()) {
+    co_return Result::fail(document.error());
+  }
+  Order order;
+  if (auto error = ParseOrderDocument(document.value(), order)) {
+    co_return Result::fail(std::move(*error));
+  }
+  order.url = *location;
+  if (!validate_order_urls(order, url_error)) {
+    co_return Result::fail(
+        MakeError(Error::Kind::Url, std::move(url_error)));
+  }
+  co_return Result::ok(std::move(order));
+}
+
+runtime::Task<runtime::Expected<Order, Error>> Client::order(
+    std::string_view url) {
+  using Result = runtime::Expected<Order, Error>;
+  if (!discovered_) {
+    co_return Result::fail(
+        MakeError(Error::Kind::InvalidInput, "directory is not available"));
+  }
+  const auto deadline = runtime::Clock::now() + options_.request_timeout;
+  auto response = co_await post(url, "", false, deadline);
+  if (!response.has_value()) {
+    co_return Result::fail(response.error());
+  }
+  if (response.value().status != 200) {
+    co_return Result::fail(
+        StatusError(response.value(), options_.max_json_bytes));
+  }
+  auto document =
+      ParseJsonBody(response.value().body, options_.max_json_bytes);
+  if (!document.has_value()) {
+    co_return Result::fail(document.error());
+  }
+  Order order;
+  if (auto error = ParseOrderDocument(document.value(), order)) {
+    co_return Result::fail(std::move(*error));
+  }
+  order.url = std::string(url);
+  std::string url_error;
+  if (!validate_order_urls(order, url_error)) {
+    co_return Result::fail(
+        MakeError(Error::Kind::Url, std::move(url_error)));
+  }
+  co_return Result::ok(std::move(order));
+}
+
+runtime::Task<runtime::Expected<Authorization, Error>> Client::authorization(
+    std::string_view url) {
+  using Result = runtime::Expected<Authorization, Error>;
+  if (!discovered_) {
+    co_return Result::fail(
+        MakeError(Error::Kind::InvalidInput, "directory is not available"));
+  }
+  const auto deadline = runtime::Clock::now() + options_.request_timeout;
+  auto response = co_await post(url, "", false, deadline);
+  if (!response.has_value()) {
+    co_return Result::fail(response.error());
+  }
+  if (response.value().status != 200) {
+    co_return Result::fail(
+        StatusError(response.value(), options_.max_json_bytes));
+  }
+  auto document =
+      ParseJsonBody(response.value().body, options_.max_json_bytes);
+  if (!document.has_value()) {
+    co_return Result::fail(document.error());
+  }
+  Authorization authorization;
+  if (auto error = ParseAuthorizationDocument(document.value(), authorization)) {
+    co_return Result::fail(std::move(*error));
+  }
+  authorization.url = std::string(url);
+  std::string url_error;
+  if (!validate_authorization_urls(authorization, url_error)) {
+    co_return Result::fail(
+        MakeError(Error::Kind::Url, std::move(url_error)));
+  }
+  co_return Result::ok(std::move(authorization));
+}
+
+runtime::Task<runtime::Expected<Authorization, Error>>
+Client::authorize_http01(std::string_view authorization_url) {
+  using Result = runtime::Expected<Authorization, Error>;
+  if (!discovered_) {
+    co_return Result::fail(
+        MakeError(Error::Kind::InvalidInput, "directory is not available"));
+  }
+  if (publisher_ == nullptr) {
+    co_return Result::fail(
+        MakeError(Error::Kind::InvalidInput, "HTTP-01 publisher is not set"));
+  }
+  const auto deadline = runtime::Clock::now() + options_.poll_timeout;
+  auto current = co_await authorization(authorization_url);
+  if (!current.has_value()) {
+    co_return Result::fail(current.error());
+  }
+  if (current.value().status == "valid") {
+    co_return current;
+  }
+  if (current.value().status != "pending") {
+    co_return Result::fail(MakeError(
+        Error::Kind::Protocol,
+        "authorization cannot accept an HTTP-01 response in status '" +
+            current.value().status + "'"));
+  }
+  const Challenge* http01 = nullptr;
+  for (const Challenge& challenge : current.value().challenges) {
+    if (challenge.type == "http-01") {
+      http01 = &challenge;
+      break;
+    }
+  }
+  if (http01 == nullptr) {
+    co_return Result::fail(
+        MakeError(Error::Kind::Protocol, "authorization has no http-01 challenge"));
+  }
+  if (http01->token.empty()) {
+    co_return Result::fail(
+        MakeError(Error::Kind::Protocol, "http-01 challenge has no token"));
+  }
+  auto key_authorization = http01_key_authorization(key_, http01->token);
+  if (!key_authorization.has_value()) {
+    co_return Result::fail(
+        MakeError(Error::Kind::InvalidInput, key_authorization.error()));
+  }
+  auto published =
+      publisher_->publish(http01->token, key_authorization.value());
+  if (!published.has_value()) {
+    co_return Result::fail(
+        MakeError(Error::Kind::Publisher, published.error()));
+  }
+  if (!published.value()) {
+    co_return Result::fail(
+        MakeError(Error::Kind::Publisher, "publisher rejected the token"));
+  }
+
+  struct RevokeGuard {
+    Http01Publisher* publisher;
+    std::string token;
+    ~RevokeGuard() {
+      if (publisher != nullptr) {
+        publisher->revoke(token);
+      }
+    }
+  } guard{publisher_, http01->token};
+
+  if (http01->status != "valid") {
+    auto response = co_await post(http01->url, "{}", false, deadline);
+    if (!response.has_value()) {
+      co_return Result::fail(response.error());
+    }
+    if (response.value().status != 200) {
+      co_return Result::fail(
+          StatusError(response.value(), options_.max_json_bytes));
+    }
+  }
+
+  for (std::size_t attempt = 0; attempt < options_.max_poll_attempts;
+       ++attempt) {
+    const auto now = runtime::Clock::now();
+    if (now >= deadline) {
+      co_return Result::fail(MakeError(
+          Error::Kind::Timeout, "HTTP-01 authorization polling timed out"));
+    }
+    auto settled = co_await authorization(authorization_url);
+    if (!settled.has_value()) {
+      co_return Result::fail(settled.error());
+    }
+    if (settled.value().status == "valid") {
+      co_return settled;
+    }
+    if (settled.value().status == "invalid") {
+      co_return Result::fail(MakeError(
+          Error::Kind::Protocol, "HTTP-01 authorization became invalid"));
+    }
+    if (settled.value().status != "pending") {
+      co_return Result::fail(MakeError(
+          Error::Kind::Protocol,
+          "authorization entered unexpected status '" +
+              settled.value().status + "'"));
+    }
+    if (attempt + 1 < options_.max_poll_attempts) {
+      const auto after_fetch = runtime::Clock::now();
+      if (after_fetch >= deadline) {
+        break;
+      }
+      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+          deadline - after_fetch);
+      const auto delay = std::min(options_.poll_interval, remaining);
+      if (delay.count() > 0) {
+        co_await runtime::sleep(delay);
+      }
+    }
+  }
+  co_return Result::fail(MakeError(
+      Error::Kind::Timeout, "HTTP-01 authorization polling exhausted"));
+}
+
+runtime::Task<runtime::Expected<Order, Error>> Client::wait_order(
+    std::string_view url) {
+  using Result = runtime::Expected<Order, Error>;
+  if (!discovered_) {
+    co_return Result::fail(
+        MakeError(Error::Kind::InvalidInput, "directory is not available"));
+  }
+  const auto deadline = runtime::Clock::now() + options_.poll_timeout;
+  for (std::size_t attempt = 0; attempt < options_.max_poll_attempts;
+       ++attempt) {
+    const auto now = runtime::Clock::now();
+    if (now >= deadline) {
+      co_return Result::fail(
+          MakeError(Error::Kind::Timeout, "order polling timed out"));
+    }
+    auto current = co_await order(url);
+    if (!current.has_value()) {
+      co_return Result::fail(current.error());
+    }
+    if (current.value().status == "valid") {
+      if (current.value().certificate.empty()) {
+        co_return Result::fail(MakeError(
+            Error::Kind::Protocol,
+            "valid order has no certificate URL"));
+      }
+      co_return current;
+    }
+    if (current.value().status == "invalid") {
+      co_return Result::fail(
+          MakeError(Error::Kind::Protocol, "order became invalid"));
+    }
+    if (current.value().status != "pending" &&
+        current.value().status != "ready" &&
+        current.value().status != "processing") {
+      co_return Result::fail(MakeError(
+          Error::Kind::Protocol,
+          "order entered unexpected status '" + current.value().status + "'"));
+    }
+    if (attempt + 1 < options_.max_poll_attempts) {
+      const auto after_fetch = runtime::Clock::now();
+      if (after_fetch >= deadline) {
+        break;
+      }
+      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+          deadline - after_fetch);
+      const auto delay = std::min(options_.poll_interval, remaining);
+      if (delay.count() > 0) {
+        co_await runtime::sleep(delay);
+      }
+    }
+  }
+  co_return Result::fail(
+      MakeError(Error::Kind::Timeout, "order polling exhausted"));
+}
+
+runtime::Task<runtime::Expected<Order, Error>> Client::finalize(
+    const Order& order, std::string_view csr_der) {
+  using Result = runtime::Expected<Order, Error>;
+  if (!discovered_) {
+    co_return Result::fail(
+        MakeError(Error::Kind::InvalidInput, "directory is not available"));
+  }
+  if (order.url.empty()) {
+    co_return Result::fail(
+        MakeError(Error::Kind::InvalidInput, "order URL is empty"));
+  }
+  std::string url_error;
+  if (!validate_endpoint(order.url, url_error) ||
+      !validate_endpoint(order.finalize, url_error)) {
+    co_return Result::fail(
+        MakeError(Error::Kind::Url, std::move(url_error)));
+  }
+  if (csr_der.empty()) {
+    co_return Result::fail(
+        MakeError(Error::Kind::InvalidInput, "CSR is empty"));
+  }
+  std::string payload = "{\"csr\":\"";
+  payload += base64url_encode(csr_der);
+  payload += "\"}";
+  const auto deadline = runtime::Clock::now() + options_.request_timeout;
+  auto response = co_await post(order.finalize, payload, false, deadline);
+  if (!response.has_value()) {
+    co_return Result::fail(response.error());
+  }
+  if (response.value().status != 200) {
+    co_return Result::fail(
+        StatusError(response.value(), options_.max_json_bytes));
+  }
+  auto document =
+      ParseJsonBody(response.value().body, options_.max_json_bytes);
+  if (!document.has_value()) {
+    co_return Result::fail(document.error());
+  }
+  Order updated;
+  if (auto error = ParseOrderDocument(document.value(), updated)) {
+    co_return Result::fail(std::move(*error));
+  }
+  updated.url = order.url;
+  if (!validate_order_urls(updated, url_error)) {
+    co_return Result::fail(
+        MakeError(Error::Kind::Url, std::move(url_error)));
+  }
+  co_return Result::ok(std::move(updated));
+}
+
+runtime::Task<runtime::Expected<std::string, Error>> Client::certificate(
+    std::string_view url) {
+  using Result = runtime::Expected<std::string, Error>;
+  if (!discovered_) {
+    co_return Result::fail(
+        MakeError(Error::Kind::InvalidInput, "directory is not available"));
+  }
+  const auto deadline = runtime::Clock::now() + options_.request_timeout;
+  auto response =
+      co_await get(url, "application/pem-certificate-chain",
+                   options_.max_certificate_bytes, deadline);
+  if (!response.has_value()) {
+    co_return Result::fail(response.error());
+  }
+  if (response.value().status != 200) {
+    co_return Result::fail(
+        StatusError(response.value(), options_.max_json_bytes));
+  }
+  if (response.value().body.empty()) {
+    co_return Result::fail(
+        MakeError(Error::Kind::Protocol, "certificate response body is empty"));
+  }
+  if (response.value().body.rfind("-----BEGIN CERTIFICATE-----", 0) != 0) {
+    co_return Result::fail(MakeError(
+        Error::Kind::Protocol,
+        "certificate response is not a PEM certificate chain"));
+  }
+  co_return Result::ok(std::move(response).value().body);
 }
 
 }  // namespace ronfire::acme

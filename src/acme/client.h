@@ -29,7 +29,8 @@ struct Error {
     HttpStatus,   ///< The server returned an unexpected HTTP status.
     Json,         ///< A bounded JSON response was malformed.
     Protocol,     ///< The response violated the ACME protocol shape.
-    Nonce         ///< Replay-Nonce handling or badNonce retries failed.
+    Nonce,        ///< Replay-Nonce handling or badNonce retries failed.
+    Publisher     ///< HTTP-01 token publication failed locally.
   };
 
   Kind kind = Kind::Protocol; ///< Failure category.
@@ -74,6 +75,33 @@ struct Account {
   std::string status; ///< Account status supplied by the server.
 };
 
+/** @brief One challenge entry from an authorization object. */
+struct Challenge {
+  std::string type;   ///< Challenge type such as @c http-01.
+  std::string url;    ///< Absolute same-origin challenge URL.
+  std::string token;  ///< Opaque token, or empty when absent.
+  std::string status; ///< Server-reported challenge status.
+};
+
+/** @brief Authorization object needed to satisfy one identifier. */
+struct Authorization {
+  std::string url;             ///< Requested authorization URL.
+  std::string status;          ///< Pending, valid, invalid, or another status.
+  std::string identifier_type; ///< Usually @c dns.
+  std::string identifier_value;///< Identifier value from the authorization.
+  bool wildcard = false;       ///< Whether this authorization covers a wildcard.
+  std::vector<Challenge> challenges; ///< Server-offered challenges.
+};
+
+/** @brief Order object used for finalize and certificate retrieval. */
+struct Order {
+  std::string url;     ///< Order URL from Location or the requested resource.
+  std::string status;  ///< Pending, ready, processing, valid, or invalid.
+  std::vector<std::string> authorizations; ///< Same-origin authorization URLs.
+  std::string finalize; ///< Same-origin finalize URL.
+  std::string certificate; ///< Same-origin certificate URL when issued, or empty.
+};
+
 /**
  * @brief Minimal RFC 8555 client over an injected asynchronous transport.
  *
@@ -96,10 +124,11 @@ class Client {
    * @param options Borrowed bounds copied into the client.
    * @param account_key ES256 key copied into the client.
    * @param transport Borrowed transport that must outlive the client.
-   * @param publisher Optional borrowed HTTP-01 publisher.
+   * @param publisher Optional borrowed HTTP-01 publisher. It is not needed
+   *        for account or order operations, but authorize_http01() requires it.
    */
   Client(ClientOptions options, Es256Key account_key,
-         HttpTransport& transport);
+         HttpTransport& transport, Http01Publisher* publisher = nullptr);
 
   /**
    * @brief Fetches and validates the directory.
@@ -134,6 +163,82 @@ class Client {
   runtime::Task<runtime::Expected<Account, Error>> new_account(
       const NewAccountRequest& request);
 
+  /**
+   * @brief Creates an order for the supplied DNS identifiers.
+   *
+   * Identifiers are emitted as @c {"type":"dns","value":...} objects. The
+   * response must include a same-origin @c Location URL and a usable order
+   * object with authorization and finalize URLs.
+   *
+   * @param dns_names Nonempty DNS identifier list.
+   * @return The pending order, or a diagnostic.
+   */
+  runtime::Task<runtime::Expected<Order, Error>> new_order(
+      const std::vector<std::string>& dns_names);
+
+  /**
+   * @brief Fetches an order with POST-as-GET.
+   * @param url Absolute same-origin order URL.
+   * @return The current order, or a diagnostic.
+   */
+  runtime::Task<runtime::Expected<Order, Error>> order(std::string_view url);
+
+  /**
+   * @brief Fetches an authorization with POST-as-GET.
+   * @param url Absolute same-origin authorization URL.
+   * @return The authorization, or a diagnostic.
+   */
+  runtime::Task<runtime::Expected<Authorization, Error>> authorization(
+      std::string_view url);
+
+  /**
+   * @brief Satisfies one HTTP-01 authorization and waits for it to settle.
+   *
+   * Publishes the key authorization through the injected publisher, POSTs an
+   * empty JSON object to the HTTP-01 challenge URL, polls the authorization
+   * until it is valid or invalid, and revokes the published token on every
+   * exit path. The method is idempotent for an already-valid authorization.
+   *
+   * @param authorization_url Same-origin authorization URL.
+   * @return The valid authorization, or a diagnostic.
+   */
+  runtime::Task<runtime::Expected<Authorization, Error>> authorize_http01(
+      std::string_view authorization_url);
+
+  /**
+   * @brief Polls an order until it is valid with a certificate URL.
+   *
+   * Pending, ready, and processing orders are retried up to the configured
+   * attempt and time bounds. An invalid order fails immediately.
+   *
+   * @param url Absolute same-origin order URL.
+   * @return The valid order, or a timeout, invalid-order, or transport error.
+   */
+  runtime::Task<runtime::Expected<Order, Error>> wait_order(
+      std::string_view url);
+
+  /**
+   * @brief Finalizes an order with a DER CSR.
+   *
+   * Sends @c {"csr":"<base64url>"} to the order's finalize URL and returns the
+   * order object from the response. The caller normally follows this with
+   * wait_order() and certificate().
+   *
+   * @param order Order whose finalize URL is used and whose URL is retained.
+   * @param csr_der Borrowed DER bytes from make_csr_der().
+   * @return The updated order, or a diagnostic.
+   */
+  runtime::Task<runtime::Expected<Order, Error>> finalize(
+      const Order& order, std::string_view csr_der);
+
+  /**
+   * @brief Downloads a PEM certificate chain with GET.
+   * @param url Absolute same-origin certificate URL.
+   * @return PEM chain text, or a diagnostic.
+   */
+  runtime::Task<runtime::Expected<std::string, Error>> certificate(
+      std::string_view url);
+
  private:
   runtime::Task<runtime::Expected<HttpResponse, Error>> get(
       std::string_view url, std::string_view accept, std::size_t max_body,
@@ -154,10 +259,14 @@ class Client {
    * @return Whether @p url is HTTPS and shares the directory origin.
    */
   bool validate_endpoint(std::string_view url, std::string& error) const;
+  bool validate_order_urls(const Order& order, std::string& error) const;
+  bool validate_authorization_urls(const Authorization& authorization,
+                                   std::string& error) const;
 
   ClientOptions options_;
   Es256Key key_;
   HttpTransport* transport_ = nullptr;
+  Http01Publisher* publisher_ = nullptr;
   std::string origin_;       ///< Canonical directory origin.
   Directory directory_;      ///< Last discovered directory.
   std::string account_url_;  ///< Account kid from newAccount.
