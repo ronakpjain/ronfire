@@ -21,6 +21,7 @@ add_library(ronfire_lib STATIC
   src/handler.cpp
   src/hpack.cpp
   src/http.cpp
+  src/http2.cpp
   src/plugins.cpp
   src/plugins/proxy.cpp
   src/runtime/loop.cpp
@@ -45,6 +46,7 @@ if(BUILD_TESTING)
       tests/test_cli.cpp
       tests/test_hpack.cpp
       tests/test_http.cpp
+      tests/test_http2.cpp
       tests/test_static.cpp
       tests/test_tls.cpp
       tests/test_transport.cpp

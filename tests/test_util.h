@@ -60,6 +60,11 @@ class SocketPair {
   /** @return Borrowed descriptor for the second end, or -1 if setup failed. */
   int second() const { return fds_[1]; }
 
+  /** @return The first descriptor and relinquish ownership to the caller. */
+  int release_first() { return std::exchange(fds_[0], -1); }
+  /** @return The second descriptor and relinquish ownership to the caller. */
+  int release_second() { return std::exchange(fds_[1], -1); }
+
  private:
   int fds_[2];
 };
