@@ -80,9 +80,16 @@ const JsonValue* JsonValue::member_value(std::size_t index) const noexcept {
  */
 class JsonParser {
  public:
+  /**
+   * @param input Borrowed JSON text validated against @p limits by Run().
+   * @param limits Byte, depth, and value-count bounds for this parse.
+   */
   JsonParser(std::string_view input, const JsonLimits& limits)
       : input_(input), limits_(limits) {}
 
+  /**
+   * @return Parsed value, or a diagnostic with the failing byte offset.
+   */
   runtime::Expected<JsonValue, std::string> Run() {
     if (input_.size() > limits_.max_bytes) {
       return runtime::Expected<JsonValue, std::string>::fail(
