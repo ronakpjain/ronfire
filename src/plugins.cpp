@@ -67,6 +67,63 @@ struct RawSection {
   std::map<std::string, std::string> fields;  ///< Parsed keys and their trimmed values.
 };
 
+/**
+ * @param a First string.
+ * @param b Second string.
+ * @return Whether both strings match after ASCII case folding.
+ */
+bool EqIgnoreCase(const std::string& a, const std::string& b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    const char x = (a[i] >= 'A' && a[i] <= 'Z')
+                       ? static_cast<char>(a[i] + ('a' - 'A'))
+                       : a[i];
+    const char y = (b[i] >= 'A' && b[i] <= 'Z')
+                       ? static_cast<char>(b[i] + ('a' - 'A'))
+                       : b[i];
+    if (x != y) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * @brief Tests a configured path prefix on segment boundaries.
+ * @param path Query-free request path.
+ * @param prefix Configured prefix such as @c / or @c /api.
+ * @return Whether @p path equals the prefix or continues it after a slash.
+ */
+bool PrefixMatches(const std::string& path, const std::string& prefix) {
+  if (prefix == "/") {
+    return !path.empty() && path.front() == '/';
+  }
+  if (path == prefix) {
+    return true;
+  }
+  return path.size() > prefix.size() &&
+         path.compare(0, prefix.size(), prefix) == 0 &&
+         path[prefix.size()] == '/';
+}
+
+/**
+ * @param configured Optional route host restriction.
+ * @param request_host Normalized request hostname, or empty if unavailable.
+ * @return Whether the route accepts this request host.
+ */
+bool HostMatches(const std::optional<std::string>& configured,
+                 const std::optional<std::string>& request_host) {
+  if (!configured.has_value()) {
+    return true;
+  }
+  if (!request_host.has_value()) {
+    return false;
+  }
+  return EqIgnoreCase(*configured, *request_host);
+}
+
 }  // namespace
 
 // --- cache -------------------------------------------------------------------
@@ -271,12 +328,22 @@ RouteConfig RouteConfig::parse_with_registry(
       ThrowLine(section.line, error.what());
     }
     const std::string path = handler->route();
-    for (const auto& route : result.routes_) {
-      if (route.path == path) {
+    std::optional<std::string> host = handler->host();
+    if (host.has_value()) {
+      const auto normalized = normalize_authority_host(*host);
+      if (!normalized.has_value()) {
+        ThrowLine(section.line, "invalid route host: " + *host);
+      }
+      host = *normalized;
+    }
+    auto& table = handler->is_prefix_route() ? result.prefix_routes_
+                                             : result.exact_routes_;
+    for (const auto& route : table) {
+      if (route.path == path && route.host == host) {
         ThrowLine(section.line, "duplicate route: " + path);
       }
     }
-    result.routes_.push_back(RegisteredRoute{path, std::move(handler)});
+    table.push_back(RegisteredRoute{path, std::move(host), std::move(handler)});
   }
   return result;
 }
@@ -298,7 +365,7 @@ RouteConfig RouteConfig::load(const std::string& path,
 
 std::optional<std::shared_ptr<PluginHandler>> RouteConfig::route_for(
     const std::string& path) const {
-  for (const auto& route : routes_) {
+  for (const auto& route : exact_routes_) {
     if (route.path == path) {
       return route.handler;
     }
@@ -306,10 +373,48 @@ std::optional<std::shared_ptr<PluginHandler>> RouteConfig::route_for(
   return std::nullopt;
 }
 
+std::optional<std::shared_ptr<PluginHandler>> RouteConfig::match_for(
+    const std::string& path, const std::string& authority) const {
+  const auto request_host = normalize_authority_host(authority);
+  const RegisteredRoute* best = nullptr;
+  for (const auto& route : exact_routes_) {
+    if (route.path != path || !HostMatches(route.host, request_host)) {
+      continue;
+    }
+    if (best == nullptr || (route.host.has_value() && !best->host.has_value())) {
+      best = &route;
+    }
+  }
+  if (best != nullptr) {
+    return best->handler;
+  }
+  for (const auto& route : prefix_routes_) {
+    if (!PrefixMatches(path, route.path) ||
+        !HostMatches(route.host, request_host)) {
+      continue;
+    }
+    if (best == nullptr) {
+      best = &route;
+      continue;
+    }
+    const bool longer = route.path.size() > best->path.size();
+    const bool tie_breaks_to_host =
+        route.path.size() == best->path.size() && route.host.has_value() &&
+        !best->host.has_value();
+    if (longer || tie_breaks_to_host) {
+      best = &route;
+    }
+  }
+  if (best != nullptr) {
+    return best->handler;
+  }
+  return std::nullopt;
+}
+
 runtime::Task<std::optional<HttpResponse>> dispatch_request(RouteConfig& routes,
                                                             const HttpRequest& request,
                                                             TtlCache& cache) {
-  auto handler = routes.route_for(request.path);
+  auto handler = routes.match_for(request.path, request.authority);
   if (!handler.has_value()) {
     co_return std::nullopt;
   }
@@ -317,9 +422,15 @@ runtime::Task<std::optional<HttpResponse>> dispatch_request(RouteConfig& routes,
   plugin_request.method = request.method;
   plugin_request.target = request.target;
   plugin_request.path = request.path;
+  plugin_request.authority = request.authority;
   plugin_request.headers = request.headers;
   plugin_request.range = request.range;
+  plugin_request.body = request.body;
+  plugin_request.body_framed = request.framing.present;
   HttpResponse response = co_await (*handler)->dispatch(plugin_request, cache);
+  if ((*handler)->response_is_final()) {
+    co_return std::optional<HttpResponse>(std::move(response));
+  }
   co_return std::optional<HttpResponse>(finalize_response(std::move(response), request));
 }
 

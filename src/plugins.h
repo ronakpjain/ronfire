@@ -41,11 +41,14 @@ class ConfigError : public std::exception {
  * @brief Parsed request data passed to a compiled handler.
  */
 struct PluginRequest {
-  std::string method;                 ///< Request method (GET/HEAD).
+  std::string method;                 ///< Request method.
   std::string target;                 ///< Original target incl. query.
   std::string path;                   ///< Query-free path for route lookup.
+  std::string authority;              ///< Raw Host or HTTP/2 :authority value.
   std::vector<std::pair<std::string, std::string>> headers; ///< Wire headers.
   RequestRange range;                 ///< Parsed range state.
+  std::vector<std::uint8_t> body;     ///< Buffered request body, if any.
+  bool body_framed = false;           ///< Whether the request declared a body.
 };
 
 /**
@@ -95,10 +98,36 @@ class PluginHandler {
   /** @return The case-sensitive, absolute request path owned by this instance. */
   virtual std::string route() const = 0;
   /**
+   * @return The optional lowercase hostname this route is restricted to.
+   *
+   * An empty value makes the route host-agnostic. The built-in reverse proxy
+   * exposes a normalized explicit host here; existing plugins remain
+   * host-agnostic by default.
+   */
+  virtual std::optional<std::string> host() const { return std::nullopt; }
+  /** @return Whether route() is a path prefix rather than an exact path. */
+  virtual bool is_prefix_route() const { return false; }
+  /** @return Whether the handler accepts non-GET/HEAD request methods. */
+  virtual bool accepts_method(const std::string& method) const {
+    return method == "GET" || method == "HEAD";
+  }
+  /** @return Whether the server should buffer a request body for this handler. */
+  virtual bool accepts_request_body() const { return false; }
+  /** @return Maximum decoded request body bytes; ignored without body support. */
+  virtual std::size_t max_request_body_bytes() const { return 0; }
+  /**
+   * @return Whether the handler already produced a complete final response.
+   *
+   * Final responses bypass local range and HEAD finalization, which lets the
+   * reverse proxy preserve upstream status, headers, and representation
+   * metadata exactly.
+   */
+  virtual bool response_is_final() const { return false; }
+  /**
    * @brief Handles a request routed to this instance.
-   * @param request Parsed request data.
+   * @param request Parsed request data, including any buffered body.
    * @param cache Process-wide body cache shared with other handlers.
-   * @return A task yielding a buffered response before range and HEAD finalization.
+   * @return A task yielding a buffered response before optional finalization.
    */
   virtual runtime::Task<HttpResponse> dispatch(const PluginRequest& request,
                                                TtlCache& cache) = 0;
@@ -205,21 +234,39 @@ class RouteConfig {
                           const PluginRegistry& registry,
                           bool missing_allowed);
   /**
-   * @brief Finds a route by exact path.
+   * @brief Finds a route by exact path, ignoring any host restriction.
    * @param path Query-free, case-sensitive request path.
-   * @return The registered handler, or @c nullopt for no exact match.
+   * @return The first registered exact handler, or @c nullopt for no match.
    */
   std::optional<std::shared_ptr<PluginHandler>> route_for(
       const std::string& path) const;
+  /**
+   * @brief Selects the most specific route for a path and authority.
+   *
+   * Exact routes take precedence over prefix routes. Among matching prefix
+   * routes, the longest path prefix wins; a host-restricted route wins over a
+   * host-agnostic route at the same prefix length. Host comparisons use a
+   * normalized lowercase hostname and ignore ports.
+   *
+   * @param path Query-free, case-sensitive request path.
+   * @param authority Raw Host or HTTP/2 :authority value.
+   * @return The unambiguous handler, or @c nullopt if none matches.
+   */
+  std::optional<std::shared_ptr<PluginHandler>> match_for(
+      const std::string& path, const std::string& authority) const;
   /** @return Number of registered routes. */
-  std::size_t route_count() const { return routes_.size(); }
+  std::size_t route_count() const {
+    return exact_routes_.size() + prefix_routes_.size();
+  }
 
  private:
   struct RegisteredRoute {
     std::string path;
+    std::optional<std::string> host;
     std::shared_ptr<PluginHandler> handler;
   };
-  std::vector<RegisteredRoute> routes_;
+  std::vector<RegisteredRoute> exact_routes_;
+  std::vector<RegisteredRoute> prefix_routes_;
   friend runtime::Task<std::optional<HttpResponse>> dispatch_request(
       RouteConfig&, const HttpRequest&, TtlCache&);
 };

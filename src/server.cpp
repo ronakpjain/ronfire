@@ -9,6 +9,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -55,7 +56,25 @@ runtime::Task<void> SendSimple(int fd, SSL* ssl, const std::string& status,
 }
 
 /**
- * @brief Reads and serves HTTP/1.x requests in order on one connection.
+ * @brief Sends a 100 Continue interim response before reading a body.
+ * @param fd Borrowed client descriptor.
+ * @param ssl Established TLS session, or @c nullptr for plain transport.
+ * @return A task yielding @c false if the interim response could not be written.
+ */
+runtime::Task<bool> SendContinue(int fd, SSL* ssl) {
+  constexpr std::string_view kContinue = "HTTP/1.1 100 Continue\r\n\r\n";
+  if (ssl != nullptr) {
+    auto sent = co_await tls_write_all(ssl, fd, kContinue.data(),
+                                       kContinue.size(), std::nullopt);
+    co_return sent.has_value();
+  }
+  auto sent = co_await runtime::write_all(fd, kContinue.data(), kContinue.size(),
+                                          std::nullopt);
+  co_return sent.has_value();
+}
+
+/**
+ * @brief Reads and serves requests in order on one connection.
  * @param fd Accepted descriptor, closed when the request loop exits normally.
  * @param ssl Established TLS session, or @c nullptr for plain transport.
  * @param routes Plugin route table.
@@ -71,7 +90,8 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
   BufferedReader reader(fd, ssl);
   for (;;) {
     auto deadline = runtime::Clock::now() + kRequestIdleTimeout;
-    auto request = co_await reader.read_next(deadline);
+    auto request =
+        co_await reader.read_next(deadline, RequestBodyPolicy::Allow);
     if (!request.has_value()) {
       switch (request.error().kind) {
         case RequestReadError::Kind::HeaderTooLarge: {
@@ -102,8 +122,95 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
     if (!request.value().has_value()) {
       break;
     }
-    const HttpRequest& parsed = *request.value();
-    const bool keep_alive = parsed.keep_alive();
+    HttpRequest parsed = std::move(*request.value());
+    const auto handler = routes.match_for(parsed.path, parsed.authority);
+    const bool body_capable =
+        handler.has_value() && (*handler)->accepts_request_body();
+    const bool method_allowed =
+        handler.has_value()
+            ? (*handler)->accepts_method(parsed.method)
+            : (parsed.method == "GET" || parsed.method == "HEAD");
+    bool keep_alive = parsed.keep_alive();
+
+    if (parsed.framing.unsupported_expectation) {
+      co_await SendSimple(fd, ssl, "HTTP/1.1 417 Expectation Failed\r\n",
+                          "<h1>417 Expectation Failed</h1>");
+      break;
+    }
+    if (!method_allowed) {
+      if (parsed.framing.present || parsed.framing.expects_continue) {
+        keep_alive = false;
+      }
+      HttpResponse response;
+      response.status = "HTTP/1.1 405 Method Not Allowed\r\n";
+      response.headers = "Allow: GET, HEAD\r\nContent-Length: 0\r\n\r\n";
+      PrependConnection(response, keep_alive);
+      co_await send_response(fd, ssl, response, &logger);
+      if (!keep_alive) {
+        break;
+      }
+      continue;
+    }
+
+    if (body_capable) {
+      if (parsed.framing.present) {
+        const std::size_t max_bytes = (*handler)->max_request_body_bytes();
+        if (max_bytes == 0 ||
+            (parsed.framing.content_length.has_value() &&
+             *parsed.framing.content_length >
+                 static_cast<std::uint64_t>(max_bytes))) {
+          co_await SendSimple(fd, ssl, "HTTP/1.1 413 Content Too Large\r\n",
+                              "<h1>413 Content Too Large</h1>");
+          break;
+        }
+        if (parsed.framing.expects_continue) {
+          if (!co_await SendContinue(fd, ssl)) {
+            break;
+          }
+        }
+        auto body_deadline = runtime::Clock::now() + kRequestIdleTimeout;
+        auto body = co_await reader.read_body(parsed, max_bytes, body_deadline);
+        if (!body.has_value()) {
+          switch (body.error().kind) {
+            case RequestBodyReadError::Kind::TooLarge:
+              co_await SendSimple(fd, ssl, "HTTP/1.1 413 Content Too Large\r\n",
+                                  "<h1>413 Content Too Large</h1>");
+              break;
+            case RequestBodyReadError::Kind::TimedOut:
+              co_await SendSimple(fd, ssl, "HTTP/1.1 408 Request Timeout\r\n",
+                                  "<h1>408 Request Timeout</h1>");
+              break;
+            case RequestBodyReadError::Kind::Malformed:
+              logger.log("Malformed request body: " + body.error().message);
+              co_await SendSimple(fd, ssl, "HTTP/1.1 400 Bad Request\r\n",
+                                  "<h1>400 Bad Request</h1>");
+              break;
+            case RequestBodyReadError::Kind::Io:
+              logger.log("Request body read failed: " +
+                         std::string(std::strerror(body.error().io.err)));
+              break;
+          }
+          break;
+        }
+        parsed.body = std::move(body.value());
+      } else if (parsed.framing.expects_continue) {
+        co_await SendSimple(fd, ssl, "HTTP/1.1 417 Expectation Failed\r\n",
+                            "<h1>417 Expectation Failed</h1>");
+        break;
+      }
+    } else {
+      if (parsed.framing.present) {
+        co_await SendSimple(fd, ssl, "HTTP/1.1 400 Bad Request\r\n",
+                            "<h1>400 Bad Request</h1>");
+        break;
+      }
+      if (parsed.framing.expects_continue) {
+        co_await SendSimple(fd, ssl, "HTTP/1.1 417 Expectation Failed\r\n",
+                            "<h1>417 Expectation Failed</h1>");
+        break;
+      }
+    }
+
     HttpResponse response =
         co_await handle_request(parsed, routes, document_root, cache);
     PrependConnection(response, keep_alive);

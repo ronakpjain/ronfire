@@ -19,10 +19,16 @@ class TestHandler : public ronfire::PluginHandler {
  public:
   /**
    * @brief Sets the test handler's route.
-   * @param path Exact path to match.
+   * @param path Exact path or path prefix to match.
+   * @param prefix Whether @p path is a prefix route.
+   * @param host Optional host restriction.
    */
-  explicit TestHandler(std::string path) : path_(std::move(path)) {}
+  explicit TestHandler(std::string path, bool prefix = false,
+                       std::optional<std::string> host = std::nullopt)
+      : path_(std::move(path)), prefix_(prefix), host_(std::move(host)) {}
   std::string route() const override { return path_; }
+  std::optional<std::string> host() const override { return host_; }
+  bool is_prefix_route() const override { return prefix_; }
   Task<ronfire::HttpResponse> dispatch(const ronfire::PluginRequest&,
                                        ronfire::TtlCache&) override {
     ronfire::HttpResponse response;
@@ -34,15 +40,32 @@ class TestHandler : public ronfire::PluginHandler {
 
  private:
   std::string path_;
+  bool prefix_;
+  std::optional<std::string> host_;
 };
 
 std::shared_ptr<ronfire::PluginHandler> TestFactory::build(
     const std::string&, const std::map<std::string, std::string>& fields) {
-  const auto it = fields.find("route");
-  if (it == fields.end()) {
+  const auto prefix = fields.find("prefix");
+  const auto route = fields.find("route");
+  if (prefix == fields.end() && route == fields.end()) {
     throw ronfire::ConfigError("missing route");
   }
-  return std::make_shared<TestHandler>(it->second);
+  const auto host = fields.find("host");
+  std::optional<std::string> host_value;
+  if (host != fields.end()) {
+    std::string normalized = host->second;
+    for (char& c : normalized) {
+      if (c >= 'A' && c <= 'Z') {
+        c = static_cast<char>(c + ('a' - 'A'));
+      }
+    }
+    host_value = std::move(normalized);
+  }
+  if (prefix != fields.end()) {
+    return std::make_shared<TestHandler>(prefix->second, true, host_value);
+  }
+  return std::make_shared<TestHandler>(route->second, false, host_value);
 }
 
 }  // namespace
@@ -67,6 +90,87 @@ TEST(Plugins, ParseAndExactDispatch) {
       routes, parse_http_request("GET /other HTTP/1.1\r\n\r\n").value(),
       cache));
   EXPECT_FALSE(miss.has_value());
+}
+
+/** @brief Checks longest-prefix, host, and exact-route precedence. */
+TEST(Plugins, PrefixAndHostSelection) {
+  ronfire::PluginRegistry registry;
+  registry.register_plugin("test", std::make_shared<TestFactory>());
+  const std::string contents =
+      "[plugin.test.a]\nprefix = /api\nhost = A.Example\n"
+      "[plugin.test.b]\nprefix = /api\nhost = b.example\n"
+      "[plugin.test.c]\nprefix = /api\n"
+      "[plugin.test.d]\nprefix = /\nhost = d.example\n"
+      "[plugin.test.exact]\nroute = /api/health\n"
+      "[plugin.test.long]\nprefix = /api/v2\nhost = a.example\n";
+  auto routes =
+      ronfire::RouteConfig::parse_with_registry(contents, registry);
+  EXPECT_EQ(routes.route_count(), 6);
+  auto match = routes.match_for("/api/items", "a.example:8443");
+  ASSERT_TRUE(match.has_value());
+  EXPECT_EQ((*match)->host(), std::optional<std::string>("a.example"));
+  EXPECT_EQ((*match)->route(), "/api");
+
+  match = routes.match_for("/api/items", "B.EXAMPLE");
+  ASSERT_TRUE(match.has_value());
+  EXPECT_EQ((*match)->host(), std::optional<std::string>("b.example"));
+
+  // A matching host-specific prefix beats a host-agnostic route at equal length.
+  match = routes.match_for("/api/items", "a.example");
+  ASSERT_TRUE(match.has_value());
+  EXPECT_EQ((*match)->route(), "/api");
+
+  // Longest prefix wins even over the shorter host-specific route.
+  match = routes.match_for("/api/v2/items", "a.example");
+  ASSERT_TRUE(match.has_value());
+  EXPECT_EQ((*match)->route(), "/api/v2");
+
+  // Exact routes take precedence, and remain host-agnostic.
+  match = routes.match_for("/api/health", "other.example");
+  ASSERT_TRUE(match.has_value());
+  EXPECT_FALSE((*match)->host().has_value());
+  EXPECT_EQ((*match)->route(), "/api/health");
+
+  // Segment boundaries: /apix is not under /api; it falls to the catchall.
+  match = routes.match_for("/apix", "d.example");
+  ASSERT_TRUE(match.has_value());
+  EXPECT_EQ((*match)->route(), "/");
+
+  // A missing or unrelated host falls back to the host-agnostic prefix.
+  match = routes.match_for("/api/items", "");
+  ASSERT_TRUE(match.has_value());
+  EXPECT_FALSE((*match)->host().has_value());
+  EXPECT_EQ((*match)->route(), "/api");
+  match = routes.match_for("/api/items", "c.example");
+  ASSERT_TRUE(match.has_value());
+  EXPECT_EQ((*match)->route(), "/api");
+  match = routes.match_for("/other", "d.example");
+  ASSERT_TRUE(match.has_value());
+  EXPECT_EQ((*match)->route(), "/");
+
+  // Without a host-agnostic fallback, a host-specific route is strict.
+  auto strict = ronfire::RouteConfig::parse_with_registry(
+      "[plugin.test.s]\nprefix = /strict\nhost = s.example\n", registry);
+  EXPECT_FALSE(strict.match_for("/strict/x", "").has_value());
+  EXPECT_FALSE(strict.match_for("/strict/x", "other.example").has_value());
+  EXPECT_TRUE(strict.match_for("/strict/x", "S.EXAMPLE:80").has_value());
+
+  // Same prefix and host is ambiguous configuration.
+  const auto bad = [&registry](const std::string& text) {
+    try {
+      ronfire::RouteConfig::parse_with_registry(text, registry);
+      return false;
+    } catch (const ronfire::ConfigError&) {
+      return true;
+    }
+  };
+  EXPECT_TRUE(bad("[plugin.test.a]\nprefix = /x\nhost = h.example\n"
+                  "[plugin.test.b]\nprefix = /x\nhost = h.example\n"));
+  // Same prefix on different hosts is valid.
+  EXPECT_NO_THROW(ronfire::RouteConfig::parse_with_registry(
+      "[plugin.test.a]\nprefix = /x\nhost = h1.example\n"
+      "[plugin.test.b]\nprefix = /x\nhost = h2.example\n",
+      registry));
 }
 
 /** @brief Rejects malformed settings, unknown plugins, and duplicate entries. */
