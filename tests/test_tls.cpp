@@ -236,7 +236,7 @@ Task<void> ServeTlsRequest(std::shared_ptr<TlsScenarioState> state, int fd) {
 
 /** @brief Normalizes exact hostnames and rejects wildcard or malformed names. */
 TEST(Tls, HostnameNormalization) {
-  const auto normalized = ronfire::NormalizeDnsName("Alpha.Example.");
+  const auto normalized = ronfire::NormalizeDnsName("Alpha.Example.Test.");
   ASSERT_TRUE(normalized.has_value()) << normalized.error();
   EXPECT_EQ(normalized.value(), "alpha.example.test");
   const auto localhost = ronfire::NormalizeDnsName("localhost");
@@ -262,7 +262,7 @@ TEST(Tls, ContextStoreSelection) {
 
   const std::vector<ronfire::TlsIdentity> identities = {
       {"", files.cert.string(), files.key.string()},
-      {"Alpha.Example.", alpha_cert, alpha_key},
+      {"Alpha.Example.Test.", alpha_cert, alpha_key},
       {"beta.example.test", beta_cert, beta_key},
   };
   auto store = ronfire::TlsContextStore::make(identities, /*enable_http2=*/true);
@@ -270,9 +270,9 @@ TEST(Tls, ContextStoreSelection) {
   EXPECT_TRUE(store.value()->has_default());
   EXPECT_NE(store.value()->initial_context(), nullptr);
   ASSERT_NE(store.value()->find("alpha.example.test"), nullptr);
-  ASSERT_NE(store.value()->find("ALPHA.EXAMPLE."), nullptr);
+  ASSERT_NE(store.value()->find("ALPHA.EXAMPLE.TEST."), nullptr);
   ASSERT_NE(store.value()->find("beta.example.test"), nullptr);
-  EXPECT_EQ(store.value()->find("unknown.example"), nullptr);
+  EXPECT_EQ(store.value()->find("unknown.example.test"), nullptr);
   EXPECT_EQ(store.value()->find(""), nullptr);
 
   auto named_only = ronfire::TlsContextStore::make(
@@ -290,7 +290,7 @@ TEST(Tls, ContextStoreRejections) {
 
   const auto duplicate = ronfire::TlsContextStore::make(
       {{"alpha.example.test", alpha_cert, alpha_key},
-       {"ALPHA.EXAMPLE.", alpha_cert, alpha_key}},
+       {"ALPHA.EXAMPLE.TEST.", alpha_cert, alpha_key}},
       false);
   ASSERT_FALSE(duplicate.has_value());
   EXPECT_NE(duplicate.error().find("duplicate TLS hostname"), std::string::npos);
