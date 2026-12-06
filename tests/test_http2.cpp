@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <span>
@@ -35,6 +36,40 @@ struct Frame {
   std::uint32_t stream = 0; ///< Stream identifier.
   std::string payload;     ///< Frame payload.
 };
+
+/**
+ * @param value Nonzero size.
+ * @return Lowercase hexadecimal size text.
+ */
+std::string HexSize(std::size_t value) {
+  constexpr char kHex[] = "0123456789abcdef";
+  std::string digits;
+  while (value > 0) {
+    digits.push_back(kHex[value & 0xf]);
+    value >>= 4;
+  }
+  std::reverse(digits.begin(), digits.end());
+  return digits;
+}
+
+/**
+ * @param data Bytes to encode.
+ * @return HTTP/1.1 chunked wire bytes including the terminating chunk.
+ */
+std::string ChunkedBody(std::string_view data) {
+  std::string out;
+  std::size_t at = 0;
+  while (at < data.size()) {
+    const std::size_t count = std::min<std::size_t>(8192, data.size() - at);
+    out += HexSize(count);
+    out += "\r\n";
+    out.append(data.data() + at, count);
+    out += "\r\n";
+    at += count;
+  }
+  out += "0\r\n\r\n";
+  return out;
+}
 
 /**
  * @param out Destination buffer.
@@ -1000,6 +1035,71 @@ TEST(Http2, ReverseProxyStreamsFirstChunk) {
               HeaderValue(state.headers, "content-type") ==
                   "text/event-stream" &&
               state.body == "one\ntwo\n" && finished && stopped;
+  };
+  EXPECT_TRUE(block_on(scenario()));
+}
+
+/** @brief Streams a large response while replenishing both flow windows. */
+TEST(Http2, ReverseProxyStreamFlowControl) {
+  ProxyUpstream upstream;
+  auto routes_result =
+      ronfire::RouteConfig::parse(ProxyConfig(upstream, /*streaming=*/true));
+  ronfire::DocumentRoot root =
+      ronfire::DocumentRoot::make(".", std::nullopt).value();
+  ronfire::TtlCache cache;
+  const ronfire::AsyncLogger logger;
+  bool finished = false;
+  std::string large(200000, 'x');
+  for (std::size_t i = 0; i < large.size(); i += 997) {
+    large[i] = static_cast<char>('a' + (i % 26));
+  }
+
+  SocketPair pair;
+  const int server_fd = pair.release_first();
+  const int client_fd = pair.second();
+  bool server_done = false;
+
+  auto scenario = [&]() -> Task<bool> {
+    EventLoop::current()->spawn(
+        RunServer(server_fd, &routes_result, &root, &cache, &logger,
+                  &server_done));
+    EventLoop::current()->spawn(ServeStreamScript(
+        &upstream,
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" +
+            ChunkedBody(large),
+        "", &finished));
+    H2Client client(client_fd);
+    if (!co_await client.Start()) co_return false;
+    const ronfire::HpackHeaders request = {
+        {":method", "GET"}, {":scheme", "https"},
+        {":authority", "localhost"}, {":path", "/stream"}};
+    if (!co_await client.SendRequest(1, request, true)) co_return false;
+
+    ronfire::HpackDecoder decoder;
+    ResponseState state;
+    bool decode_error = false;
+    while (!state.ended) {
+      Frame frame;
+      if (!co_await client.ReadFrame(frame)) {
+        break;
+      }
+      if (frame.stream != 1 ||
+          (frame.type != 0 && frame.type != 1 && frame.type != 9)) {
+        continue;
+      }
+      ApplyFrame(state, frame, decoder, decode_error);
+      if (frame.type == 0 && (frame.flags & 1) == 0) {
+        const auto count = static_cast<std::uint32_t>(frame.payload.size());
+        if (!co_await client.SendWindowUpdate(0, count) ||
+            !co_await client.SendWindowUpdate(frame.stream, count)) {
+          co_return false;
+        }
+      }
+    }
+    ::shutdown(client_fd, SHUT_WR);
+    const bool stopped = co_await WaitForServer(&server_done);
+    co_return !decode_error && state.ended && state.body == large &&
+              HeaderValue(state.headers, ":status") == "200" && stopped;
   };
   EXPECT_TRUE(block_on(scenario()));
 }
