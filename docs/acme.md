@@ -16,6 +16,8 @@ The implementation is split into four layers:
 - [`src/acme/client.h`](../src/acme/client.h): directory discovery, nonce and
   account management, orders, authorizations, challenges, finalize, and
   certificate download.
+- [`src/acme/upstream_transport.h`](../src/acme/upstream_transport.h): the
+  concrete adapter over the existing bounded `upstream::perform` HTTP client.
 
 The ES256 key, JWK, JWS, and CSR primitives are in
 [`src/acme/crypto.h`](../src/acme/crypto.h).
@@ -35,9 +37,12 @@ Implemented:
 - HTTP-01 challenge response publication through an injected publisher,
   authorization polling, and token revocation on every exit path.
 - Finalize with a DER CSR encoded as base64url in the JWS payload.
-- Order polling and PEM certificate-chain retrieval with `GET`.
+- Order polling and PEM certificate-chain retrieval with a signed POST-as-GET
+  carrying an empty payload and `Accept: application/pem-certificate-chain`.
 - Bounded `badNonce` retries using the response nonce or a fresh `newNonce`
   request.
+- `Retry-After` delta-seconds hints for polling, with bounded exponential
+  backoff when the hint is absent or is an HTTP-date.
 - Absolute HTTPS endpoint checks with a same-origin policy relative to the
   directory.
 - ES256 signing with a fixed-width P-256 JWK, RFC 7638 thumbprint, and raw
@@ -52,14 +57,15 @@ Not implemented here:
   authorization deactivation.
 - Renewal scheduling, certificate storage, deployment, CLI integration, or
   live server state.
-- A concrete network transport adapter. Tests use a fake transport and never
-  open sockets or contact a CA.
 - Automatic redirect following. Redirects are intentionally left to a future
   layer because following them blindly would bypass the endpoint origin policy.
 
-The existing `upstream::perform` HTTP/1.1 client is a candidate for a later,
-separate transport adapter. It is not wired into this layer, so protocol tests
-remain offline and deterministic.
+The concrete adapter in `upstream_transport.h` reuses `upstream::perform` for
+one bounded HTTP/1.1 request per call. It rejects methods other than GET, HEAD,
+and POST, enforces HTTPS unless a test-only plaintext override is enabled, and
+does not follow redirects or retain connections. It is not wired into a CLI,
+server listener, or renewal scheduler. Protocol tests use a fake transport and
+never contact a CA; adapter tests use only loopback.
 
 ## Security and origin policy
 
@@ -117,7 +123,8 @@ Defaults are intentionally finite:
 | Per-request deadline | 30 seconds |
 | Polling deadline | 120 seconds |
 | Poll attempts | 30 |
-| Poll interval | 1 second |
+| Initial poll backoff | 1 second |
+| Maximum poll backoff | 10 seconds |
 | `badNonce` retries | 2 |
 | URL length | 4096 bytes |
 | Replay-Nonce length | 1024 bytes |
@@ -127,14 +134,24 @@ The parser rejects duplicate object keys, trailing content, malformed escapes,
 invalid numbers, over-limit input, and excessive nesting. Response body limits
 are checked by the client in addition to the transport contract.
 
+Polling honors decimal `Retry-After` values up to one day, but caps every sleep
+at the remaining polling deadline. If the header is absent, malformed, or an
+HTTP-date, the client uses exponential backoff from the initial interval with a
+maximum interval and the same overall deadline.
+
 ## Testing
 
 [`tests/test_acme_protocol.cpp`](../tests/test_acme_protocol.cpp) scripts a
 complete mocked workflow using reserved generic hostnames: directory,
 `newNonce`, account creation, order creation, authorization and challenge
-polling, finalize, order polling, and certificate download. Every POST is
-parsed and its ES256 signature is verified with OpenSSL. Follow-up tests cover
-badNonce retry and exhaustion, transport timeout mapping, missing nonces,
-cross-origin URLs, malformed JSON, HTTP problem documents, invalid
-authorizations, polling bounds, publisher failure, and certificate body
-validation.
+polling, finalize, order polling, and certificate download. Every POST,
+including certificate retrieval, is parsed and its ES256 signature is verified
+with OpenSSL. Follow-up tests cover badNonce retry and exhaustion, transport
+timeout mapping, missing nonces, cross-origin URLs, malformed JSON, HTTP
+problem documents, invalid authorizations, polling bounds, Retry-After
+parsing, publisher failure, and certificate body validation.
+
+[`tests/test_acme_upstream_transport.cpp`](../tests/test_acme_upstream_transport.cpp)
+exercises the concrete adapter over an ephemeral loopback listener: path and
+query targeting, Host, Accept, Content-Type, Content-Length, bounded request
+rejection, HTTPS default policy, and response mapping.
