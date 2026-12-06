@@ -859,6 +859,47 @@ TEST(Http2, ReverseProxyBodyLimit) {
   EXPECT_TRUE(block_on(scenario()));
 }
 
+/** @brief Rejects body bytes over the route limit without Content-Length. */
+TEST(Http2, ReverseProxyUnframedBodyLimit) {
+  const std::string config =
+      "[plugin.reverse_proxy.api]\nprefix = /\nhost = localhost\n"
+      "url = http://127.0.0.1:1\ntimeout_seconds = 1\n"
+      "max_request_body_bytes = 3\nmax_response_bytes = 1048576\n";
+  auto routes = ronfire::RouteConfig::parse(config);
+  ronfire::DocumentRoot root =
+      ronfire::DocumentRoot::make(".", std::nullopt).value();
+  ronfire::TtlCache cache;
+  const ronfire::AsyncLogger logger;
+
+  SocketPair pair;
+  const int server_fd = pair.release_first();
+  const int client_fd = pair.second();
+  bool server_done = false;
+
+  auto scenario = [&]() -> Task<bool> {
+    EventLoop::current()->spawn(
+        RunServer(server_fd, &routes, &root, &cache, &logger, &server_done));
+    H2Client client(client_fd);
+    if (!co_await client.Start()) co_return false;
+    const ronfire::HpackHeaders request = {
+        {":method", "POST"}, {":scheme", "https"},
+        {":authority", "localhost"}, {":path", "/x"}};
+    if (!co_await client.SendRequest(1, request, false) ||
+        !co_await client.SendData(1, "abcdef", true)) {
+      co_return false;
+    }
+    ronfire::HpackDecoder decoder;
+    ResponseState state;
+    if (!co_await ReadResponse(client, 1, decoder, state)) {
+      co_return false;
+    }
+    ::shutdown(client_fd, SHUT_WR);
+    const bool stopped = co_await WaitForServer(&server_done);
+    co_return stopped && HeaderValue(state.headers, ":status") == "413";
+  };
+  EXPECT_TRUE(block_on(scenario()));
+}
+
 /** @brief Streams two large responses while replenishing both flow windows. */
 TEST(Http2, FlowControlLargeBodies) {
   namespace fs = std::filesystem;
