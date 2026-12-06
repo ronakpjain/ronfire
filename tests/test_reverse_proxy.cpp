@@ -325,6 +325,75 @@ Task<bool> CheckProxyStream(std::string first, std::string second,
   co_return finished && body == "one\ntwo\n";
 }
 
+/**
+ * @brief Waits for one producer pull and records its outcome.
+ * @param body Producer to pull.
+ * @param[out] done Set after the pull returns.
+ * @param[out] failed Set when the pull returned an error.
+ * @return A task completing after one pull.
+ */
+Task<void> WaitProducer(std::shared_ptr<ronfire::upstream::BodyStream> body,
+                        bool* done, bool* failed) {
+  auto chunk = co_await body->next();
+  *done = true;
+  *failed = !chunk.has_value();
+}
+
+/**
+ * @brief Sends a response head and holds the body open.
+ * @param server Listener state.
+ * @return A task completing after the hold or accept failure.
+ */
+Task<void> ServeHeadAndHold(UpstreamServer* server) {
+  auto connection = co_await ronfire::accept_once(server->listener, std::nullopt);
+  if (!connection.has_value()) {
+    co_return;
+  }
+  server->accepted.fetch_add(1);
+  std::string captured = co_await ReadRequest(connection.value());
+  (void)captured;
+  const std::string head =
+      "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+  co_await write_all(connection.value(), head.data(), head.size(),
+                     std::nullopt);
+  co_await sleep(std::chrono::milliseconds(500));
+  ::close(connection.value());
+}
+
+/**
+ * @brief Verifies cancellation wakes a producer blocked on an idle upstream.
+ * @return A task yielding true when cancellation completes the pending pull.
+ */
+Task<bool> CheckProducerCancellation() {
+  UpstreamServer server;
+  EventLoop::current()->spawn(ServeHeadAndHold(&server));
+  std::string error;
+  auto url = ronfire::upstream::parse_url(server.url(), error);
+  if (!url.has_value()) {
+    co_return false;
+  }
+  ronfire::upstream::Request request;
+  request.method = "GET";
+  request.target = "/hold";
+  request.deadline = Clock::now() + std::chrono::seconds(3);
+  auto response = co_await ronfire::upstream::perform_stream(
+      *url, request, std::chrono::seconds(2));
+  if (!response.has_value() || response.value().body == nullptr) {
+    co_return false;
+  }
+  bool done = false;
+  bool failed = false;
+  EventLoop::current()->spawn(
+      WaitProducer(response.value().body, &done, &failed));
+  co_await sleep(std::chrono::milliseconds(50));
+  if (done) {
+    co_return false;
+  }
+  response.value().body->cancel();
+  co_await sleep(std::chrono::milliseconds(50));
+  co_return done && failed;
+}
+
 }  // namespace
 
 /** @brief Validates required fields, URL shape, host, prefix, and limits. */
@@ -887,4 +956,9 @@ TEST(ReverseProxy, StreamsCloseDelimitedToHttp10) {
   EXPECT_TRUE(block_on(CheckProxyStream(
       "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\none\n\r\n",
       "4\r\ntwo\n\r\n0\r\n\r\n", "HTTP/1.0", false, false, true)));
+}
+
+/** @brief Cancellation wakes a producer blocked on an idle upstream. */
+TEST(ReverseProxy, CancelsIdleUpstreamStream) {
+  EXPECT_TRUE(block_on(CheckProducerCancellation()));
 }
