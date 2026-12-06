@@ -52,6 +52,7 @@ if(BUILD_TESTING)
     add_executable(ronfire_tests
       tests/test_acme_challenges.cpp
       tests/test_acme_crypto.cpp
+      tests/test_acme_state.cpp
       tests/test_runtime.cpp
       tests/test_cli.cpp
       tests/test_auth.cpp
