@@ -3,6 +3,8 @@
 #include "tls.h"
 
 #include <openssl/err.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
 #include <openssl/x509v3.h>
 #include <poll.h>
@@ -33,6 +35,185 @@ std::string TlsError(const std::string& prefix) {
   char text[256];
   ERR_error_string_n(code, text, sizeof(text));
   return prefix + ": " + text;
+}
+
+/** @brief Frees an OpenSSL BIO. */
+struct BioDeleter {
+  void operator()(BIO* bio) const noexcept { BIO_free(bio); }
+};
+
+/** @brief Frees an OpenSSL private key. */
+struct PkeyDeleter {
+  void operator()(EVP_PKEY* key) const noexcept { EVP_PKEY_free(key); }
+};
+
+/** @brief Frees a stack of X509_INFO objects and their contents. */
+struct X509InfoStackDeleter {
+  void operator()(STACK_OF(X509_INFO) * infos) const noexcept {
+    if (infos != nullptr) {
+      sk_X509_INFO_pop_free(infos, X509_INFO_free);
+    }
+  }
+};
+
+using BioPtr = std::unique_ptr<BIO, BioDeleter>;
+using PkeyPtr = std::unique_ptr<EVP_PKEY, PkeyDeleter>;
+using X509InfoStackPtr =
+    std::unique_ptr<STACK_OF(X509_INFO), X509InfoStackDeleter>;
+
+/**
+ * @brief Rejects encrypted PEM input instead of prompting for a password.
+ * @return Zero so OpenSSL aborts parsing.
+ */
+int RejectPassword(char* /*buffer*/, int /*size*/, int /*writing*/,
+                   void* /*userdata*/) {
+  return 0;
+}
+
+/**
+ * @param character Byte to classify.
+ * @return Whether the byte is PEM inter-block whitespace.
+ */
+bool IsPemWhitespace(char character) {
+  return character == ' ' || character == '\t' || character == '\n' ||
+         character == '\r' || character == '\f' || character == '\v';
+}
+
+/**
+ * @brief Confirms that PEM text contains only certificate blocks and spaces.
+ *
+ * OpenSSL's PEM reader can skip unrelated trailing bytes. This envelope check
+ * rejects keys, unrelated PEM objects, truncated blocks, and trailing text
+ * before any certificate is installed.
+ *
+ * @param pem Candidate certificate-chain text.
+ * @return Whether at least one complete CERTIFICATE block is present and no
+ *         non-whitespace text exists outside the blocks.
+ */
+bool IsCertificatePemEnvelope(const std::string& pem) {
+  constexpr std::string_view kBegin = "-----BEGIN CERTIFICATE-----";
+  constexpr std::string_view kEnd = "-----END CERTIFICATE-----";
+  std::size_t position = 0;
+  std::size_t blocks = 0;
+  while (position < pem.size()) {
+    while (position < pem.size() && IsPemWhitespace(pem[position])) {
+      ++position;
+    }
+    if (position == pem.size()) {
+      break;
+    }
+    if (pem.compare(position, kBegin.size(), kBegin) != 0) {
+      return false;
+    }
+    position += kBegin.size();
+    const std::size_t end = pem.find(kEnd, position);
+    if (end == std::string::npos) {
+      return false;
+    }
+    position = end + kEnd.size();
+    ++blocks;
+  }
+  return blocks != 0;
+}
+
+/**
+ * @brief Installs a complete PEM certificate chain into a context.
+ *
+ * The chain must contain only certificate PEM blocks with the leaf first.
+ * Every certificate is retained in wire order so the server sends the full
+ * chain.
+ *
+ * @param context Destination context.
+ * @param pem PEM certificate chain bytes.
+ * @return True on success, or a diagnostic for empty, malformed, unsupported,
+ *         or incomplete input.
+ */
+runtime::Expected<bool, std::string> LoadCertificateChainPem(
+    SSL_CTX* context, const std::string& pem) {
+  using Result = runtime::Expected<bool, std::string>;
+  if (pem.empty()) {
+    return Result::fail("TLS certificate chain is empty");
+  }
+  if (!IsCertificatePemEnvelope(pem)) {
+    return Result::fail(
+        "TLS certificate chain is not a sequence of certificate PEM blocks");
+  }
+  BioPtr bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
+  if (!bio) {
+    return Result::fail(TlsError("cannot read TLS certificate chain"));
+  }
+  ERR_clear_error();
+  X509InfoStackPtr infos(PEM_X509_INFO_read_bio(
+      bio.get(), nullptr, RejectPassword, nullptr));
+  if (!infos) {
+    return Result::fail(TlsError("cannot parse TLS certificate chain"));
+  }
+  if (!BIO_eof(bio.get())) {
+    return Result::fail("TLS certificate chain has trailing data");
+  }
+
+  bool have_leaf = false;
+  const int count = sk_X509_INFO_num(infos.get());
+  for (int index = 0; index < count; ++index) {
+    const X509_INFO* info = sk_X509_INFO_value(infos.get(), index);
+    if (info == nullptr || info->x509 == nullptr || info->crl != nullptr ||
+        info->x_pkey != nullptr) {
+      return Result::fail(
+          "TLS certificate chain contains non-certificate PEM data");
+    }
+    if (!have_leaf) {
+      if (SSL_CTX_use_certificate(context, info->x509) != 1) {
+        return Result::fail(TlsError("cannot load TLS certificate"));
+      }
+      have_leaf = true;
+      continue;
+    }
+    X509* extra = X509_dup(info->x509);
+    if (extra == nullptr) {
+      return Result::fail(
+          TlsError("cannot duplicate TLS chain certificate"));
+    }
+    if (SSL_CTX_add_extra_chain_cert(context, extra) != 1) {
+      X509_free(extra);
+      return Result::fail(TlsError("cannot load TLS certificate chain"));
+    }
+  }
+  if (!have_leaf) {
+    return Result::fail("TLS certificate chain is empty");
+  }
+  return Result::ok(true);
+}
+
+/**
+ * @brief Installs an unencrypted PEM private key into a context.
+ * @param context Destination context.
+ * @param pem PEM private key bytes.
+ * @return True on success, or a diagnostic for empty, malformed, or encrypted
+ *         input.
+ */
+runtime::Expected<bool, std::string> LoadPrivateKeyPem(
+    SSL_CTX* context, const std::string& pem) {
+  using Result = runtime::Expected<bool, std::string>;
+  if (pem.empty()) {
+    return Result::fail("TLS private key is empty");
+  }
+  BioPtr bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
+  if (!bio) {
+    return Result::fail(TlsError("cannot read TLS private key"));
+  }
+  ERR_clear_error();
+  PkeyPtr key(
+      PEM_read_bio_PrivateKey(bio.get(), nullptr, RejectPassword, nullptr));
+  if (!key) {
+    return Result::fail(TlsError("cannot load TLS private key"));
+  }
+  if (!BIO_eof(bio.get())) {
+    return Result::fail("TLS private key has trailing data");
+  }
+  if (SSL_CTX_use_PrivateKey(context, key.get()) != 1) {
+    return Result::fail(TlsError("cannot load TLS private key"));
+  }
+  return Result::ok(true);
 }
 
 /**
@@ -177,8 +358,7 @@ runtime::Expected<std::string, std::string> NormalizeDnsName(
   return Result::ok(std::move(normalized));
 }
 
-runtime::Expected<std::shared_ptr<TlsContext>, std::string> TlsContext::make(
-    const std::string& cert_path, const std::string& key_path,
+runtime::Expected<std::shared_ptr<TlsContext>, std::string> TlsContext::create(
     bool enable_http2) {
   using Result = runtime::Expected<std::shared_ptr<TlsContext>, std::string>;
   auto result = std::shared_ptr<TlsContext>(new TlsContext());
@@ -195,20 +375,10 @@ runtime::Expected<std::shared_ptr<TlsContext>, std::string> TlsContext::make(
   SSL_CTX_set_mode(result->context_,
                    SSL_MODE_ENABLE_PARTIAL_WRITE |
                        SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-  if (SSL_CTX_use_certificate_chain_file(result->context_,
-                                         cert_path.c_str()) != 1) {
-    return Result::fail(TlsError("cannot load TLS certificate"));
-  }
-  if (SSL_CTX_use_PrivateKey_file(result->context_, key_path.c_str(),
-                                  SSL_FILETYPE_PEM) != 1) {
-    return Result::fail(TlsError("cannot load TLS private key"));
-  }
-  if (SSL_CTX_check_private_key(result->context_) != 1) {
-    return Result::fail(TlsError("TLS private key does not match certificate"));
-  }
 
   const auto add = [&result](const char* protocol) {
-    result->alpn_wire_.push_back(static_cast<char>(std::char_traits<char>::length(protocol)));
+    result->alpn_wire_.push_back(static_cast<char>(
+        std::char_traits<char>::length(protocol)));
     result->alpn_wire_.append(protocol);
   };
   if (enable_http2) {
@@ -217,6 +387,55 @@ runtime::Expected<std::shared_ptr<TlsContext>, std::string> TlsContext::make(
   add("http/1.1");
   SSL_CTX_set_alpn_select_cb(result->context_, AlpnSelect, &result->alpn_wire_);
   return Result::ok(std::move(result));
+}
+
+runtime::Expected<std::shared_ptr<TlsContext>, std::string> TlsContext::make(
+    const std::string& cert_path, const std::string& key_path,
+    bool enable_http2) {
+  using Result = runtime::Expected<std::shared_ptr<TlsContext>, std::string>;
+  auto result = create(enable_http2);
+  if (!result.has_value()) {
+    return Result::fail(result.error());
+  }
+  auto context = std::move(result.value());
+  ERR_clear_error();
+  if (SSL_CTX_use_certificate_chain_file(context->context_,
+                                         cert_path.c_str()) != 1) {
+    return Result::fail(TlsError("cannot load TLS certificate"));
+  }
+  if (SSL_CTX_use_PrivateKey_file(context->context_, key_path.c_str(),
+                                  SSL_FILETYPE_PEM) != 1) {
+    return Result::fail(TlsError("cannot load TLS private key"));
+  }
+  if (SSL_CTX_check_private_key(context->context_) != 1) {
+    return Result::fail(TlsError("TLS private key does not match certificate"));
+  }
+  return Result::ok(std::move(context));
+}
+
+runtime::Expected<std::shared_ptr<TlsContext>, std::string>
+TlsContext::make_from_pem(const std::string& cert_chain_pem,
+                          const std::string& private_key_pem,
+                          bool enable_http2) {
+  using Result = runtime::Expected<std::shared_ptr<TlsContext>, std::string>;
+  auto result = create(enable_http2);
+  if (!result.has_value()) {
+    return Result::fail(result.error());
+  }
+  auto context = std::move(result.value());
+  auto chain =
+      LoadCertificateChainPem(context->context_, cert_chain_pem);
+  if (!chain.has_value()) {
+    return Result::fail(chain.error());
+  }
+  auto key = LoadPrivateKeyPem(context->context_, private_key_pem);
+  if (!key.has_value()) {
+    return Result::fail(key.error());
+  }
+  if (SSL_CTX_check_private_key(context->context_) != 1) {
+    return Result::fail(TlsError("TLS private key does not match certificate"));
+  }
+  return Result::ok(std::move(context));
 }
 
 TlsContext::~TlsContext() {
@@ -269,8 +488,49 @@ runtime::Expected<std::shared_ptr<TlsContextStore>, std::string>
 TlsContextStore::make(const std::vector<TlsIdentity>& identities,
                       bool enable_http2) {
   using Result = runtime::Expected<std::shared_ptr<TlsContextStore>, std::string>;
-  auto store = std::shared_ptr<TlsContextStore>(new TlsContextStore());
+  std::vector<LoadedIdentity> loaded;
+  loaded.reserve(identities.size());
   for (const TlsIdentity& identity : identities) {
+    auto created =
+        TlsContext::make(identity.cert_path, identity.key_path, enable_http2);
+    if (!created.has_value()) {
+      const std::string prefix =
+          identity.hostname.empty()
+              ? std::string()
+              : "TLS identity for " + identity.hostname + ": ";
+      return Result::fail(prefix + created.error());
+    }
+    loaded.push_back({identity.hostname, std::move(created.value())});
+  }
+  return assemble(std::move(loaded));
+}
+
+runtime::Expected<std::shared_ptr<TlsContextStore>, std::string>
+TlsContextStore::make_from_pem(const std::vector<TlsPemIdentity>& identities,
+                               bool enable_http2) {
+  using Result = runtime::Expected<std::shared_ptr<TlsContextStore>, std::string>;
+  std::vector<LoadedIdentity> loaded;
+  loaded.reserve(identities.size());
+  for (const TlsPemIdentity& identity : identities) {
+    auto created = TlsContext::make_from_pem(
+        identity.cert_pem, identity.key_pem, enable_http2);
+    if (!created.has_value()) {
+      const std::string prefix =
+          identity.hostname.empty()
+              ? std::string()
+              : "TLS identity for " + identity.hostname + ": ";
+      return Result::fail(prefix + created.error());
+    }
+    loaded.push_back({identity.hostname, std::move(created.value())});
+  }
+  return assemble(std::move(loaded));
+}
+
+runtime::Expected<std::shared_ptr<TlsContextStore>, std::string>
+TlsContextStore::assemble(std::vector<LoadedIdentity> identities) {
+  using Result = runtime::Expected<std::shared_ptr<TlsContextStore>, std::string>;
+  auto store = std::shared_ptr<TlsContextStore>(new TlsContextStore());
+  for (LoadedIdentity& identity : identities) {
     const bool is_default = identity.hostname.empty();
     std::string hostname;
     if (!is_default) {
@@ -286,14 +546,7 @@ TlsContextStore::make(const std::vector<TlsIdentity>& identities,
       return Result::fail("duplicate default TLS identity");
     }
 
-    auto created =
-        TlsContext::make(identity.cert_path, identity.key_path, enable_http2);
-    if (!created.has_value()) {
-      return Result::fail(
-          (is_default ? std::string() : "TLS identity for " + hostname + ": ") +
-          created.error());
-    }
-    auto context = std::move(created.value());
+    auto context = std::move(identity.context);
     if (!is_default && !context->matches_hostname(hostname)) {
       return Result::fail("TLS certificate does not match hostname: " +
                           hostname);
@@ -343,6 +596,22 @@ bool TlsContextStore::serves_hostname(std::string_view hostname) const {
     return true;
   }
   return default_ != nullptr && default_->matches_hostname(normalized.value());
+}
+
+TlsContextSnapshot::TlsContextSnapshot(
+    std::shared_ptr<const TlsContextStore> initial)
+    : current_(std::move(initial)) {}
+
+std::shared_ptr<const TlsContextStore> TlsContextSnapshot::current()
+    const noexcept {
+  return current_;
+}
+
+std::shared_ptr<const TlsContextStore> TlsContextSnapshot::swap(
+    std::shared_ptr<const TlsContextStore> next) noexcept {
+  auto previous = std::move(current_);
+  current_ = std::move(next);
+  return previous;
 }
 
 std::string tls_selected_protocol(SSL* ssl) {

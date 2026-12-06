@@ -31,6 +31,20 @@ struct TlsIdentity {
 };
 
 /**
+ * @brief One in-memory PEM certificate/key pair and its exact DNS name.
+ *
+ * An empty @ref hostname denotes the default identity used when a client sends
+ * no Server Name Indication (SNI) or requests an unknown name. At most one
+ * default identity may be configured. The certificate chain must start with
+ * the leaf certificate and the private key must be unencrypted PEM.
+ */
+struct TlsPemIdentity {
+  std::string hostname; ///< Exact DNS name, or empty for the default.
+  std::string cert_pem; ///< PEM certificate chain bytes.
+  std::string key_pem;  ///< PEM private key bytes.
+};
+
+/**
  * @brief Validates and normalizes an exact DNS name used for SNI selection.
  *
  * ASCII letters are lowercased and one trailing dot is removed. Wildcards,
@@ -66,6 +80,22 @@ class TlsContext {
       const std::string& cert_path, const std::string& key_path,
       bool enable_http2);
 
+  /**
+   * @brief Loads a PEM chain and private key from memory and configures ALPN.
+   *
+   * The certificate text must contain only PEM certificate blocks, with the
+   * leaf first. Every certificate is installed so the complete chain is sent.
+   * The key must be an unencrypted PEM private key matching the leaf.
+   *
+   * @param cert_chain_pem PEM certificate chain bytes.
+   * @param private_key_pem PEM private key bytes.
+   * @param enable_http2 Whether to advertise and accept the @c h2 protocol.
+   * @return An owning context, or a diagnostic naming the failed operation.
+   */
+  static runtime::Expected<std::shared_ptr<TlsContext>, std::string>
+  make_from_pem(const std::string& cert_chain_pem,
+                const std::string& private_key_pem, bool enable_http2);
+
   ~TlsContext();
   TlsContext(const TlsContext&) = delete;
   TlsContext& operator=(const TlsContext&) = delete;
@@ -83,6 +113,14 @@ class TlsContext {
 
  private:
   TlsContext() = default;
+
+  /**
+   * @brief Creates an empty context with the shared TLS and ALPN defaults.
+   * @param enable_http2 Whether to advertise and accept the @c h2 protocol.
+   * @return A configured context before certificate material is installed.
+   */
+  static runtime::Expected<std::shared_ptr<TlsContext>, std::string> create(
+      bool enable_http2);
 
   SSL_CTX* context_ = nullptr;
   std::string alpn_wire_; ///< Length-prefixed protocol list for OpenSSL.
@@ -112,6 +150,21 @@ class TlsContextStore {
    */
   static runtime::Expected<std::shared_ptr<TlsContextStore>, std::string> make(
       const std::vector<TlsIdentity>& identities, bool enable_http2);
+
+  /**
+   * @brief Builds every identity from in-memory PEM bytes and installs SNI.
+   *
+   * Hostname normalization, duplicate rejection, certificate-hostname checks,
+   * and ALPN configuration are identical to the file-backed overload.
+   *
+   * @param identities Default and named PEM identities. Hostnames are
+   *                   normalized; duplicate names are rejected.
+   * @param enable_http2 Whether every context advertises and accepts @c h2.
+   * @return An owning store, or a diagnostic naming the failed operation.
+   */
+  static runtime::Expected<std::shared_ptr<TlsContextStore>, std::string>
+  make_from_pem(const std::vector<TlsPemIdentity>& identities,
+                bool enable_http2);
 
   TlsContextStore(const TlsContextStore&) = delete;
   TlsContextStore& operator=(const TlsContextStore&) = delete;
@@ -144,9 +197,58 @@ class TlsContextStore {
  private:
   TlsContextStore() = default;
 
+  /** @brief One loaded context paired with its unnormalized hostname. */
+  struct LoadedIdentity {
+    std::string hostname;                ///< Empty for the default identity.
+    std::shared_ptr<TlsContext> context; ///< Loaded certificate context.
+  };
+
+  /**
+   * @brief Validates loaded identities, installs SNI, and selects defaults.
+   * @param identities Loaded contexts with raw hostnames.
+   * @return An owning store, or a diagnostic for duplicate or mismatched
+   *         identities.
+   */
+  static runtime::Expected<std::shared_ptr<TlsContextStore>, std::string>
+  assemble(std::vector<LoadedIdentity> identities);
+
   std::shared_ptr<TlsContext> initial_; ///< Context borrowed by @c SSL_new.
   std::shared_ptr<TlsContext> default_; ///< Fallback for unknown or absent SNI.
   std::map<std::string, std::shared_ptr<TlsContext>> named_; ///< Exact names.
+};
+
+/**
+ * @brief Event-loop-local holder for the current TLS identity snapshot.
+ *
+ * A connection acceptor copies @ref current() and keeps that shared pointer in
+ * its connection task. Renewal can then call @ref swap with a newly built
+ * store: already accepted connections retain the old store for the lifetime of
+ * their handshake and session, while newly accepted connections observe the
+ * replacement. No locking is provided; all calls must occur on the event-loop
+ * thread.
+ */
+class TlsContextSnapshot {
+ public:
+  /** @param initial Initial store, or an empty snapshot when null. */
+  explicit TlsContextSnapshot(
+      std::shared_ptr<const TlsContextStore> initial = nullptr);
+
+  /**
+   * @brief Copies the currently visible store.
+   * @return The current shared owner, or an empty pointer for no TLS store.
+   */
+  std::shared_ptr<const TlsContextStore> current() const noexcept;
+
+  /**
+   * @brief Replaces the visible store and returns the previous owner.
+   * @param next New store to publish; null clears the snapshot.
+   * @return The previously visible store.
+   */
+  std::shared_ptr<const TlsContextStore> swap(
+      std::shared_ptr<const TlsContextStore> next) noexcept;
+
+ private:
+  std::shared_ptr<const TlsContextStore> current_; ///< Visible store owner.
 };
 
 /**
