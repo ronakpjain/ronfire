@@ -642,8 +642,12 @@ TEST(Http2, RequestAfterIdleResponse) {
         co_return false;
       }
       ResponseState state;
-      if (!co_await ReadResponse(client, stream, decoder, state) ||
-          HeaderValue(state.headers, ":status") != "200" ||
+      // Keep the await in its own statement: GCC may hoist the right-hand
+      // operands of a mixed "co_await || ..." condition ahead of the
+      // suspension, observing the response before it is filled in.
+      const bool response_ok =
+          co_await ReadResponse(client, stream, decoder, state);
+      if (!response_ok || HeaderValue(state.headers, ":status") != "200" ||
           state.body != "<h1>idle</h1>") {
         co_return false;
       }
