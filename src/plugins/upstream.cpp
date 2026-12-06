@@ -1254,6 +1254,10 @@ struct ConnectionPool::Impl {
     runtime::TimePoint idle_since; ///< Return time used for expiry.
   };
 
+  /**
+   * @brief Creates origin storage with the configured idle limits.
+   * @param limits Idle bound and timeout copied for later operations.
+   */
   explicit Impl(Options limits) : options(limits) {}
 
   /**
