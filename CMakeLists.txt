@@ -18,6 +18,7 @@ find_package(OpenSSL REQUIRED COMPONENTS SSL Crypto)
 
 add_library(ronfire_lib STATIC
   src/cli.cpp
+  src/hpack.cpp
   src/http.cpp
   src/plugins.cpp
   src/plugins/proxy.cpp
@@ -41,6 +42,7 @@ if(BUILD_TESTING)
     add_executable(ronfire_tests
       tests/test_runtime.cpp
       tests/test_cli.cpp
+      tests/test_hpack.cpp
       tests/test_http.cpp
       tests/test_static.cpp
       tests/test_tls.cpp
