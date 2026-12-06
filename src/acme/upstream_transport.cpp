@@ -37,6 +37,7 @@ TransportError MapError(const upstream::Error& error) {
       mapped.kind = TransportError::Kind::Tls;
       break;
     case upstream::Error::Kind::Io:
+    case upstream::Error::Kind::Cancelled:
       mapped.kind = TransportError::Kind::Io;
       break;
   }
