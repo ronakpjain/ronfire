@@ -408,6 +408,73 @@ HttpResponse BuildDownstreamResponse(const PluginRequest& request,
   return response;
 }
 
+/**
+ * @brief Builds response headers for an upstream body that will be streamed.
+ * @param request Original local request.
+ * @param upstream_response Upstream head and body producer.
+ * @return Response with early headers and framing metadata.
+ */
+HttpResponse BuildDownstreamStreamResponse(
+    const PluginRequest& request,
+    const upstream::StreamResponse& upstream_response) {
+  const std::string method = ToLower(request.method);
+  const bool head = method == "head";
+  const auto nominated = ConnectionTokens(upstream_response.headers);
+
+  HttpResponse response;
+  const std::string reason = upstream_response.reason.empty()
+                                 ? ReasonPhrase(upstream_response.status)
+                                 : upstream_response.reason;
+  response.status = "HTTP/1.1 " + std::to_string(upstream_response.status) +
+                    " " + reason + "\r\n";
+  std::string headers;
+  for (const auto& [name, value] : upstream_response.headers) {
+    const std::string lower = ToLower(name);
+    if (IsHopByHop(lower) || nominated.contains(lower) ||
+        lower == "content-length") {
+      continue;
+    }
+    headers += name;
+    headers += ": ";
+    headers += value;
+    headers += "\r\n";
+  }
+
+  if (upstream_response.no_body) {
+    if ((head || upstream_response.status == 304) &&
+        upstream_response.content_length.has_value()) {
+      headers += "Content-Length: " +
+                 std::to_string(*upstream_response.content_length) + "\r\n";
+    }
+    headers += "\r\n";
+    response.headers = std::move(headers);
+    return response;
+  }
+
+  if (upstream_response.body == nullptr) {
+    headers += "\r\n";
+    response.headers = std::move(headers);
+    return response;
+  }
+
+  if (upstream_response.content_length.has_value()) {
+    headers += "Content-Length: " +
+               std::to_string(*upstream_response.content_length) + "\r\n";
+    response.stream_framing = HttpResponse::StreamFraming::ContentLength;
+    response.stream_content_length = *upstream_response.content_length;
+  } else if (request.version == "HTTP/1.1") {
+    headers += "Transfer-Encoding: chunked\r\n";
+    response.stream_framing = HttpResponse::StreamFraming::Chunked;
+  } else {
+    response.stream_framing = HttpResponse::StreamFraming::CloseDelimited;
+    response.force_close = true;
+  }
+  headers += "\r\n";
+  response.headers = std::move(headers);
+  response.stream = upstream_response.body;
+  return response;
+}
+
 /** @brief Serves one fixed origin under a host/path prefix. */
 class ReverseProxyHandler final : public PluginHandler {
  public:
@@ -451,6 +518,20 @@ class ReverseProxyHandler final : public PluginHandler {
                           std::chrono::seconds(config_.timeout_seconds);
     auto upstream_request =
         BuildUpstreamRequest(config_, request, target, deadline);
+    if (config_.streaming) {
+      auto result = co_await upstream::perform_stream(
+          origin_, upstream_request,
+          std::chrono::seconds(config_.timeout_seconds));
+      if (!result.has_value()) {
+        if (result.error().kind == upstream::Error::Kind::Timeout) {
+          co_return ErrorResponse("HTTP/1.1 504 Gateway Timeout\r\n",
+                                  result.error().message(), head);
+        }
+        co_return ErrorResponse("HTTP/1.1 502 Bad Gateway\r\n",
+                                result.error().message(), head);
+      }
+      co_return BuildDownstreamStreamResponse(request, result.value());
+    }
     auto result = co_await upstream::perform(origin_, upstream_request);
     if (!result.has_value()) {
       if (result.error().kind == upstream::Error::Kind::Timeout) {
@@ -475,7 +556,7 @@ std::shared_ptr<PluginHandler> ReverseProxyFactory::build(
     const std::map<std::string, std::string>& fields) {
   static const std::set<std::string> kAllowed = {
       "prefix", "host", "url", "timeout_seconds", "max_request_body_bytes",
-      "max_response_bytes", "auth_sha256", "auth_realm"};
+      "max_response_bytes", "streaming", "auth_sha256", "auth_realm"};
   for (const auto& [field, value] : fields) {
     (void)value;
     if (!kAllowed.contains(field)) {
@@ -520,6 +601,15 @@ std::shared_ptr<PluginHandler> ReverseProxyFactory::build(
   }
   config.max_request_body_bytes = static_cast<std::size_t>(body_limit);
   config.max_response_bytes = static_cast<std::size_t>(response_limit);
+  if (const auto it = fields.find("streaming"); it != fields.end()) {
+    if (it->second == "true") {
+      config.streaming = true;
+    } else if (it->second == "false") {
+      config.streaming = false;
+    } else {
+      throw ConfigError("reverse_proxy streaming must be true or false");
+    }
+  }
   config.auth = auth::ParseBasicAuthFields(fields, "reverse_proxy");
   return std::make_shared<ReverseProxyHandler>(std::move(config),
                                                std::move(*origin));

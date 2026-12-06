@@ -20,9 +20,10 @@ struct ReverseProxyConfig {
   std::string prefix; ///< Local path prefix, normalized to no trailing slash.
   std::optional<std::string> host; ///< Optional lowercase request hostname.
   std::string origin_url; ///< Validated fixed http(s) origin URL.
-  std::uint64_t timeout_seconds = 0; ///< Positive readiness budget for one request.
+  std::uint64_t timeout_seconds = 0; ///< Positive readiness/idle budget for one request.
   std::size_t max_request_body_bytes = 0; ///< Maximum buffered request body.
-  std::size_t max_response_bytes = 0; ///< Maximum buffered upstream body.
+  std::size_t max_response_bytes = 0; ///< Maximum buffered upstream body; ignored when streaming.
+  bool streaming = false; ///< Whether to stream response bodies instead of buffering.
   std::optional<auth::BasicConfig> auth; ///< Optional HTTP Basic protection.
 };
 

@@ -426,6 +426,7 @@ runtime::Task<std::optional<HttpResponse>> dispatch_request(RouteConfig& routes,
   plugin_request.target = request.target;
   plugin_request.path = request.path;
   plugin_request.authority = request.authority;
+  plugin_request.version = request.version;
   plugin_request.headers = request.headers;
   plugin_request.range = request.range;
   plugin_request.body = request.body;

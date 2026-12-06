@@ -45,6 +45,7 @@ struct PluginRequest {
   std::string target;                 ///< Original target incl. query.
   std::string path;                   ///< Query-free path for route lookup.
   std::string authority;              ///< Raw Host or HTTP/2 :authority value.
+  std::string version;                ///< Wire version, or HTTP/1.1 for HTTP/2.
   std::vector<std::pair<std::string, std::string>> headers; ///< Wire headers.
   RequestRange range;                 ///< Parsed range state.
   std::vector<std::uint8_t> body;     ///< Buffered request body, if any.

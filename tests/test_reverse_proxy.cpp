@@ -172,7 +172,8 @@ Task<void> ServeScripted(UpstreamServer* server, std::string first,
  */
 std::string ConfigText(const std::string& prefix, const std::string& host,
                        const std::string& url,
-                       const std::string& max_response = "1048576") {
+                       const std::string& max_response = "1048576",
+                       bool streaming = false) {
   std::string text = "[plugin.reverse_proxy.api]\nprefix = " + prefix + "\n";
   if (!host.empty()) {
     text += "host = " + host + "\n";
@@ -181,6 +182,9 @@ std::string ConfigText(const std::string& prefix, const std::string& host,
   text += "timeout_seconds = 2\n";
   text += "max_request_body_bytes = 1048576\n";
   text += "max_response_bytes = " + max_response + "\n";
+  if (streaming) {
+    text += "streaming = true\n";
+  }
   return text;
 }
 
@@ -268,6 +272,59 @@ Task<bool> CheckUpstreamStream(std::string first, std::string second) {
   co_return finished && body == "one\ntwo\n";
 }
 
+/**
+ * @brief Streams one proxied response and checks framing and first-chunk timing.
+ * @param first First upstream response bytes.
+ * @param second Later upstream response bytes.
+ * @param version Downstream request version.
+ * @param expect_content_length Whether downstream must use Content-Length.
+ * @param expect_chunked Whether downstream must use chunked coding.
+ * @param expect_close Whether downstream must close after the body.
+ * @return A task yielding true when the expectations hold.
+ */
+Task<bool> CheckProxyStream(std::string first, std::string second,
+                            std::string version,
+                            bool expect_content_length, bool expect_chunked,
+                            bool expect_close) {
+  UpstreamServer server;
+  bool finished = false;
+  EventLoop::current()->spawn(
+      ServeScripted(&server, std::move(first), std::move(second), &finished));
+  auto result = co_await Dispatch(
+      ConfigText("/", "", server.url(), "1048576", true),
+      "GET /stream " + version + "\r\nHost: local\r\n\r\n");
+  if (!result.has_value() || result->stream == nullptr || finished) {
+    co_return false;
+  }
+  if ((result->headers.find("Content-Length: 8") != std::string::npos) !=
+          expect_content_length ||
+      (result->headers.find("Transfer-Encoding: chunked") != std::string::npos) !=
+          expect_chunked ||
+      result->force_close != expect_close) {
+    co_return false;
+  }
+  auto first_chunk = co_await result->stream->next();
+  if (!first_chunk.has_value() ||
+      std::string(first_chunk.value().data.begin(),
+                  first_chunk.value().data.end()) != "one\n" ||
+      finished) {
+    co_return false;
+  }
+  co_await sleep(std::chrono::milliseconds(250));
+  std::string body = "one\n";
+  for (;;) {
+    auto chunk = co_await result->stream->next();
+    if (!chunk.has_value()) {
+      co_return false;
+    }
+    body.append(chunk.value().data.begin(), chunk.value().data.end());
+    if (chunk.value().end) {
+      break;
+    }
+  }
+  co_return finished && body == "one\ntwo\n";
+}
+
 }  // namespace
 
 /** @brief Validates required fields, URL shape, host, prefix, and limits. */
@@ -280,7 +337,8 @@ TEST(ReverseProxy, ConfigValidation) {
   EXPECT_NO_THROW(ronfire::RouteConfig::parse(
       "[plugin.reverse_proxy.api]\nprefix = /\nhost = Example.COM\n"
       "url = https://example.com/base?origin=1\ntimeout_seconds = 1\n"
-      "max_request_body_bytes = 1\nmax_response_bytes = 1\n"));
+      "max_request_body_bytes = 1\nmax_response_bytes = 1\n"
+      "streaming = true\n"));
   const auto bad = [](const std::string& text) {
     try {
       ronfire::RouteConfig::parse(text);
@@ -807,4 +865,26 @@ TEST(ReverseProxy, StreamsContentLengthUpstreamFirstChunk) {
 TEST(ReverseProxy, StreamsCloseDelimitedUpstreamFirstChunk) {
   EXPECT_TRUE(block_on(CheckUpstreamStream(
       "HTTP/1.0 200 OK\r\n\r\none\n", "two\n")));
+}
+
+/** @brief Streams chunked SSE bytes through the plugin before completion. */
+TEST(ReverseProxy, StreamsChunkedProxyFirstChunk) {
+  EXPECT_TRUE(block_on(CheckProxyStream(
+      "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+      "Transfer-Encoding: chunked\r\n\r\n4\r\none\n\r\n",
+      "4\r\ntwo\n\r\n0\r\n\r\n", "HTTP/1.1", false, true, false)));
+}
+
+/** @brief Preserves a known upstream length in streaming mode. */
+TEST(ReverseProxy, StreamsContentLengthProxyFirstChunk) {
+  EXPECT_TRUE(block_on(CheckProxyStream(
+      "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\none\n", "two\n",
+      "HTTP/1.1", true, false, false)));
+}
+
+/** @brief Uses close-delimited downstream framing for an HTTP/1.0 client. */
+TEST(ReverseProxy, StreamsCloseDelimitedToHttp10) {
+  EXPECT_TRUE(block_on(CheckProxyStream(
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\none\n\r\n",
+      "4\r\ntwo\n\r\n0\r\n\r\n", "HTTP/1.0", false, false, true)));
 }
