@@ -50,7 +50,7 @@ struct HttpRequest {
   std::string url;    ///< Absolute lowercase-HTTPS URL.
   std::vector<std::pair<std::string, std::string>> headers; ///< Request headers.
   std::string body; ///< Buffered request body.
-  std::size_t max_response_bytes = 0; ///< Maximum buffered response body.
+  std::size_t max_response_bytes = 0; ///< Maximum body bytes; zero allows none.
   runtime::TimePoint deadline; ///< Absolute expiry on the runtime clock.
 };
 
