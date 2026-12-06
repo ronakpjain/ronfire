@@ -18,6 +18,7 @@ find_package(OpenSSL REQUIRED COMPONENTS SSL Crypto)
 
 add_library(ronfire_lib STATIC
   src/cli.cpp
+  src/handler.cpp
   src/hpack.cpp
   src/http.cpp
   src/plugins.cpp

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "cli.h"
+#include "handler.h"
 #include "http.h"
 #include "plugins.h"
 #include "static_files.h"
@@ -50,40 +51,6 @@ runtime::Task<void> SendSimple(int fd, SSL* ssl, const std::string& status,
                      "\r\nContent-Type: text/html\r\n\r\n";
   response.body.assign(body.begin(), body.end());
   co_await send_response(fd, ssl, response, nullptr);
-}
-
-/**
- * @brief Dispatches GET and HEAD to a plugin or the static document tree.
- * @param request Parsed request; other methods get a 405 response.
- * @param routes Exact routes that take precedence over static files.
- * @param document_root Root for static file lookup.
- * @param cache Body cache shared by plugin handlers.
- * @return A task yielding the finalized response before adding the
- *         Connection header.
- */
-runtime::Task<HttpResponse> HandleRequest(const HttpRequest& request,
-                                          RouteConfig& routes,
-                                          const DocumentRoot& document_root,
-                                          TtlCache& cache) {
-  if (request.method != "GET" && request.method != "HEAD") {
-    HttpResponse response;
-    response.status = "HTTP/1.1 405 Method Not Allowed\r\n";
-    response.headers = "Allow: GET, HEAD\r\nContent-Length: 0\r\n\r\n";
-    co_return response;
-  }
-  if (auto plugin = co_await dispatch_request(routes, request, cache)) {
-    co_return std::move(*plugin);
-  }
-  if (auto full_path = document_root.resolve(request.path)) {
-    co_return finalize_response(generate_response(*full_path), request);
-  }
-  const std::string body = "<h1>404 Not Found</h1>";
-  HttpResponse response;
-  response.status = "HTTP/1.1 404 Not Found\r\n";
-  response.headers = "Content-Length: " + std::to_string(body.size()) +
-                     "\r\nContent-Type: text/html\r\n\r\n";
-  response.body.assign(body.begin(), body.end());
-  co_return finalize_response(std::move(response), request);
 }
 
 /**
@@ -137,7 +104,7 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
     const HttpRequest& parsed = *request.value();
     const bool keep_alive = parsed.keep_alive();
     HttpResponse response =
-        co_await HandleRequest(parsed, routes, document_root, cache);
+        co_await handle_request(parsed, routes, document_root, cache);
     PrependConnection(response, keep_alive);
     co_await send_response(fd, ssl, response, &logger);
     if (!keep_alive) {
