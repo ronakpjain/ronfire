@@ -24,6 +24,8 @@ add_library(ronfire_lib STATIC
   src/http2.cpp
   src/plugins.cpp
   src/plugins/proxy.cpp
+  src/plugins/reverse_proxy.cpp
+  src/plugins/upstream.cpp
   src/runtime/loop.cpp
   src/runtime/io.cpp
   src/server.cpp
@@ -52,6 +54,7 @@ if(BUILD_TESTING)
       tests/test_transport.cpp
       tests/test_plugins.cpp
       tests/test_proxy.cpp
+      tests/test_reverse_proxy.cpp
       tests/test_util.h)
     target_link_libraries(ronfire_tests PRIVATE ronfire_lib GTest::gtest_main)
     include(GoogleTest)

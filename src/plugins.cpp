@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "plugins/proxy.h"
+#include "plugins/reverse_proxy.h"
 
 namespace ronfire {
 namespace {
@@ -179,6 +180,8 @@ std::optional<std::shared_ptr<PluginFactory>> PluginRegistry::factory(
 PluginRegistry PluginRegistry::with_builtins() {
   PluginRegistry registry;
   registry.register_plugin("proxy", std::make_shared<proxy::ProxyFactory>());
+  registry.register_plugin(
+      "reverse_proxy", std::make_shared<reverse_proxy::ReverseProxyFactory>());
   return registry;
 }
 
