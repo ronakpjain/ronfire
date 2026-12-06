@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 
+#include "auth.h"
 #include "plugins.h"
 
 namespace ronfire::reverse_proxy {
@@ -22,6 +23,7 @@ struct ReverseProxyConfig {
   std::uint64_t timeout_seconds = 0; ///< Positive readiness budget for one request.
   std::size_t max_request_body_bytes = 0; ///< Maximum buffered request body.
   std::size_t max_response_bytes = 0; ///< Maximum buffered upstream body.
+  std::optional<auth::BasicConfig> auth; ///< Optional HTTP Basic protection.
 };
 
 /**

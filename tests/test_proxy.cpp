@@ -138,6 +138,47 @@ TEST(Proxy, FactoryValidation) {
                   "timeout_seconds=1\nmax_bytes=10\n"));
 }
 
+/** @brief Requires configured credentials before cache use or an upstream fetch. */
+TEST(Proxy, BasicAuthProtectsRoute) {
+  UpstreamServer server;
+  const std::string url =
+      "http://127.0.0.1:" + std::to_string(server.port) + "/item";
+  const std::string contents =
+      "[plugin.proxy.one]\nroute = /api/item\nurl = " + url +
+      "\ncontent_type = text/plain\ncache_seconds = 60\n"
+      "timeout_seconds = 5\nmax_bytes = 1024\n"
+      "auth_sha256 = "
+      "bf2ce2b5e0808510985713125d440d62d32d6f4ad2a46b929ecb7149cef8b915\n";
+  const std::string authorization =
+      "Authorization: Basic "
+      "b3BlcmF0b3I6MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJj"
+      "ZGVmMDEyMzQ1Njc4OWFiY2RlZg==";
+
+  auto scenario = [&]() -> Task<std::pair<std::string, std::string>> {
+    EventLoop::current()->spawn(ServeMany(
+        server.listener,
+        {"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"},
+        &server.accepted));
+    auto routes = ronfire::RouteConfig::parse(contents);
+    ronfire::TtlCache cache;
+    auto denied = co_await ronfire::dispatch_request(
+        routes, parse_http_request("GET /api/item HTTP/1.1\r\n\r\n").value(),
+        cache);
+    auto allowed = co_await ronfire::dispatch_request(
+        routes,
+        parse_http_request("GET /api/item HTTP/1.1\r\n" + authorization +
+                           "\r\n\r\n")
+            .value(),
+        cache);
+    co_return std::make_pair(denied->status, allowed->status);
+  };
+
+  const auto result = block_on(scenario());
+  EXPECT_EQ(result.first, "HTTP/1.1 401 Unauthorized\r\n");
+  EXPECT_EQ(result.second, "HTTP/1.1 200 OK\r\n");
+  EXPECT_EQ(server.accepted.load(), 1);
+}
+
 /** @brief Checks the first fetch, a fresh cache hit, and 502 for an uncached 404. */
 TEST(Proxy, LoopbackFetchCacheAndErrors) {
   UpstreamServer server;

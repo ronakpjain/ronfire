@@ -6,9 +6,20 @@
 #include <atomic>
 #include <netinet/in.h>
 
+#include "handler.h"
+
 using namespace testutil;
 
 namespace {
+
+/// SHA-256 of the test-only decoded credentials below.
+constexpr const char* kAuthVerifier =
+    "bf2ce2b5e0808510985713125d440d62d32d6f4ad2a46b929ecb7149cef8b915";
+/// Base64 Authorization value for @c operator:<generated test token>.
+constexpr const char* kAuthValue =
+    "Basic "
+    "b3BlcmF0b3I6MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJj"
+    "ZGVmMDEyMzQ1Njc4OWFiY2RlZg==";
 
 /** @brief Owns an ephemeral loopback TCP listener for canned-response tests. */
 struct UpstreamServer {
@@ -227,6 +238,211 @@ TEST(ReverseProxy, ConfigValidation) {
   EXPECT_TRUE(bad("[plugin.reverse_proxy.api]\nprefix = /api\n"
                   "url = http://127.0.0.1/\ntimeout_seconds = 0\n"
                   "max_request_body_bytes = 1\nmax_response_bytes = 1\n"));
+}
+
+/** @brief Validates auth verifier, realm, and opt-in field combinations. */
+TEST(ReverseProxy, BasicAuthConfigValidation) {
+  const std::string base = ConfigText("/", "", "http://127.0.0.1:9");
+  EXPECT_NO_THROW(ronfire::RouteConfig::parse(
+      base + "auth_sha256 = " + kAuthVerifier + "\nauth_realm = Private API\n"));
+  EXPECT_NO_THROW(ronfire::RouteConfig::parse(base));
+
+  const auto bad = [&base](const std::string& extra) {
+    try {
+      ronfire::RouteConfig::parse(base + extra);
+      return false;
+    } catch (const ronfire::ConfigError&) {
+      return true;
+    }
+  };
+  EXPECT_TRUE(bad("auth_realm = Private API\n"));
+  EXPECT_TRUE(bad("auth_sha256 =\n"));
+  EXPECT_TRUE(bad("auth_sha256 = " + std::string(63, 'a') + "\n"));
+  EXPECT_TRUE(bad("auth_sha256 = " + std::string(64, 'g') + "\n"));
+  EXPECT_TRUE(bad("auth_sha256 = " + std::string(kAuthVerifier) +
+                  "\nauth_realm = quote\"here\n"));
+  EXPECT_TRUE(bad("auth_sha256 = " + std::string(kAuthVerifier) +
+                  "\nauth_realm = back\\slash\n"));
+}
+
+/** @brief Rejects missing or malformed credentials without opening upstream. */
+TEST(ReverseProxy, BasicAuthRejectsBeforeUpstream) {
+  const std::vector<std::string> requests = {
+      "GET /private HTTP/1.1\r\nHost: local\r\n\r\n",
+      "GET /private HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer token\r\n\r\n",
+      "GET /private HTTP/1.1\r\nHost: local\r\nAuthorization: Basic !!!!\r\n\r\n",
+      "GET /private HTTP/1.1\r\nHost: local\r\nAuthorization: Basic d3Jvbmc6dG9rZW4=\r\n\r\n",
+      "GET /private HTTP/1.1\r\nHost: local\r\nAuthorization: Basic abc\r\n"
+      "Authorization: Basic def\r\n\r\n"};
+  for (const auto& request : requests) {
+    UpstreamServer server;
+    std::string captured;
+    const std::string config =
+        ConfigText("/", "", server.url()) + "auth_sha256 = " + kAuthVerifier +
+        "\nauth_realm = Private API\n";
+    auto scenario = [&]() -> Task<std::optional<ronfire::HttpResponse>> {
+      EventLoop::current()->spawn(ServeOnce(
+          &server, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", &captured));
+      co_return co_await Dispatch(config, request);
+    };
+    const auto response = block_on(scenario());
+    ASSERT_TRUE(response.has_value()) << request;
+    EXPECT_EQ(response->status, "HTTP/1.1 401 Unauthorized\r\n") << request;
+    EXPECT_NE(response->headers.find(
+                  "WWW-Authenticate: Basic realm=\"Private API\", "
+                  "charset=\"UTF-8\"\r\n"),
+              std::string::npos)
+        << request;
+    EXPECT_EQ(std::string(response->body.begin(), response->body.end()),
+              "Unauthorized\n")
+        << request;
+    EXPECT_EQ(response->headers.find("operator"), std::string::npos);
+    EXPECT_EQ(response->headers.find("0123456789abcdef"), std::string::npos);
+    EXPECT_EQ(server.accepted.load(), 0) << request;
+    EXPECT_TRUE(captured.empty()) << request;
+  }
+
+  // HEAD receives the challenge headers without a body.
+  UpstreamServer server;
+  std::string captured;
+  const std::string config =
+      ConfigText("/", "", server.url()) + "auth_sha256 = " + kAuthVerifier +
+      "\n";
+  auto head_scenario = [&]() -> Task<std::optional<ronfire::HttpResponse>> {
+    EventLoop::current()->spawn(ServeOnce(
+        &server, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", &captured));
+    co_return co_await Dispatch(
+        config, "HEAD /private HTTP/1.1\r\nHost: local\r\n\r\n");
+  };
+  const auto head = block_on(head_scenario());
+  ASSERT_TRUE(head.has_value());
+  EXPECT_EQ(head->status, "HTTP/1.1 401 Unauthorized\r\n");
+  EXPECT_TRUE(head->body.empty());
+  EXPECT_NE(head->headers.find("Content-Length: 13\r\n"), std::string::npos);
+  EXPECT_EQ(server.accepted.load(), 0);
+}
+
+/** @brief Accepts valid credentials, then consumes them before forwarding. */
+TEST(ReverseProxy, BasicAuthAcceptsAndStripsAuthorization) {
+  UpstreamServer server;
+  std::string captured;
+  const std::string config =
+      ConfigText("/", "", server.url()) + "auth_sha256 = " + kAuthVerifier +
+      "\nauth_realm = Private API\n";
+  auto scenario = [&]() -> Task<std::string> {
+    EventLoop::current()->spawn(ServeOnce(
+        &server, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", &captured));
+    const std::string request = "GET /private HTTP/1.1\r\nHost: local\r\n" +
+                                std::string("Authorization: ") + kAuthValue +
+                                "\r\nX-Keep: yes\r\n\r\n";
+    auto result = co_await Dispatch(config, request);
+    if (!result.has_value()) {
+      co_return std::string();
+    }
+    co_return result->status + result->headers +
+              std::string(result->body.begin(), result->body.end());
+  };
+  const std::string result = block_on(scenario());
+  EXPECT_NE(result.find("HTTP/1.1 200 OK"), std::string::npos);
+  EXPECT_NE(result.find("ok"), std::string::npos);
+  EXPECT_NE(captured.find("X-Keep: yes"), std::string::npos);
+  EXPECT_EQ(captured.find("Authorization"), std::string::npos);
+  EXPECT_EQ(captured.find("operator"), std::string::npos);
+  EXPECT_EQ(captured.find("0123456789abcdef"), std::string::npos);
+  EXPECT_EQ(server.accepted.load(), 1);
+}
+
+/** @brief Leaves unprotected routes' existing Authorization forwarding intact. */
+TEST(ReverseProxy, UnprotectedRoutePreservesAuthorization) {
+  UpstreamServer server;
+  std::string captured;
+  auto scenario = [&]() -> Task<bool> {
+    EventLoop::current()->spawn(ServeOnce(
+        &server, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", &captured));
+    auto result = co_await Dispatch(
+        ConfigText("/", "", server.url()),
+        "GET /open HTTP/1.1\r\nHost: local\r\n"
+        "Authorization: Basic b3Blbjp0b2tlbg==\r\n\r\n");
+    co_return result.has_value();
+  };
+  EXPECT_TRUE(block_on(scenario()));
+  EXPECT_NE(captured.find("Authorization: Basic b3Blbjp0b2tlbg==\r\n"),
+            std::string::npos);
+  EXPECT_EQ(server.accepted.load(), 1);
+}
+
+/**
+ * @brief Exercises a real HTTP/1.1 parse followed by the shared handler.
+ *
+ * The same dispatch path serves HTTP/2, so a denial here also proves the
+ * credential check precedes any route's upstream work for both front ends.
+ */
+TEST(ReverseProxy, BasicAuthHttp1SharedHandler) {
+  UpstreamServer server;
+  std::string captured;
+  const std::string config =
+      ConfigText("/", "", server.url()) + "auth_sha256 = " + kAuthVerifier +
+      "\n";
+  auto root = ronfire::DocumentRoot::make(".", std::nullopt);
+  ASSERT_TRUE(root.has_value()) << root.error();
+
+  auto scenario = [&]() -> Task<std::pair<std::string, std::string>> {
+    SocketPair pair;
+    ronfire::BufferedReader reader(pair.first());
+    auto write_request = [&](const std::string& request) -> Task<bool> {
+      auto written = co_await write_all(pair.second(), request.data(),
+                                        request.size(), std::nullopt);
+      co_return written.has_value();
+    };
+    auto read_request =
+        [&]() -> Task<std::optional<ronfire::HttpRequest>> {
+      auto parsed = co_await reader.read_next(
+          std::nullopt, ronfire::RequestBodyPolicy::Allow);
+      if (!parsed.has_value() || !parsed.value().has_value()) {
+        co_return std::nullopt;
+      }
+      co_return std::move(*parsed.value());
+    };
+
+    auto routes = ronfire::RouteConfig::parse(config);
+    ronfire::TtlCache cache;
+    if (!co_await write_request(
+            "GET /private HTTP/1.1\r\nHost: local\r\n\r\n")) {
+      co_return std::make_pair(std::string(), std::string());
+    }
+    auto denied_request = co_await read_request();
+    if (!denied_request.has_value()) {
+      co_return std::make_pair(std::string(), std::string());
+    }
+    auto denied = co_await ronfire::handle_request(
+        *denied_request, routes, root.value(), cache);
+
+    EventLoop::current()->spawn(ServeOnce(
+        &server, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", &captured));
+    const std::string valid = "GET /private HTTP/1.1\r\nHost: local\r\n" +
+                              std::string("Authorization: ") + kAuthValue +
+                              "\r\n\r\n";
+    if (!co_await write_request(valid)) {
+      co_return std::make_pair(denied.status, std::string());
+    }
+    auto allowed_request = co_await read_request();
+    if (!allowed_request.has_value()) {
+      co_return std::make_pair(denied.status, std::string());
+    }
+    auto allowed = co_await ronfire::handle_request(
+        *allowed_request, routes, root.value(), cache);
+    co_return std::make_pair(
+        denied.status + std::string(denied.body.begin(), denied.body.end()),
+        allowed.status + std::string(allowed.body.begin(), allowed.body.end()));
+  };
+
+  const auto result = block_on(scenario());
+  EXPECT_NE(result.first.find("HTTP/1.1 401 Unauthorized"), std::string::npos);
+  EXPECT_NE(result.first.find("Unauthorized"), std::string::npos);
+  EXPECT_NE(result.second.find("HTTP/1.1 200 OK"), std::string::npos);
+  EXPECT_NE(result.second.find("ok"), std::string::npos);
+  EXPECT_EQ(captured.find("Authorization"), std::string::npos);
+  EXPECT_EQ(server.accepted.load(), 1);
 }
 
 /** @brief Preserves path/query, forwards bounded bodies, and filters headers. */

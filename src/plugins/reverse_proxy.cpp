@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "auth.h"
 #include "plugins/upstream.h"
 #include "runtime/loop.h"
 
@@ -338,12 +339,14 @@ upstream::Request BuildUpstreamRequest(const ReverseProxyConfig& config,
   upstream::Request out;
   out.method = request.method;
   out.target = std::move(target);
+  const bool consumes_authorization = config.auth.has_value();
   for (const auto& [name, value] : request.headers) {
     const std::string lower = ToLower(name);
     if (IsHopByHop(lower) || nominated.contains(lower) ||
         IsForwardingMetadata(lower) || lower == "host" ||
         lower == "content-length" || lower == "transfer-encoding" ||
-        lower == "expect") {
+        lower == "expect" ||
+        (consumes_authorization && lower == "authorization")) {
       continue;
     }
     out.headers.emplace_back(name, value);
@@ -431,6 +434,10 @@ class ReverseProxyHandler final : public PluginHandler {
   runtime::Task<HttpResponse> dispatch(const PluginRequest& request,
                                        TtlCache& /*cache*/) override {
     const bool head = ToLower(request.method) == "head";
+    if (config_.auth.has_value() &&
+        !auth::VerifyRequest(request.headers, *config_.auth)) {
+      co_return auth::ChallengeResponse(*config_.auth, head);
+    }
     if (!IsSafeTarget(request.target)) {
       co_return ErrorResponse("HTTP/1.1 400 Bad Request\r\n",
                               "invalid request target", head);
@@ -468,7 +475,7 @@ std::shared_ptr<PluginHandler> ReverseProxyFactory::build(
     const std::map<std::string, std::string>& fields) {
   static const std::set<std::string> kAllowed = {
       "prefix", "host", "url", "timeout_seconds", "max_request_body_bytes",
-      "max_response_bytes"};
+      "max_response_bytes", "auth_sha256", "auth_realm"};
   for (const auto& [field, value] : fields) {
     (void)value;
     if (!kAllowed.contains(field)) {
@@ -513,6 +520,7 @@ std::shared_ptr<PluginHandler> ReverseProxyFactory::build(
   }
   config.max_request_body_bytes = static_cast<std::size_t>(body_limit);
   config.max_response_bytes = static_cast<std::size_t>(response_limit);
+  config.auth = auth::ParseBasicAuthFields(fields, "reverse_proxy");
   return std::make_shared<ReverseProxyHandler>(std::move(config),
                                                std::move(*origin));
 }

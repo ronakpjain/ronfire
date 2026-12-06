@@ -1,7 +1,8 @@
 # Compiled-in plugins
 
 ronfire loads plugin instances from an INI-style config file at startup.
-Plugins are compiled into the server; `proxy` is the built-in plugin. Use
+Plugins are compiled into the server; `proxy` and `reverse_proxy` are the
+built-in plugins. Use
 `[plugin.NAME.INSTANCE]` for each instance and `key = value` for its fields.
 Blank lines and whole-line comments starting with `#` or `;` are allowed.
 Names and keys can contain ASCII letters, digits, underscores, and hyphens.
@@ -42,6 +43,8 @@ curl --unix-socket /tmp/ronfire.sock http://localhost/example
 | `max_bytes` | Yes | Positive maximum number of bytes accepted in the upstream body. |
 | `content_disposition` | No | Optional `Content-Disposition`, such as `attachment; filename=example.html`. |
 | `redirect_hosts` | No | Comma-separated list of allowed redirect hosts. Omit it to allow only the original upstream host. When supplied, the list replaces that default. |
+| `auth_sha256` | No | Enables HTTP Basic authentication with a 64-digit SHA-256 verifier. See [protect a route](#protect-a-route-with-http-basic-authentication). |
+| `auth_realm` | No | Optional challenge realm, up to 128 printable ASCII characters without quotes or backslashes. Requires `auth_sha256`; defaults to `restricted`. |
 
 The plugin issues an upstream `GET` for either a local `GET` or `HEAD`. The
 client's path, query, and headers aren't forwarded. ronfire builds the local
@@ -116,6 +119,8 @@ max_response_bytes = 10485760
 | `timeout_seconds` | Yes | Positive readiness budget for one upstream request. DNS resolution is synchronous. |
 | `max_request_body_bytes` | Yes | Positive maximum decoded request body size. |
 | `max_response_bytes` | Yes | Positive maximum decoded upstream response body size. |
+| `auth_sha256` | No | Enables HTTP Basic authentication with a 64-digit SHA-256 verifier. See [protect a route](#protect-a-route-with-http-basic-authentication). |
+| `auth_realm` | No | Optional challenge realm, up to 128 printable ASCII characters without quotes or backslashes. Requires `auth_sha256`; defaults to `restricted`. |
 
 Route selection is deterministic:
 
@@ -178,15 +183,87 @@ Upstream `101 Switching Protocols` is rejected with `502`.
 HTTPS upstreams verify both the certificate chain and peer hostname against
 OpenSSL's default trust store. There is no option to disable verification.
 
+### Protect a route with HTTP Basic authentication
+
+Both `proxy` and `reverse_proxy` accept the optional `auth_sha256` field.
+Presence of the field makes that route require HTTP Basic credentials before
+it reads a cached body or contacts an upstream. Omitting it preserves the
+route's previous behavior, including forwarding `Authorization` on
+`reverse_proxy` routes.
+
+The verifier is SHA-256 over the exact decoded `username:password` bytes.
+Each verified request performs one SHA-256 digest and a constant-time
+comparison; no slow key-derivation work runs on the event loop. This fast
+check is safe only because the password must be a generated high-entropy
+token, not a human-chosen or reused password. Use a fresh 32-byte token (256
+bits of entropy, rendered as 64 hexadecimal characters below) for each
+route. Generate the token and its verifier without writing the token to shell
+history:
+
+```sh
+token=$(openssl rand -hex 32)
+printf '%s' "operator:$token" | openssl dgst -sha256 -r
+```
+
+Configure the resulting 64 hexadecimal digits and an optional realm:
+
+```ini
+[plugin.reverse_proxy.api]
+host = api.example.test
+prefix = /api
+url = https://backend.example.test
+timeout_seconds = 10
+max_request_body_bytes = 1048576
+max_response_bytes = 10485760
+auth_realm = Private API
+# Replace with the 64-digit output of the command above.
+auth_sha256 = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+```
+
+The token is the password half of the Basic credentials. Supply it through a
+secret store or an environment-specific client configuration, for example:
+
+```sh
+curl --user "operator:$token" https://example.test/api/items
+```
+
+A request must carry exactly one `Authorization` field using the `Basic`
+scheme. A missing, repeated, malformed, or non-matching field receives
+`401 Unauthorized` with:
+
+```http
+WWW-Authenticate: Basic realm="Private API", charset="UTF-8"
+Cache-Control: no-store
+```
+
+The upstream is not called for a denied request. On an authenticated
+`reverse_proxy` request, the consumed `Authorization` field is removed before
+forwarding; other end-to-end headers are unchanged. On an unprotected
+`reverse_proxy` route, `Authorization` continues to be forwarded as before.
+The `proxy` plugin never forwarded client headers, and authentication remains
+purely a local gate there.
+
+Do not use this mode for low-entropy or reused passwords: there is no
+salted password-hash work factor. If human passwords are required, keep
+authentication in a dedicated ingress component that performs a slow password
+KDF, or move users to high-entropy tokens.
+
+HTTP Basic transmits credentials in a reversible encoding. Configure
+authentication only on a TLS listener, behind a TLS-terminating reverse proxy
+that preserves the field, or on a trusted Unix socket. Plain HTTP from an
+untrusted network exposes both the username and token. This is per-route
+protection, not a replacement for transport security or network access
+controls.
+
 Limitations:
 
 - Requests and responses are fully buffered; there is no streaming.
 - There is no automatic retry, connection reuse, caching, compression
   handling, or redirect following.
 - HTTP/1.1 is used to the upstream; HTTP/2 upstreams are not supported.
-- HTTP Basic authentication, path rewriting, and WebSocket proxying are not
-  part of this plugin. Do not expose an admin backend that relied on a front
-  proxy's authentication until replacement authentication is configured.
+- Path rewriting and WebSocket proxying are not part of this plugin.
+  Per-route Basic authentication is opt-in via `auth_sha256`; configure it
+  before exposing a backend that previously relied on ingress authentication.
 - DNS resolution is synchronous on the event-loop thread.
 
 ## Add a compiled-in plugin

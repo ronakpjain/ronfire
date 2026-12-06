@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "auth.h"
 #include "plugins.h"
 #include "runtime/io.h"
 #include "runtime/task.h"
@@ -27,6 +28,7 @@ struct ProxyConfig {
   std::uint64_t cache_seconds = 0;         ///< Fresh body lifetime; zero disables caching.
   std::uint64_t timeout_seconds = 0;       ///< Readiness deadline budget shared across hops.
   std::size_t max_bytes = 0;               ///< Maximum bytes in a successful upstream body.
+  std::optional<auth::BasicConfig> auth;   ///< Optional HTTP Basic protection.
 };
 
 /**

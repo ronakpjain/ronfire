@@ -883,8 +883,13 @@ class ProxyPlugin final : public PluginHandler {
 
   std::string route() const override { return config_.route; }
 
-  runtime::Task<HttpResponse> dispatch(const PluginRequest& /*request*/,
+  runtime::Task<HttpResponse> dispatch(const PluginRequest& request,
                                        TtlCache& cache) override {
+    if (config_.auth.has_value() &&
+        !auth::VerifyRequest(request.headers, *config_.auth)) {
+      co_return auth::ChallengeResponse(*config_.auth,
+                                        ToLower(request.method) == "head");
+    }
     if (config_.cache_seconds > 0) {
       if (auto fresh = cache.fresh(config_.route)) {
         co_return ProxyResponse(config_, *fresh);
@@ -1025,7 +1030,8 @@ std::shared_ptr<PluginHandler> ProxyFactory::build(
   static const std::set<std::string> kAllowed = {
       "route",          "url",                "content_type",
       "content_disposition", "redirect_hosts", "cache_seconds",
-      "timeout_seconds", "max_bytes"};
+      "timeout_seconds", "max_bytes",         "auth_sha256",
+      "auth_realm"};
   for (const auto& [field, value] : fields) {
     (void)value;
     if (!kAllowed.contains(field)) {
@@ -1079,6 +1085,7 @@ std::shared_ptr<PluginHandler> ProxyFactory::build(
     throw ConfigError("max_bytes is too large");
   }
   config.max_bytes = static_cast<std::size_t>(max_bytes);
+  config.auth = auth::ParseBasicAuthFields(fields, "proxy");
   return std::make_shared<ProxyPlugin>(std::move(config));
 }
 

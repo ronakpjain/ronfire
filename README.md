@@ -28,8 +28,8 @@ Caddy in front.
   HTTP/1.0 and HTTP/1.1 fallback, `GET` and `HEAD`, persistent connections,
   and single byte-range responses.
 - **Upstream routes:** a cached fixed-destination plugin and a host/path
-  reverse proxy for ordinary HTTP methods, with bounded bodies and HTTPS
-  upstream verification.
+  reverse proxy for ordinary HTTP methods, with bounded bodies, HTTPS
+  upstream verification, and opt-in per-route HTTP Basic authentication.
 
 ## Quick start
 
@@ -230,8 +230,10 @@ fixed origin selected by an optional exact `host` and a path `prefix`.
 It preserves the client's method, path, query, headers, and bounded body,
 then returns the upstream status, headers, and body without redirects or
 caching. HTTPS upstreams verify both the certificate chain and hostname.
-See the
-[reverse proxy guide](docs/plugins.md#configure-the-reverse-proxy).
+Both upstream plugins support opt-in per-route HTTP Basic authentication with
+high-entropy tokens. See the
+[reverse proxy guide](docs/plugins.md#configure-the-reverse-proxy) and the
+[authentication guide](docs/plugins.md#protect-a-route-with-http-basic-authentication).
 
 ### HTTP limits
 
