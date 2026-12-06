@@ -12,7 +12,7 @@ namespace ronfire::acme {
 namespace {
 
 /**
- * @param prefix Stable HTTP status line including CRLF.
+ * @param status HTTP status line including CRLF.
  * @param headers Complete header block including the terminating blank line.
  * @return A bodiless response with no Location.
  */

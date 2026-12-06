@@ -50,7 +50,7 @@ struct ChallengeTarget {
  * The target must be exactly
  * @c /.well-known/acme-challenge/NAME, with no query string, trailing
  * slash, or additional path segment. Tokens are canonical unpadded base64url
- * text no longer than #kMaxChallengeTokenLength.
+ * text no longer than @c kMaxChallengeTokenLength.
  *
  * @param target Original request target, including any query string.
  * @return Prefix classification and the validated token when one is present.
@@ -61,7 +61,7 @@ ChallengeTarget parse_challenge_target(std::string_view target);
  * @brief Reports whether text is a usable opaque HTTP-01 token.
  *
  * The token must be nonempty canonical unpadded base64url text no longer than
- * #kMaxChallengeTokenLength. The existing ACME base64url decoder performs the
+ * @c kMaxChallengeTokenLength. The existing ACME base64url decoder performs the
  * alphabet, length, and canonical-trailing-bit checks.
  *
  * @param token Borrowed candidate token.
@@ -75,8 +75,8 @@ bool is_valid_challenge_token(std::string_view token);
  *
  * Key authorization is exactly @c token @c '.' @c thumbprint. The thumbprint
  * must be an unpadded base64url encoding with a length of
- * #kThumbprintLength bytes of a 32-byte SHA-256 digest. The total length is
- * bounded by #kMaxKeyAuthorizationLength.
+ * @c kThumbprintLength bytes of a 32-byte SHA-256 digest. The total length is
+ * bounded by @c kMaxKeyAuthorizationLength.
  *
  * @param token Borrowed token the key authorization must begin with.
  * @param key_authorization Borrowed complete key-authorization text.
