@@ -110,13 +110,13 @@ struct Order {
  * @brief Minimal RFC 8555 client over an injected asynchronous transport.
  *
  * The client owns no sockets and performs no DNS, TLS, redirects, persistence,
- * or scheduling. Callers supply an @ref HttpTransport implementation and a
- * borrowed @ref Http01Publisher. Every endpoint returned by the directory or
+ * or scheduling. Callers supply an @c HttpTransport implementation and a
+ * borrowed @c Http01Publisher. Every endpoint returned by the directory or
  * by a resource response must be absolute HTTPS on the directory's origin.
  *
  * Replay-Nonce values are single-use. Each POST consumes the current nonce and
  * adopts the next one from the response. A @c badNonce problem is retried at
- * most @ref ClientOptions::max_bad_nonce_retries times before the operation
+ * most @c ClientOptions::max_bad_nonce_retries times before the operation
  * fails. POST-as-GET is used for resources that RFC 8555 does not define as
  * top-level POST operations; directory and certificate retrieval use GET, and
  * newNonce uses HEAD.

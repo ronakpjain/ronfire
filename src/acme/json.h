@@ -45,6 +45,7 @@ class JsonValue {
     Object   ///< Ordered unique member names and values.
   };
 
+  /** @brief Creates a JSON null value. */
   JsonValue() = default;
 
   /** @return The stored value category. */
@@ -109,8 +110,8 @@ class JsonValue {
  * @brief Parses exactly one JSON value from @p text.
  *
  * Leading and trailing JSON whitespace is accepted, but any other trailing
- * content is rejected. Input larger than @ref JsonLimits::max_bytes, nesting
- * deeper than @ref JsonLimits::max_depth, too many values, duplicate object
+ * content is rejected. Input larger than @c JsonLimits::max_bytes, nesting
+ * deeper than @c JsonLimits::max_depth, too many values, duplicate object
  * keys, malformed escapes, and non-canonical number grammar are rejected.
  *
  * @param text Borrowed JSON text; it may contain NUL bytes, which are invalid

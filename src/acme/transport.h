@@ -18,9 +18,9 @@ namespace ronfire::acme {
 /**
  * @brief Transport failure categories visible to the protocol client.
  *
- * Implementations should set @ref Kind::Timeout when the request deadline
- * expires and @ref Kind::TooLarge when a response exceeds
- * @ref HttpRequest::max_response_bytes.
+ * Implementations should set @c Kind::Timeout when the request deadline
+ * expires and @c Kind::TooLarge when a response exceeds
+ * @c HttpRequest::max_response_bytes.
  */
 struct TransportError {
   /** @brief Broad failure category. */
@@ -110,8 +110,8 @@ class HttpTransport {
    * @brief Performs one bounded HTTP exchange.
    *
    * The returned task must not throw for ordinary network failures; it should
-   * yield a @ref TransportError instead. Implementations must honor the
-   * request deadline and should enforce @ref HttpRequest::max_response_bytes
+   * yield a @c TransportError instead. Implementations must honor the
+   * request deadline and should enforce @c HttpRequest::max_response_bytes
    * while reading so a hostile peer cannot grow memory without bound.
    *
    * @param request Request fields whose ownership transfers to the transport.

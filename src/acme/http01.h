@@ -14,7 +14,7 @@ namespace ronfire::acme {
  * @brief Borrowed interface for publishing HTTP-01 challenge responses.
  *
  * An implementation places the key authorization at
- * @c /.well-known/acme-challenge/<token> for the CA to fetch. Publication is
+ * @c /.well-known/acme-challenge/&lt;token&gt; for the CA to fetch. Publication is
  * synchronous because the protocol client only needs a local state change
  * before the challenge POST. Implementations must not throw from publish() or
  * revoke(); network-facing integration belongs in a later layer.

@@ -368,7 +368,7 @@ std::optional<std::chrono::seconds> ParseRetryAfter(
  *
  * A Retry-After hint takes precedence over exponential backoff. The result is
  * always capped by the remaining polling deadline and by
- * @ref ClientOptions::max_poll_interval for backoff-only delays.
+ * @c ClientOptions::max_poll_interval for backoff-only delays.
  *
  * @param options Client bounds.
  * @param attempt Zero-based poll attempt after the first resource fetch.

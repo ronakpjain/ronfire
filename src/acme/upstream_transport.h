@@ -44,9 +44,9 @@ class UpstreamHttpTransport final : public HttpTransport {
    * @brief Executes one bounded ACME HTTP request.
    *
    * Only @c GET, @c HEAD, and @c POST are accepted. HTTPS is required unless
-   * @ref UpstreamTransportOptions::allow_plaintext is set. Request bodies and
+   * @c UpstreamTransportOptions::allow_plaintext is set. Request bodies and
    * response bodies are bounded by the options and
-   * @ref HttpRequest::max_response_bytes respectively.
+   * @c HttpRequest::max_response_bytes respectively.
    *
    * @param request Request whose fields are consumed by the call.
    * @return A buffered response or a mapped transport error.
@@ -55,7 +55,7 @@ class UpstreamHttpTransport final : public HttpTransport {
       HttpRequest request) override;
 
  private:
-  UpstreamTransportOptions options_;
+  UpstreamTransportOptions options_; ///< Copied request and plaintext policy.
 };
 
 }  // namespace ronfire::acme
