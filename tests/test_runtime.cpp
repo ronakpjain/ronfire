@@ -51,6 +51,37 @@ TEST(Runtime, BackpressureLargeTransfer) {
   EXPECT_EQ(block_on(scenario()), payload.size());
 }
 
+/** @brief Checks that one waiter can wake for any of several descriptors. */
+TEST(Runtime, ReadyAnyAcrossDescriptors) {
+  SocketPair active;
+  SocketPair idle;
+  auto scenario = [&]() -> Task<bool> {
+    auto written = co_await write_all(active.second(), "x", 1, std::nullopt);
+    if (!written.has_value()) co_return false;
+    ReadyAnyAwaitable wait;
+    wait.watches = {{idle.first(), POLLIN}, {active.first(), POLLIN}};
+    wait.deadline = Clock::now() + std::chrono::seconds(2);
+    const bool timed_out = co_await wait;
+    if (timed_out || wait.state->ready_fd != active.first()) {
+      co_return false;
+    }
+    char byte = '\0';
+    auto got = co_await read_once(active.first(), &byte, 1, std::nullopt);
+    co_return got.has_value() && got.value() == 1 && byte == 'x';
+  };
+  EXPECT_TRUE(block_on(scenario()));
+
+  SocketPair also_idle;
+  auto timeout = [&]() -> Task<bool> {
+    ReadyAnyAwaitable wait;
+    wait.watches = {{idle.first(), POLLIN}, {also_idle.first(), POLLIN}};
+    wait.deadline = Clock::now() + std::chrono::milliseconds(20);
+    const bool timed_out = co_await wait;
+    co_return timed_out && wait.state->ready_fd == -1;
+  };
+  EXPECT_TRUE(block_on(timeout()));
+}
+
 /** @brief Checks a descriptor wait that times out and a timer-only sleep. */
 TEST(Runtime, DeadlineAndSleep) {
   SocketPair pair;

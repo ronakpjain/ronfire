@@ -35,9 +35,20 @@ void EventLoop::spawn(Task<void> task) {
 void EventLoop::add_waiter(int fd, short events, std::coroutine_handle<> handle,
                            std::optional<TimePoint> deadline,
                            std::shared_ptr<WaiterState> state) {
+  add_waiter_any({{fd, events}}, handle, deadline, std::move(state));
+}
+
+void EventLoop::add_waiter_any(const std::vector<FdWatch>& watches,
+                               std::coroutine_handle<> handle,
+                               std::optional<TimePoint> deadline,
+                               std::shared_ptr<WaiterState> state) {
   Waiter waiter;
-  waiter.fd = fd;
-  waiter.events = events;
+  waiter.fds.reserve(watches.size());
+  waiter.events.reserve(watches.size());
+  for (const auto& watch : watches) {
+    waiter.fds.push_back(watch.fd);
+    waiter.events.push_back(watch.events);
+  }
   waiter.handle = handle;
   waiter.deadline = deadline;
   waiter.state = std::move(state);
@@ -69,8 +80,10 @@ void EventLoop::run_until(bool* done) {
     pollfds_.clear();
     pollfds_.reserve(waiters_.size());
     for (const auto& waiter : waiters_) {
-      if (waiter.fd >= 0) {
-        pollfds_.push_back(pollfd{waiter.fd, waiter.events, 0});
+      for (std::size_t i = 0; i < waiter.fds.size(); ++i) {
+        if (waiter.fds[i] >= 0) {
+          pollfds_.push_back(pollfd{waiter.fds[i], waiter.events[i], 0});
+        }
       }
     }
     const struct pollfd* fds = pollfds_.data();
@@ -104,12 +117,19 @@ void EventLoop::run_until(bool* done) {
     pending_.clear();
     std::vector<char> settle_mark(waiters_.size(), 0);
     if (ready > 0) {
-      // Index waiters by fd once, then settle each ready fd in O(1).
-      std::unordered_map<int, std::size_t> by_fd;
+      // Index descriptor/event pairs once, then settle each ready fd in O(1).
+      struct WatchIndex {
+        std::size_t waiter = 0;
+        short events = 0;
+      };
+      std::unordered_map<int, WatchIndex> by_fd;
       by_fd.reserve(waiters_.size() * 2);
       for (std::size_t i = 0; i < waiters_.size(); ++i) {
-        if (waiters_[i].fd >= 0) {
-          by_fd.emplace(waiters_[i].fd, i);
+        for (std::size_t k = 0; k < waiters_[i].fds.size(); ++k) {
+          if (waiters_[i].fds[k] >= 0) {
+            by_fd.emplace(waiters_[i].fds[k],
+                          WatchIndex{i, waiters_[i].events[k]});
+          }
         }
       }
       for (std::size_t j = 0; j < fds_size; ++j) {
@@ -118,9 +138,10 @@ void EventLoop::run_until(bool* done) {
         if (it == by_fd.end() || pfd.revents == 0) {
           continue;
         }
-        Waiter& waiter = waiters_[it->second];
-        if ((pfd.revents & (waiter.events | POLLHUP | POLLERR | POLLNVAL)) != 0) {
-          settle_mark[it->second] = 1;
+        if ((pfd.revents &
+             (it->second.events | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+          settle_mark[it->second.waiter] = 1;
+          waiters_[it->second.waiter].state->ready_fd = pfd.fd;
         }
       }
     }
