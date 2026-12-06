@@ -33,6 +33,9 @@ namespace {
  * @param keep_alive Whether another request may reuse the connection.
  */
 void PrependConnection(HttpResponse& response, bool keep_alive) {
+  if (response.force_close) {
+    keep_alive = false;
+  }
   response.headers = std::string(keep_alive ? "Connection: keep-alive\r\n"
                                             : "Connection: close\r\n") +
                      response.headers;
@@ -235,6 +238,9 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
 
     HttpResponse response =
         co_await handle_request(parsed, routes, document_root, cache);
+    if (response.force_close) {
+      keep_alive = false;
+    }
     PrependConnection(response, keep_alive);
     co_await send_response(fd, ssl, response, &logger);
     if (!keep_alive) {

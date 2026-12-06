@@ -4,10 +4,124 @@
 #include <netinet/in.h>
 
 #include <cstring>
+#include <memory>
 
 #include "test_util.h"
 
 using namespace testutil;
+
+namespace {
+
+/** @brief Sends one byte immediately, then another after a delay. */
+class DelayedProducer : public ronfire::HttpResponse::BodyProducer {
+ public:
+  /** @return The next delayed chunk. */
+  Task<ronfire::runtime::Expected<ronfire::HttpResponse::StreamChunk,
+                                  std::string>>
+  next() override {
+    if (cancelled_) {
+      co_return ronfire::runtime::Expected<
+          ronfire::HttpResponse::StreamChunk, std::string>::fail("cancelled");
+    }
+    if (step_ == 0) {
+      ++step_;
+      ronfire::HttpResponse::StreamChunk chunk;
+      chunk.data.push_back('x');
+      co_return ronfire::runtime::Expected<
+          ronfire::HttpResponse::StreamChunk, std::string>::ok(
+          std::move(chunk));
+    }
+    if (step_ == 1) {
+      ++step_;
+      co_await sleep(std::chrono::milliseconds(120));
+      ronfire::HttpResponse::StreamChunk chunk;
+      chunk.data.push_back('y');
+      chunk.end = true;
+      co_return ronfire::runtime::Expected<
+          ronfire::HttpResponse::StreamChunk, std::string>::ok(
+          std::move(chunk));
+    }
+    co_return ronfire::runtime::Expected<ronfire::HttpResponse::StreamChunk,
+                                         std::string>::fail("exhausted");
+  }
+
+  /** @brief Records cancellation. */
+  void cancel() override { cancelled_ = true; }
+
+ private:
+  int step_ = 0;        ///< Producer state.
+  bool cancelled_ = false; ///< Whether the writer cancelled the stream.
+};
+
+/**
+ * @brief Reads from one socket end until the expected text appears or timeout.
+ * @param fd Borrowed non-blocking descriptor.
+ * @param expected Text to wait for.
+ * @param timeout Absolute wait budget.
+ * @return Accumulated bytes, including any bytes past the match.
+ */
+Task<std::string> ReadUntil(int fd, const std::string& expected,
+                            std::chrono::milliseconds timeout) {
+  std::string seen;
+  const auto deadline = Clock::now() + timeout;
+  while (seen.find(expected) == std::string::npos) {
+    char buffer[512];
+    auto got = co_await read_once(fd, buffer, sizeof(buffer), deadline);
+    if (!got.has_value() || got.value() == 0) {
+      break;
+    }
+    seen.append(buffer, static_cast<std::size_t>(got.value()));
+  }
+  co_return seen;
+}
+
+/**
+ * @brief Sends one streaming response and discards its completion value.
+ * @param fd Borrowed descriptor.
+ * @param response Response kept alive by the task.
+ * @return A task completing after the send attempt.
+ */
+Task<void> SendStreaming(int fd, std::shared_ptr<ronfire::HttpResponse> response) {
+  co_await ronfire::send_response(fd, *response, nullptr);
+}
+
+/**
+ * @brief Verifies one streaming framing mode sends headers and the first chunk
+ *        before the producer finishes.
+ * @param framing Downstream framing mode.
+ * @param headers Wire headers for that mode.
+ * @param expected_tail Bytes expected after the first read.
+ */
+void CheckStreamingFirstByte(ronfire::HttpResponse::StreamFraming framing,
+                             std::string headers,
+                             const std::string& expected_tail) {
+  SocketPair pair;
+  auto scenario = [&]() -> Task<bool> {
+    auto response = std::make_shared<ronfire::HttpResponse>();
+    response->status = "HTTP/1.1 200 OK\r\n";
+    response->headers = std::move(headers);
+    response->stream_framing = framing;
+    response->stream_content_length =
+        framing == ronfire::HttpResponse::StreamFraming::ContentLength ? 2 : 0;
+    response->stream = std::make_shared<DelayedProducer>();
+    EventLoop::current()->spawn(SendStreaming(pair.first(), response));
+    const std::string first =
+        co_await ReadUntil(pair.second(), "x", std::chrono::milliseconds(80));
+    if (first.find("HTTP/1.1 200 OK") == std::string::npos ||
+        first.find("x") == std::string::npos ||
+        first.find("y") != std::string::npos) {
+      co_return false;
+    }
+    co_await sleep(std::chrono::milliseconds(250));
+    const std::string tail =
+        co_await ReadUntil(pair.second(), expected_tail,
+                           std::chrono::milliseconds(200));
+    co_return tail.find(expected_tail) != std::string::npos;
+  };
+  EXPECT_TRUE(block_on(scenario()));
+}
+
+}  // namespace
 
 /** @brief Binds a real Unix listener, accepts a client, and sends an HTTP response. */
 TEST(Transport, BindSendReceive) {
@@ -96,5 +210,25 @@ TEST(Transport, TcpBindSendReceive) {
             std::string::npos);
   ::close(client);
   ::close(listener.value());
+}
+
+/** @brief Verifies chunked streaming sends headers and first bytes early. */
+TEST(Transport, StreamsChunkedFirstByte) {
+  CheckStreamingFirstByte(
+      ronfire::HttpResponse::StreamFraming::Chunked,
+      "Transfer-Encoding: chunked\r\n\r\n", "0\r\n\r\n");
+}
+
+/** @brief Verifies known-length streaming sends headers and first bytes early. */
+TEST(Transport, StreamsContentLengthFirstByte) {
+  CheckStreamingFirstByte(
+      ronfire::HttpResponse::StreamFraming::ContentLength,
+      "Content-Length: 2\r\n\r\n", "y");
+}
+
+/** @brief Verifies close-delimited streaming sends headers and first bytes early. */
+TEST(Transport, StreamsCloseDelimitedFirstByte) {
+  CheckStreamingFirstByte(
+      ronfire::HttpResponse::StreamFraming::CloseDelimited, "\r\n", "y");
 }
 

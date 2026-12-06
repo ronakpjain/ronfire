@@ -16,6 +16,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
+#include <string_view>
 #include <utility>
 
 namespace ronfire {
@@ -154,6 +156,134 @@ runtime::Task<runtime::Expected<int>> accept_once(
 namespace {
 
 /**
+ * @brief Writes raw bytes over plain TCP/Unix or an established TLS session.
+ * @param fd Borrowed non-blocking descriptor.
+ * @param ssl Established session, or @c nullptr for plain transport.
+ * @param bytes Bytes to write.
+ * @return A task yielding true on success or an I/O error.
+ */
+runtime::Task<runtime::Expected<bool>> WriteBytes(
+    int fd, struct ssl_st* ssl, std::string_view bytes) {
+  if (ssl != nullptr) {
+    co_return co_await tls_write_all(ssl, fd, bytes.data(), bytes.size(),
+                                     std::nullopt);
+  }
+  co_return co_await runtime::write_all(fd, bytes.data(), bytes.size(),
+                                        std::nullopt);
+}
+
+/**
+ * @param value Nonzero chunk size.
+ * @return Lowercase hexadecimal without leading zeroes.
+ */
+std::string ChunkSizeLine(std::size_t value) {
+  constexpr char kHex[] = "0123456789abcdef";
+  std::string digits;
+  while (value > 0) {
+    digits.push_back(kHex[value & 0xf]);
+    value >>= 4;
+  }
+  std::reverse(digits.begin(), digits.end());
+  digits += "\r\n";
+  return digits;
+}
+
+/**
+ * @brief Streams status, headers, then bounded body chunks.
+ *
+ * Headers are written before the first producer pull, so a long-lived SSE
+ * response reaches the client immediately. Backpressure comes from awaiting
+ * each socket write before pulling the next upstream chunk. A failed write or
+ * producer error cancels the producer and closes the connection.
+ *
+ * @param fd Borrowed descriptor.
+ * @param ssl TLS session, or @c nullptr.
+ * @param response Response with a non-null streaming producer.
+ * @param logger Optional failure logger.
+ * @return A task yielding true only after the framed stream completes.
+ */
+runtime::Task<runtime::Expected<bool>> SendStream(
+    int fd, struct ssl_st* ssl, const HttpResponse& response,
+    const AsyncLogger* logger) {
+  using Result = runtime::Expected<bool>;
+  const auto report = [logger](const std::string& message) {
+    if (logger != nullptr) {
+      logger->log(message);
+    } else {
+      std::fprintf(stderr, "%s\n", message.c_str());
+    }
+  };
+  if (response.stream == nullptr ||
+      response.stream_framing == HttpResponse::StreamFraming::None) {
+    report("Streaming response has no body producer or framing");
+    co_return Result::fail(runtime::IoError{EINVAL, false});
+  }
+
+  const std::string head = response.status + response.headers;
+  auto sent = co_await WriteBytes(fd, ssl, head);
+  if (!sent.has_value()) {
+    response.stream->cancel();
+    report("Failed to write streaming response headers");
+    co_return Result::fail(sent.error());
+  }
+
+  std::uint64_t body_bytes = 0;
+  for (;;) {
+    auto chunk = co_await response.stream->next();
+    if (!chunk.has_value()) {
+      response.stream->cancel();
+      report("Streaming response failed: " + chunk.error());
+      co_return Result::fail(runtime::IoError{EIO, false});
+    }
+    HttpResponse::StreamChunk& piece = chunk.value();
+    if (response.stream_framing ==
+            HttpResponse::StreamFraming::ContentLength &&
+        body_bytes + piece.data.size() > response.stream_content_length) {
+      response.stream->cancel();
+      report("Streaming response exceeded Content-Length");
+      co_return Result::fail(runtime::IoError{EIO, false});
+    }
+
+    if (!piece.data.empty()) {
+      std::string encoded;
+      std::string_view bytes(
+          reinterpret_cast<const char*>(piece.data.data()), piece.data.size());
+      if (response.stream_framing ==
+          HttpResponse::StreamFraming::Chunked) {
+        encoded = ChunkSizeLine(piece.data.size());
+        encoded.append(bytes.data(), bytes.size());
+        encoded += "\r\n";
+        bytes = encoded;
+      }
+      auto wrote = co_await WriteBytes(fd, ssl, bytes);
+      if (!wrote.has_value()) {
+        response.stream->cancel();
+        report("Failed to write streaming response body");
+        co_return Result::fail(wrote.error());
+      }
+      body_bytes += piece.data.size();
+    }
+    if (piece.end) {
+      break;
+    }
+  }
+
+  if (response.stream_framing == HttpResponse::StreamFraming::ContentLength &&
+      body_bytes != response.stream_content_length) {
+    report("Streaming response ended before Content-Length");
+    co_return Result::fail(runtime::IoError{EIO, false});
+  }
+  if (response.stream_framing == HttpResponse::StreamFraming::Chunked) {
+    auto wrote = co_await WriteBytes(fd, ssl, "0\r\n\r\n");
+    if (!wrote.has_value()) {
+      report("Failed to finish chunked streaming response");
+      co_return Result::fail(wrote.error());
+    }
+  }
+  co_return Result::ok(true);
+}
+
+/**
  * @brief Sends response segments over plain TCP/Unix or an established TLS session.
  * @param fd Borrowed non-blocking client descriptor.
  * @param ssl Established session, or @c nullptr for plain transport.
@@ -245,12 +375,18 @@ runtime::Task<runtime::Expected<bool>> SendResponse(
 
 runtime::Task<runtime::Expected<bool>> send_response(
     int fd, const HttpResponse& response, const AsyncLogger* logger) {
+  if (response.stream != nullptr) {
+    co_return co_await SendStream(fd, nullptr, response, logger);
+  }
   co_return co_await SendResponse(fd, nullptr, response, logger);
 }
 
 runtime::Task<runtime::Expected<bool>> send_response(
     int fd, struct ssl_st* ssl, const HttpResponse& response,
     const AsyncLogger* logger) {
+  if (response.stream != nullptr) {
+    co_return co_await SendStream(fd, ssl, response, logger);
+  }
   co_return co_await SendResponse(fd, ssl, response, logger);
 }
 

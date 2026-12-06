@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -22,6 +23,44 @@ struct HttpResponse {
   std::string status;            ///< Status line including its closing CRLF.
   std::string headers;           ///< Header lines including the blank terminating line.
   std::vector<std::uint8_t> body; ///< Raw bytes to send; empty for HEAD.
+
+  /** @brief One chunk produced by an optional streaming body. */
+  struct StreamChunk {
+    std::vector<std::uint8_t> data; ///< Bytes for this chunk; may be empty.
+    bool end = false;               ///< Whether this is the final chunk.
+  };
+
+  /**
+   * @brief Asynchronous, cancellable source for a streamed response body.
+   *
+   * A producer is pulled one bounded chunk at a time by the protocol writer.
+   * It must release its upstream resources when destroyed or cancelled.
+   */
+  class BodyProducer {
+   public:
+    virtual ~BodyProducer() = default;
+    /**
+     * @brief Produces the next bounded body chunk.
+     * @return A task yielding a chunk, or an error diagnostic after headers.
+     */
+    virtual runtime::Task<runtime::Expected<StreamChunk, std::string>>
+    next() = 0;
+    /** @brief Requests cancellation; must be idempotent and release resources. */
+    virtual void cancel() = 0;
+  };
+
+  /** @brief Downstream framing required for a streaming body. */
+  enum class StreamFraming {
+    None,            ///< No streaming body.
+    ContentLength,   ///< Exactly @ref stream_content_length bytes.
+    Chunked,         ///< HTTP/1.1 chunked transfer coding.
+    CloseDelimited   ///< Body ends when the connection closes.
+  };
+
+  std::shared_ptr<BodyProducer> stream; ///< Optional streaming body source.
+  StreamFraming stream_framing = StreamFraming::None; ///< Framing for @ref stream.
+  std::uint64_t stream_content_length = 0; ///< Declared length for ContentLength.
+  bool force_close = false; ///< Whether the connection must close after this body.
 };
 
 /** @brief One byte range before length resolution. */
