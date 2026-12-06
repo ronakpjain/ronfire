@@ -45,6 +45,7 @@ if(BUILD_TESTING)
   find_package(GTest QUIET)
   if(GTest_FOUND)
     add_executable(ronfire_tests
+      tests/test_acme_crypto.cpp
       tests/test_runtime.cpp
       tests/test_cli.cpp
       tests/test_hpack.cpp
