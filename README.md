@@ -24,8 +24,9 @@ Caddy in front.
 - **HTTP:** HTTP/2 over TLS with multiplexed streams and flow control, plus
   HTTP/1.0 and HTTP/1.1 fallback, `GET` and `HEAD`, persistent connections,
   and single byte-range responses.
-- **Upstream routes:** a compiled-in plugin for fixed HTTP or HTTPS
-  destinations, with response size limits, TTL caching, and stale fallback.
+- **Upstream routes:** a cached fixed-destination plugin and a host/path
+  reverse proxy for ordinary HTTP methods, with bounded bodies and HTTPS
+  upstream verification.
 
 ## Quick start
 
@@ -150,24 +151,33 @@ the certificate's hostname. See the
 [plugin guide](docs/plugins.md#configure-the-proxy) for a runnable config,
 all supported fields, and cache and redirect behavior.
 
+The separate `reverse_proxy` plugin forwards ordinary HTTP requests to a
+fixed origin selected by an optional exact `host` and a path `prefix`.
+It preserves the client's method, path, query, headers, and bounded body,
+then returns the upstream status, headers, and body without redirects or
+caching. HTTPS upstreams verify both the certificate chain and hostname.
+See the
+[reverse proxy guide](docs/plugins.md#configure-the-reverse-proxy).
+
 ### HTTP limits
 
 Requests are limited to 16 KiB of headers. HTTP/1.x allows 30 seconds to read
 each complete header block; HTTP/2 requires a split header block to finish
-within the same 30 seconds and caps a single encoded block at 64 KiB. Request
-bodies are unsupported: HTTP/1.x rejects `Content-Length` and
-`Transfer-Encoding`, while HTTP/2 answers a request without `END_STREAM` with
-400 and accepts only `content-length: 0`. HTTP/2 allows up to 100 concurrent
-client streams and keeps separate connection and per-stream flow-control
-windows.
+within the same 30 seconds and caps a single encoded block at 64 KiB. By
+default HTTP/1.x request bodies are unsupported: `Content-Length` and
+`Transfer-Encoding` are rejected. A `reverse_proxy` route opts in to bounded
+`Content-Length` and chunked bodies up to its configured limit. HTTP/2
+currently answers a request without `END_STREAM` with 400 and accepts only
+`content-length: 0`. HTTP/2 allows up to 100 concurrent client streams and
+keeps separate connection and per-stream flow-control windows.
 
 HTTP/1.1 connections persist by default; HTTP/1.0 requires
 `Connection: keep-alive`. `Connection: close` takes priority in either version.
 A valid single range on a `200 OK` response yields `206 Partial Content`.
 Invalid or unsatisfiable ranges yield `416 Range Not Satisfiable`. `HEAD`
-returns headers without the body. HTTP/2 adds no request-body buffering, server
-push, or PRIORITY scheduling; see the [HTTP/2 guide](docs/http2.md) for the
-complete supported frame set.
+returns headers without the body. HTTP/2 adds no server push or PRIORITY
+scheduling; see the [HTTP/2 guide](docs/http2.md) for the complete supported
+frame set.
 
 ## Deployment
 

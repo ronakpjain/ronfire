@@ -57,6 +57,135 @@ back on, timeouts return `504 Gateway Timeout`; other upstream failures,
 including rejected redirects and oversized responses, return
 `502 Bad Gateway`.
 
+## Configure the reverse proxy
+
+`reverse_proxy` is a separate plugin for forwarding ordinary HTTP requests to
+one fixed `http://` or `https://` origin. It is not an open proxy: the backend
+comes only from configuration, never from the request target or headers.
+Unlike the cached `proxy` plugin, it sends the client's method, path, query,
+headers, and body, and returns the upstream status, headers, and body without
+following redirects or caching.
+
+```ini
+[plugin.reverse_proxy.api]
+host = api.example.com
+prefix = /api
+url = http://127.0.0.1:9000
+timeout_seconds = 10
+max_request_body_bytes = 1048576
+max_response_bytes = 10485760
+```
+
+```sh
+./build/ronfire --root ./static --config ./ronfire.conf
+curl --unix-socket /tmp/ronfire.sock \
+  -H 'Host: api.example.com' \
+  -H 'Content-Type: application/json' \
+  --data '{"ok":true}' \
+  http://localhost/api/items?limit=10
+```
+
+Use one section per virtual host or backend. A host and prefix pair must be
+unique; the same prefix may be reused on different hosts, and distinct hosts
+may share a path.
+
+```ini
+# Host-based ingress equivalent.
+[plugin.reverse_proxy.one]
+host = one.example.test
+prefix = /
+url = http://127.0.0.1:9000
+timeout_seconds = 30
+max_request_body_bytes = 1048576
+max_response_bytes = 104857600
+
+[plugin.reverse_proxy.two]
+host = two.example.test
+prefix = /
+url = http://127.0.0.1:8080
+timeout_seconds = 10
+max_request_body_bytes = 1048576
+max_response_bytes = 10485760
+
+[plugin.reverse_proxy.three]
+host = three.example.test
+prefix = /
+url = http://127.0.0.1:8080
+timeout_seconds = 10
+max_request_body_bytes = 1048576
+max_response_bytes = 10485760
+```
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `prefix` | Yes | Case-sensitive local path prefix beginning with `/`. `/` is the catchall. Other values match only on segment boundaries, so `/api` matches `/api` and `/api/x`, not `/apix`. No trailing slash except `/`. |
+| `host` | No | Exact virtual host. Matching is ASCII-case-insensitive and ignores an optional request port. Wildcards, ports in the configured value, and host-agnostic fallback from a mismatched host are not supported. Omit it for a host-agnostic route. |
+| `url` | Yes | Fixed `http://` or `https://` origin with a host, optional numeric port, and optional base path. User information, queries, and fragments are rejected. |
+| `timeout_seconds` | Yes | Positive readiness budget for one upstream request. DNS resolution is synchronous. |
+| `max_request_body_bytes` | Yes | Positive maximum decoded request body size. |
+| `max_response_bytes` | Yes | Positive maximum decoded upstream response body size. |
+
+Route selection is deterministic:
+
+1. An exact plugin route owns its exact path and wins over every prefix.
+2. Otherwise the longest matching prefix wins, measured on segment boundaries.
+3. For equal prefixes, a route whose `host` matches wins over a host-agnostic
+   route. A host-specific route does not match a missing or different `Host`.
+4. Duplicate `(host, prefix)` pairs are configuration errors. The same prefix
+   on different hosts is valid.
+
+The HTTP/1.x parser fills `HttpRequest::authority` from an unambiguous `Host`
+header. An HTTP/2 front end should map `:authority` into the same field before
+dispatch; routing and the plugin do not depend on the wire protocol. Multiple
+`Host` fields are treated as ambiguous and cannot select a host-specific route.
+
+The plugin preserves the original path and query. If `url` contains a base
+path, that path is prepended; it is never stripped:
+
+```ini
+url = http://backend:8080/base
+# client /api/items?q=1 -> upstream /base/api/items?q=1
+```
+
+Forwarding behavior:
+
+- Ordinary methods are forwarded; `CONNECT` is rejected with `405`.
+- `Content-Length` bodies are read exactly. Chunked request bodies are decoded,
+  bounded, and sent upstream with an exact `Content-Length`.
+- `Expect: 100-continue` receives an interim response only after valid bounded
+  framing is known. Unsupported expectations get `417` and the connection is
+  closed.
+- `Host` is replaced with the configured origin authority. All end-to-end
+  fields are forwarded except hop-by-hop fields, fields nominated by
+  `Connection`, and inbound forwarding metadata (`Forwarded`,
+  `X-Forwarded-*`, `X-Real-IP`, and similar). The plugin does not add
+  forwarding headers.
+- `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Proxy-*`, `TE`, `Trailer`,
+  and `Upgrade` are never forwarded. WebSocket upgrades and `CONNECT` tunnels
+  are not supported.
+- A fixed origin is always used; request targets are origin-form paths and
+  cannot select a different host.
+
+Responses preserve the upstream status code, reason phrase, end-to-end
+headers, repeated headers such as `Set-Cookie`, and body. Chunked upstream
+bodies are decoded and sent downstream with `Content-Length`. `HEAD`, `204`,
+and `304` responses never wait for a body; `HEAD` and `304` preserve the
+upstream representation `Content-Length`. Redirects are returned unchanged.
+Upstream `101 Switching Protocols` is rejected with `502`.
+
+HTTPS upstreams verify both the certificate chain and peer hostname against
+OpenSSL's default trust store. There is no option to disable verification.
+
+Limitations:
+
+- Requests and responses are fully buffered; there is no streaming.
+- There is no automatic retry, connection reuse, caching, compression
+  handling, or redirect following.
+- HTTP/1.1 is used to the upstream; HTTP/2 upstreams are not supported.
+- HTTP Basic authentication, path rewriting, and WebSocket proxying are not
+  part of this plugin.
+- DNS resolution is synchronous on the event-loop thread.
+
 ## Add a compiled-in plugin
 
 1. Implement `PluginFactory` and `PluginHandler` from
