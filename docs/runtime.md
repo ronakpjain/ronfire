@@ -25,11 +25,22 @@ The accept and connection loops are in [`src/server.cpp`](../src/server.cpp).
 [`src/transport.cpp`](../src/transport.cpp) implements Unix and TCP listener
 setup plus socket I/O, including vectored response writes using `writev()`.
 With `--tls-cert` and `--tls-key`, `ServeConnection` runs the non-blocking
-OpenSSL handshake and then the same HTTP/1.x loop. [`src/tls.cpp`](../src/tls.cpp)
-maps `SSL_ERROR_WANT_READ` and `SSL_ERROR_WANT_WRITE` onto runtime readiness
-waits; one coroutine owns the descriptor and `SSL` object so the runtime never
-registers two waiters for the same socket. TLS response segments are
-concatenated before encryption because OpenSSL has no `writev()` equivalent.
+OpenSSL handshake and then selects HTTP/2 or HTTP/1.x from ALPN.
+[`src/tls.cpp`](../src/tls.cpp) maps `SSL_ERROR_WANT_READ` and
+`SSL_ERROR_WANT_WRITE` onto runtime readiness waits; one coroutine owns the
+descriptor and `SSL` object so the runtime never registers two waiters for the
+same socket. TLS response segments are concatenated before encryption because
+OpenSSL has no `writev()` equivalent.
+
+For HTTP/2, the same connection coroutine owns the socket, TLS session, frame
+parser, HPACK decoder, stream table, and flow-control windows. Request handlers
+run as detached tasks and push completed responses into a queue backed by a
+non-blocking pipe. `ReadyAnyAwaitable` registers the client descriptor and the
+pipe as one logical waiter, so the owner wakes for either inbound frames or a
+finished handler without ever putting two waiters on one descriptor. The
+[HTTP/2 guide](http2.md) describes framing limits, stream state, and flow
+control in detail.
+
 The [proxy plugin](../src/plugins/proxy.cpp) uses the same runtime for upstream
 TCP connections and for OpenSSL operations waiting on a socket.
 
@@ -148,7 +159,9 @@ c++ -std=c++20 -Isrc runtime_demo.cpp \
   synchronously. Deadlines govern readiness waits; they cannot interrupt
   synchronous work.
 - **Register one readiness wait per descriptor.** The loop associates each
-  ready descriptor with one waiter. Keep borrowed descriptors and buffers
+  ready descriptor with one waiter. Use `ReadyAnyAwaitable` when one coroutine
+  must watch several descriptors at once; it still creates one logical waiter
+  rather than one waiter per descriptor. Keep borrowed descriptors and buffers
   alive until the operation completes.
 - **Keep suspended frames alive.** A wait registration holds a coroutine
   handle but does not own the frame. The runtime provides no general-purpose

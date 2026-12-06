@@ -15,6 +15,7 @@
 #include "cli.h"
 #include "handler.h"
 #include "http.h"
+#include "http2.h"
 #include "plugins.h"
 #include "static_files.h"
 #include "tls.h"
@@ -118,8 +119,8 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
  * @brief Performs an optional TLS handshake and dispatches the connection.
  *
  * One coroutine owns the descriptor and SSL session for the whole connection.
- * HTTP/2 multiplexing is driven from the same owner in a later layer so no
- * two coroutines ever wait on the same descriptor.
+ * ALPN selects HTTP/2 or HTTP/1.x. HTTP/2 multiplexing is driven from that same
+ * owner, so no two coroutines ever wait on the same client descriptor.
  *
  * @param fd Accepted non-blocking descriptor, closed on every path.
  * @param tls Shared server context, or @c nullptr for plain TCP/Unix.
@@ -155,7 +156,11 @@ runtime::Task<void> ServeConnection(int fd, const TlsContext* tls,
     ::close(fd);
     co_return;
   }
-  co_await HandleConnection(fd, ssl, routes, document_root, cache, logger);
+  if (tls_selected_protocol(ssl) == "h2") {
+    co_await serve_http2(fd, ssl, routes, document_root, cache, logger);
+  } else {
+    co_await HandleConnection(fd, ssl, routes, document_root, cache, logger);
+  }
   SSL_free(ssl);
 }
 
@@ -179,7 +184,7 @@ runtime::Task<void> run(std::vector<std::string> args) {
   if (have_cert) {
     auto created = TlsContext::make(*options.tls_cert_path,
                                     *options.tls_key_path,
-                                    /*enable_http2=*/false);
+                                    /*enable_http2=*/true);
     if (!created.has_value()) {
       throw std::runtime_error(created.error());
     }

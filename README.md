@@ -21,7 +21,8 @@ Caddy in front.
   `--port`.
 - **TLS:** native HTTPS with PEM certificate chains and private keys, TLS 1.2
   or newer, and ALPN. The private key is excluded from static routing.
-- **HTTP:** HTTP/1.0 and HTTP/1.1, `GET` and `HEAD`, persistent connections,
+- **HTTP:** HTTP/2 over TLS with multiplexed streams and flow control, plus
+  HTTP/1.0 and HTTP/1.1 fallback, `GET` and `HEAD`, persistent connections,
   and single byte-range responses.
 - **Upstream routes:** a compiled-in plugin for fixed HTTP or HTTPS
   destinations, with response size limits, TTL caching, and stale fallback.
@@ -85,10 +86,18 @@ curl --fail --insecure https://localhost:8443/
 
 The certificate file may contain a chain, with the leaf first. The key must be
 unencrypted PEM and match the certificate. TLS 1.2 is the minimum version.
-ALPN currently advertises `http/1.1` and falls back to HTTP/1.1 when the client
-does not send ALPN. Clients still verify the certificate and hostname; the
-sample above uses `--insecure` only because its certificate is self-signed.
-TLS is available only with `--port`, not the Unix socket.
+ALPN offers `h2` first and then `http/1.1`; a client that does not offer `h2`,
+or sends no ALPN extension, uses HTTP/1.x. Clients still verify the
+certificate and hostname; the sample above uses `--insecure` only because its
+certificate is self-signed. TLS and HTTP/2 are available only with `--port`,
+not the Unix socket.
+
+Ask curl for HTTP/2 explicitly and confirm the negotiated version:
+
+```sh
+curl --insecure --http2 -o /dev/null \
+  -w 'HTTP/%{http_version} %{http_code}\n' https://localhost:8443/
+```
 
 Keep the private key outside the document root. ronfire also denies the key's
 canonical path during static resolution, so a request for the exact file
@@ -144,13 +153,22 @@ all supported fields, and cache and redirect behavior.
 
 ### HTTP limits
 
-Requests are limited to 16 KiB of headers, with 30 seconds to read each
-header block. Request bodies are unsupported: `Content-Length` and
-`Transfer-Encoding` are rejected. HTTP/1.1 connections persist by default;
-HTTP/1.0 requires `Connection: keep-alive`. `Connection: close` takes
-priority in either version. A valid single range on a `200 OK` response yields
-`206 Partial Content`. Invalid or unsatisfiable ranges yield
-`416 Range Not Satisfiable`. `HEAD` returns headers without the body.
+Requests are limited to 16 KiB of headers. HTTP/1.x allows 30 seconds to read
+each complete header block; HTTP/2 requires a split header block to finish
+within the same 30 seconds and caps a single encoded block at 64 KiB. Request
+bodies are unsupported: HTTP/1.x rejects `Content-Length` and
+`Transfer-Encoding`, while HTTP/2 answers a request without `END_STREAM` with
+400 and accepts only `content-length: 0`. HTTP/2 allows up to 100 concurrent
+client streams and keeps separate connection and per-stream flow-control
+windows.
+
+HTTP/1.1 connections persist by default; HTTP/1.0 requires
+`Connection: keep-alive`. `Connection: close` takes priority in either version.
+A valid single range on a `200 OK` response yields `206 Partial Content`.
+Invalid or unsatisfiable ranges yield `416 Range Not Satisfiable`. `HEAD`
+returns headers without the body. HTTP/2 adds no request-body buffering, server
+push, or PRIORITY scheduling; see the [HTTP/2 guide](docs/http2.md) for the
+complete supported frame set.
 
 ## Deployment
 
@@ -207,8 +225,9 @@ Configure with `-DBUILD_TESTING=OFF` for a binary-only build. You can still
 run `sh tests/smoke.sh ./build/ronfire` directly.
 
 [`src/server.cpp`](src/server.cpp) wires the request loop to
-[`src/http.cpp`](src/http.cpp), [`src/static_files.cpp`](src/static_files.cpp),
-and the [plugin registry](src/plugins.cpp). The
+[`src/handler.cpp`](src/handler.cpp), [`src/http.cpp`](src/http.cpp), the
+hand-written [HTTP/2 connection owner](docs/http2.md), and the
+[plugin registry](src/plugins.cpp). The
 [coroutine runtime](docs/runtime.md) uses a single-threaded `poll()` loop;
 the runtime guide explains scheduling, I/O, and task ownership. See
 [`tests/`](tests/) for test and benchmark code, and the
