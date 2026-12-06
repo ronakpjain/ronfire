@@ -144,14 +144,17 @@ Task<void> ServeOnce(UpstreamServer* server, std::string response,
  * @return A task completing after the exchange.
  */
 Task<void> ServeScripted(UpstreamServer* server, std::string first,
-                         std::string second, bool* finished) {
+                         std::string second, bool* finished,
+                         std::string* captured_out = nullptr) {
   auto connection = co_await ronfire::accept_once(server->listener, std::nullopt);
   if (!connection.has_value()) {
     co_return;
   }
   server->accepted.fetch_add(1);
   std::string captured = co_await ReadRequest(connection.value());
-  (void)captured;
+  if (captured_out != nullptr) {
+    *captured_out = captured;
+  }
   co_await write_all(connection.value(), first.data(), first.size(),
                      std::nullopt);
   co_await sleep(std::chrono::milliseconds(150));
@@ -961,4 +964,54 @@ TEST(ReverseProxy, StreamsCloseDelimitedToHttp10) {
 /** @brief Cancellation wakes a producer blocked on an idle upstream. */
 TEST(ReverseProxy, CancelsIdleUpstreamStream) {
   EXPECT_TRUE(block_on(CheckProducerCancellation()));
+}
+
+/** @brief Streaming keeps the auth gate and strips the credential upstream. */
+TEST(ReverseProxy, StreamingAuthChecksAndStripsBeforeUpstream) {
+  UpstreamServer server;
+  bool finished = false;
+  std::string captured;
+  const std::string config =
+      ConfigText("/", "", server.url(), "1048576", true) +
+      "auth_sha256 = " + kAuthVerifier + "\nauth_realm = Private API\n";
+  auto scenario = [&]() -> Task<bool> {
+    auto denied = co_await Dispatch(
+        config, "GET /private HTTP/1.1\r\nHost: local\r\n\r\n");
+    if (!denied.has_value() ||
+        denied->status != "HTTP/1.1 401 Unauthorized\r\n" ||
+        server.accepted.load() != 0) {
+      co_return false;
+    }
+    EventLoop::current()->spawn(ServeScripted(
+        &server,
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\none\n\r\n",
+        "4\r\ntwo\n\r\n0\r\n\r\n", &finished, &captured));
+    auto accepted = co_await Dispatch(
+        config, "GET /private HTTP/1.1\r\nHost: local\r\nAuthorization: " +
+                    std::string(kAuthValue) + "\r\n\r\n");
+    if (!accepted.has_value() || accepted->stream == nullptr || finished) {
+      co_return false;
+    }
+    auto first = co_await accepted->stream->next();
+    if (!first.has_value() ||
+        std::string(first.value().data.begin(), first.value().data.end()) !=
+            "one\n") {
+      co_return false;
+    }
+    co_await sleep(std::chrono::milliseconds(250));
+    std::string body = "one\n";
+    for (;;) {
+      auto chunk = co_await accepted->stream->next();
+      if (!chunk.has_value()) {
+        co_return false;
+      }
+      body.append(chunk.value().data.begin(), chunk.value().data.end());
+      if (chunk.value().end) {
+        break;
+      }
+    }
+    co_return finished && body == "one\ntwo\n" &&
+              captured.find("Authorization") == std::string::npos;
+  };
+  EXPECT_TRUE(block_on(scenario()));
 }
