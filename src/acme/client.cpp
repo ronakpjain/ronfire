@@ -335,6 +335,78 @@ bool IsValidNonce(std::string_view nonce) {
 }
 
 /**
+ * @brief Parses a bounded delta-seconds Retry-After hint.
+ *
+ * HTTP-date values are deliberately ignored: polling then falls back to the
+ * bounded exponential backoff. Hints longer than one day are also ignored so a
+ * hostile or mistaken server cannot stall a renewal indefinitely.
+ *
+ * @param response Response that may carry Retry-After.
+ * @return Whole seconds when the header is a bounded decimal value.
+ */
+std::optional<std::chrono::seconds> ParseRetryAfter(
+    const HttpResponse& response) {
+  const auto header = response.header("Retry-After");
+  if (!header.has_value() || header->empty() || header->size() > 12) {
+    return std::nullopt;
+  }
+  std::uint64_t seconds = 0;
+  for (const char character : *header) {
+    if (character < '0' || character > '9') {
+      return std::nullopt;
+    }
+    seconds = seconds * 10 + static_cast<std::uint64_t>(character - '0');
+  }
+  if (seconds > 86400) {
+    return std::nullopt;
+  }
+  return std::chrono::seconds(seconds);
+}
+
+/**
+ * @brief Selects the next polling delay from a hint or bounded backoff.
+ *
+ * A Retry-After hint takes precedence over exponential backoff. The result is
+ * always capped by the remaining polling deadline and by
+ * @ref ClientOptions::max_poll_interval for backoff-only delays.
+ *
+ * @param options Client bounds.
+ * @param attempt Zero-based poll attempt after the first resource fetch.
+ * @param retry_after Optional server hint.
+ * @param now Current runtime time.
+ * @param deadline Absolute polling deadline.
+ * @return Delay to sleep before the next poll; zero means poll immediately.
+ */
+std::chrono::milliseconds PollDelay(
+    const ClientOptions& options, std::size_t attempt,
+    std::optional<std::chrono::seconds> retry_after, runtime::TimePoint now,
+    runtime::TimePoint deadline) {
+  std::chrono::milliseconds delay = options.poll_interval;
+  if (retry_after.has_value()) {
+    delay = std::chrono::duration_cast<std::chrono::milliseconds>(*retry_after);
+  } else {
+    const std::size_t shift = std::min<std::size_t>(attempt, 6);
+    const std::uint64_t factor = std::uint64_t{1} << shift;
+    const auto max_delay = options.max_poll_interval;
+    if (delay > max_delay ||
+        static_cast<std::uint64_t>(delay.count()) * factor >
+            static_cast<std::uint64_t>(max_delay.count())) {
+      delay = max_delay;
+    } else {
+      delay = std::chrono::milliseconds(
+          static_cast<std::chrono::milliseconds::rep>(
+              static_cast<std::uint64_t>(delay.count()) * factor));
+    }
+  }
+  const auto remaining =
+      std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+  if (remaining.count() <= 0) {
+    return std::chrono::milliseconds(0);
+  }
+  return std::min(delay, remaining);
+}
+
+/**
  * @param kind Transport failure category.
  * @return The protocol client category used for that failure.
  */
@@ -1108,6 +1180,7 @@ runtime::Task<runtime::Expected<Order, Error>> Client::new_order(
     co_return Result::fail(std::move(*error));
   }
   order.url = *location;
+  order.retry_after = ParseRetryAfter(response.value());
   if (!validate_order_urls(order, url_error)) {
     co_return Result::fail(
         MakeError(Error::Kind::Url, std::move(url_error)));
@@ -1141,6 +1214,7 @@ runtime::Task<runtime::Expected<Order, Error>> Client::order(
     co_return Result::fail(std::move(*error));
   }
   order.url = std::string(url);
+  order.retry_after = ParseRetryAfter(response.value());
   std::string url_error;
   if (!validate_order_urls(order, url_error)) {
     co_return Result::fail(
@@ -1175,6 +1249,7 @@ runtime::Task<runtime::Expected<Authorization, Error>> Client::authorization(
     co_return Result::fail(std::move(*error));
   }
   authorization.url = std::string(url);
+  authorization.retry_after = ParseRetryAfter(response.value());
   std::string url_error;
   if (!validate_authorization_urls(authorization, url_error)) {
     co_return Result::fail(
@@ -1218,6 +1293,10 @@ Client::authorize_http01(std::string_view authorization_url) {
   if (http01 == nullptr) {
     co_return Result::fail(
         MakeError(Error::Kind::Protocol, "authorization has no http-01 challenge"));
+  }
+  if (http01->status == "invalid") {
+    co_return Result::fail(
+        MakeError(Error::Kind::Protocol, "http-01 challenge is invalid"));
   }
   if (http01->token.empty()) {
     co_return Result::fail(
@@ -1289,9 +1368,9 @@ Client::authorize_http01(std::string_view authorization_url) {
       if (after_fetch >= deadline) {
         break;
       }
-      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-          deadline - after_fetch);
-      const auto delay = std::min(options_.poll_interval, remaining);
+      const auto delay = PollDelay(options_, attempt,
+                                   current.value().retry_after, after_fetch,
+                                   deadline);
       if (delay.count() > 0) {
         co_await runtime::sleep(delay);
       }
@@ -1344,9 +1423,9 @@ runtime::Task<runtime::Expected<Order, Error>> Client::wait_order(
       if (after_fetch >= deadline) {
         break;
       }
-      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-          deadline - after_fetch);
-      const auto delay = std::min(options_.poll_interval, remaining);
+      const auto delay = PollDelay(options_, attempt,
+                                   current.value().retry_after, after_fetch,
+                                   deadline);
       if (delay.count() > 0) {
         co_await runtime::sleep(delay);
       }
@@ -1399,6 +1478,7 @@ runtime::Task<runtime::Expected<Order, Error>> Client::finalize(
     co_return Result::fail(std::move(*error));
   }
   updated.url = order.url;
+  updated.retry_after = ParseRetryAfter(response.value());
   if (!validate_order_urls(updated, url_error)) {
     co_return Result::fail(
         MakeError(Error::Kind::Url, std::move(url_error)));

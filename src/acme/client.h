@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -45,7 +46,8 @@ struct Error {
 /** @brief Bounds and retry policy for one client instance. */
 struct ClientOptions {
   std::chrono::milliseconds request_timeout{30'000}; ///< Per-request deadline.
-  std::chrono::milliseconds poll_interval{1'000};    ///< Delay between polls.
+  std::chrono::milliseconds poll_interval{1'000};    ///< Initial backoff delay.
+  std::chrono::milliseconds max_poll_interval{10'000}; ///< Backoff delay cap.
   std::chrono::milliseconds poll_timeout{120'000};   ///< Overall polling bound.
   std::size_t max_poll_attempts = 30;                ///< Poll fetch limit.
   std::size_t max_bad_nonce_retries = 2; ///< Extra attempts after badNonce.
@@ -91,6 +93,7 @@ struct Authorization {
   std::string identifier_value;///< Identifier value from the authorization.
   bool wildcard = false;       ///< Whether this authorization covers a wildcard.
   std::vector<Challenge> challenges; ///< Server-offered challenges.
+  std::optional<std::chrono::seconds> retry_after; ///< Delta-seconds hint.
 };
 
 /** @brief Order object used for finalize and certificate retrieval. */
@@ -100,6 +103,7 @@ struct Order {
   std::vector<std::string> authorizations; ///< Same-origin authorization URLs.
   std::string finalize; ///< Same-origin finalize URL.
   std::string certificate; ///< Same-origin certificate URL when issued, or empty.
+  std::optional<std::chrono::seconds> retry_after; ///< Delta-seconds hint.
 };
 
 /**
