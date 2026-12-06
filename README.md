@@ -319,8 +319,10 @@ hand-written [HTTP/2 connection owner](docs/http2.md), and the
 [plugin registry](src/plugins.cpp). The
 [coroutine runtime](docs/runtime.md) uses a single-threaded `poll()` loop;
 the runtime guide explains scheduling, I/O, and task ownership. See
-[`tests/`](tests/) for test and benchmark code, and the
-[plugin guide](docs/plugins.md#add-a-compiled-in-plugin) for extension points.
+[`tests/`](tests/) for test and benchmark code, the
+[plugin guide](docs/plugins.md#add-a-compiled-in-plugin) for extension points,
+and the [ACME protocol guide](docs/acme.md) for the offline client layers and
+their current limits.
 
 Use a single-line commit message in the form `type(scope): describe the change`,
 for example `docs(readme): clarify socket setup`. Leave the message body empty.
