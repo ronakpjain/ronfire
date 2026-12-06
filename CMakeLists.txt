@@ -36,6 +36,7 @@ add_library(ronfire_lib STATIC
   src/static_files.cpp
   src/tls.cpp
   src/transport.cpp
+  src/websocket.cpp
 )
 target_include_directories(ronfire_lib PUBLIC src)
 target_link_libraries(ronfire_lib PUBLIC Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
@@ -60,6 +61,7 @@ if(BUILD_TESTING)
       tests/test_static.cpp
       tests/test_tls.cpp
       tests/test_transport.cpp
+      tests/test_websocket.cpp
       tests/test_plugins.cpp
       tests/test_proxy.cpp
       tests/test_reverse_proxy.cpp
