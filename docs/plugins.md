@@ -60,11 +60,11 @@ including rejected redirects and oversized responses, return
 ## Configure the reverse proxy
 
 `reverse_proxy` is a separate plugin for forwarding ordinary HTTP requests to
-one fixed `http://` or `https://` origin. It is not an open proxy: the backend
-comes only from configuration, never from the request target or headers.
-Unlike the cached `proxy` plugin, it sends the client's method, path, query,
-headers, and body, and returns the upstream status, headers, and body without
-following redirects or caching.
+one startup-configured `http://` or `https://` URL. It is not an open proxy:
+the backend comes only from configuration, never from the request target or
+headers. Unlike the cached `proxy` plugin, it sends the client's method, path,
+query, headers, and body, and returns the upstream status, headers, and body
+without following redirects or caching.
 
 ```ini
 [plugin.reverse_proxy.api]
