@@ -30,7 +30,7 @@ OpenSSL handshake and then selects HTTP/2 or HTTP/1.x from ALPN. A
 `TlsContextStore` keeps one `SSL_CTX` per configured identity and switches
 contexts from the SNI callback. Every context carries the same ALPN offer, and
 the store outlives each session it creates.
-[`src/tls.cpp`](../src/tls.cpp) maps `SSL_ERROR_WANT_READ` and
+[`src/tls_io.cpp`](../src/tls_io.cpp) maps `SSL_ERROR_WANT_READ` and
 `SSL_ERROR_WANT_WRITE` onto runtime readiness waits; one coroutine owns the
 descriptor and `SSL` object so the runtime never registers two waiters for the
 same socket. TLS response segments are concatenated before encryption because

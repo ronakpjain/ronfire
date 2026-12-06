@@ -23,6 +23,22 @@ add_library(ronfire_runtime STATIC
 target_include_directories(ronfire_runtime PUBLIC src)
 target_link_libraries(ronfire_runtime PUBLIC Threads::Threads)
 
+add_library(ronfire_tls STATIC
+  src/tls.cpp
+  src/tls_io.cpp
+)
+target_include_directories(ronfire_tls PUBLIC src)
+target_link_libraries(ronfire_tls PUBLIC ronfire_runtime OpenSSL::SSL)
+
+add_library(ronfire_http STATIC
+  src/hpack.cpp
+  src/http.cpp
+  src/http_reader.cpp
+  src/transport.cpp
+)
+target_include_directories(ronfire_http PUBLIC src)
+target_link_libraries(ronfire_http PUBLIC ronfire_runtime PRIVATE ronfire_tls)
+
 add_library(ronfire_lib STATIC
   src/acme/challenges.cpp
   src/acme/client.cpp
@@ -34,8 +50,6 @@ add_library(ronfire_lib STATIC
   src/auth.cpp
   src/cli.cpp
   src/handler.cpp
-  src/hpack.cpp
-  src/http.cpp
   src/http2.cpp
   src/plugins.cpp
   src/plugins/proxy.cpp
@@ -44,13 +58,11 @@ add_library(ronfire_lib STATIC
   src/redirect.cpp
   src/server.cpp
   src/static_files.cpp
-  src/tls.cpp
-  src/transport.cpp
   src/tunnel.cpp
   src/websocket.cpp
 )
 target_include_directories(ronfire_lib PUBLIC src)
-target_link_libraries(ronfire_lib PUBLIC ronfire_runtime OpenSSL::SSL OpenSSL::Crypto)
+target_link_libraries(ronfire_lib PUBLIC ronfire_http ronfire_tls OpenSSL::Crypto)
 
 add_executable(ronfire src/main.cpp)
 target_link_libraries(ronfire PRIVATE ronfire_lib)

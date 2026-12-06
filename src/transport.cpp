@@ -4,7 +4,6 @@
 
 #include <netinet/in.h>
 
-#include "tls.h"
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -19,6 +18,8 @@
 #include <algorithm>
 #include <string_view>
 #include <utility>
+
+#include "tls_io.h"
 
 namespace ronfire {
 
