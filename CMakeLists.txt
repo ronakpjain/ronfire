@@ -59,6 +59,7 @@ if(BUILD_TESTING)
       tests/test_acme_crypto.cpp
       tests/test_acme_protocol.cpp
       tests/test_acme_state.cpp
+      tests/test_acme_upstream_transport.cpp
       tests/test_runtime.cpp
       tests/test_cli.cpp
       tests/test_auth.cpp
