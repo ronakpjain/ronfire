@@ -127,7 +127,7 @@ class EventLoop {
  * All descriptors are registered as one logical waiter, so a resume happens at
  * most once even when several become ready in the same poll cycle. The caller
  * must not also have a #ReadyAwaitable registered for one of these descriptors
- * on the same thread. Inspect #WaiterState::ready_fd after resuming to learn
+ * on the same thread. Inspect @c state->ready_fd after resuming to learn
  * which descriptor woke the coroutine; on timeout it is -1.
  */
 struct ReadyAnyAwaitable {
