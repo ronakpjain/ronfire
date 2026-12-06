@@ -39,6 +39,54 @@ runtime::Expected<std::vector<std::uint8_t>, std::string> base64url_decode(
     std::string_view text);
 
 /**
+ * @brief Public P-256 coordinates for an ES256 JSON Web Key.
+ *
+ * Only the members required by RFC 7638 are retained. Coordinates are always
+ * encoded from fixed-width 32-byte values so JWKs interoperate with strict
+ * peers that reject shortened integers.
+ */
+struct EcPublicJwk {
+  std::string x; ///< Base64url X coordinate; 32 bytes when decoded.
+  std::string y; ///< Base64url Y coordinate; 32 bytes when decoded.
+
+  /**
+   * @brief Returns the RFC 7638 canonical JSON for this public key.
+   *
+   * Members appear in lexicographic order (@c crv, @c kty, @c x, @c y) with no
+   * whitespace and no optional members. This exact byte sequence, not a
+   * re-serialization that adds @c alg or @c kid, is what RFC 7638 hashes.
+   *
+   * @return Canonical JSON text.
+   */
+  std::string canonical_json() const;
+
+  /**
+   * @brief Computes the RFC 7638 JWK thumbprint.
+   * @return Base64url(SHA-256(canonical_json())), or an OpenSSL diagnostic.
+   */
+  runtime::Expected<std::string, std::string> thumbprint() const;
+};
+
+/**
+ * @brief Flattened JWS parts for an RFC 8555 request body.
+ *
+ * All three members are base64url text, so json() can concatenate them
+ * without JSON escaping. The protected header itself is supplied by the
+ * caller and is not parsed or replayed here.
+ */
+struct FlattenedJws {
+  std::string protected_b64; ///< Base64url of the caller's protected header.
+  std::string payload_b64;   ///< Base64url payload; empty for POST-as-GET.
+  std::string signature_b64; ///< Base64url raw 64-byte R||S signature.
+
+  /**
+   * @brief Returns the flattened JWS JSON object used as an ACME body.
+   * @return JSON text containing @c protected, @c payload, and @c signature.
+   */
+  std::string json() const;
+};
+
+/**
  * @brief Owns an ES256 (ECDSA P-256) private key through shared ownership.
  *
  * The key is always P-256 and is suitable for ES256 JWS signing and ACME
@@ -83,6 +131,34 @@ class Es256Key {
    * @return PEM text, or an OpenSSL diagnostic.
    */
   runtime::Expected<std::string, std::string> to_pem() const;
+
+  /**
+   * @brief Extracts the fixed-width public coordinates for a JWK.
+   * @return The public JWK, or an OpenSSL diagnostic.
+   */
+  runtime::Expected<EcPublicJwk, std::string> public_jwk() const;
+
+  /**
+   * @brief Signs a payload as a flattened ES256 JWS.
+   *
+   * The signature input is exactly
+   * @c base64url(protected)||'.'||base64url(payload), as required by RFC 7515.
+   * OpenSSL produces a DER ECDSA signature internally; this function converts
+   * it to the raw 64-byte R||S form that RFC 7518 and RFC 8555 require.
+   *
+   * The caller owns the protected header contents and must include the ACME
+   * fields for the request (for example @c alg=ES256, @c nonce, @c url, and
+   * exactly one of @c jwk or @c kid). This function only base64url-encodes the
+   * header; it deliberately does not depend on a general JSON parser. An empty
+   * payload is valid and represents a POST-as-GET request.
+   *
+   * @param protected_header_json Borrowed JSON object text for the protected
+   *        header; it must remain valid only for the call.
+   * @param payload Borrowed payload bytes; may be empty.
+   * @return JWS parts, or an OpenSSL diagnostic.
+   */
+  runtime::Expected<FlattenedJws, std::string> sign_jws(
+      std::string_view protected_header_json, std::string_view payload) const;
 
   /**
    * @return The borrowed OpenSSL key owned by this object; never freed by the

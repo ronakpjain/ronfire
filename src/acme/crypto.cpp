@@ -4,18 +4,22 @@
 
 #include <openssl/bio.h>
 #include <openssl/bn.h>
+#include <openssl/core_names.h>
 #include <openssl/ec.h>
+#include <openssl/ecdsa.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
 
 #include <climits>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace ronfire::acme {
 namespace {
 
 using BytesResult = runtime::Expected<std::vector<std::uint8_t>, std::string>;
+using StringResult = runtime::Expected<std::string, std::string>;
 
 /** @return The first queued OpenSSL error appended to @p prefix. */
 std::string CryptoError(const std::string& prefix) {
@@ -55,6 +59,55 @@ bool IsP256(EVP_PKEY* key, std::string* error) {
     return false;
   }
   return true;
+}
+
+/**
+ * @brief Computes a SHA-256 digest over arbitrary bytes.
+ * @param data Borrowed bytes that may contain NUL values.
+ * @return The 32-byte digest, or an OpenSSL diagnostic.
+ */
+StringResult Sha256(std::string_view data) {
+  unsigned char digest[EVP_MAX_MD_SIZE];
+  unsigned int length = 0;
+  const void* input = data.empty() ? "" : data.data();
+  if (EVP_Digest(input, data.size(), digest, &length, EVP_sha256(), nullptr) !=
+      1) {
+    return StringResult::fail(CryptoError("cannot compute SHA-256"));
+  }
+  return StringResult::ok(
+      std::string(reinterpret_cast<const char*>(digest), length));
+}
+
+/**
+ * @brief Converts an OpenSSL DER ECDSA signature to raw fixed-width R||S.
+ * @param der Borrowed DER signature.
+ * @param length DER length in bytes.
+ * @return 64 bytes for P-256, or a diagnostic.
+ */
+StringResult EncodeRawSignature(const unsigned char* der, std::size_t length) {
+  if (length > static_cast<std::size_t>(LONG_MAX)) {
+    return StringResult::fail("ECDSA signature is too large");
+  }
+  const unsigned char* cursor = der;
+  std::unique_ptr<ECDSA_SIG, decltype(&ECDSA_SIG_free)> signature(
+      d2i_ECDSA_SIG(nullptr, &cursor, static_cast<long>(length)),
+      &ECDSA_SIG_free);
+  if (!signature || cursor != der + length) {
+    return StringResult::fail("cannot parse the ECDSA signature");
+  }
+  const BIGNUM* r = nullptr;
+  const BIGNUM* s = nullptr;
+  ECDSA_SIG_get0(signature.get(), &r, &s);
+  if (r == nullptr || s == nullptr) {
+    return StringResult::fail("ECDSA signature has no R or S value");
+  }
+  unsigned char raw[64];
+  if (BN_bn2binpad(r, raw, 32) != 32 ||
+      BN_bn2binpad(s, raw + 32, 32) != 32) {
+    return StringResult::fail("ECDSA signature does not fit P-256");
+  }
+  return StringResult::ok(
+      std::string(reinterpret_cast<const char*>(raw), sizeof(raw)));
 }
 
 }  // namespace
@@ -128,6 +181,26 @@ BytesResult base64url_decode(std::string_view text) {
     return BytesResult::fail("non-canonical base64url trailing bits");
   }
   return BytesResult::ok(std::move(decoded));
+}
+
+std::string EcPublicJwk::canonical_json() const {
+  return "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"" + x + "\",\"y\":\"" +
+         y + "\"}";
+}
+
+runtime::Expected<std::string, std::string> EcPublicJwk::thumbprint() const {
+  const std::string canonical = canonical_json();
+  auto digest = Sha256(canonical);
+  if (!digest.has_value()) {
+    return runtime::Expected<std::string, std::string>::fail(digest.error());
+  }
+  return runtime::Expected<std::string, std::string>::ok(
+      base64url_encode(digest.value()));
+}
+
+std::string FlattenedJws::json() const {
+  return "{\"protected\":\"" + protected_b64 + "\",\"payload\":\"" +
+         payload_b64 + "\",\"signature\":\"" + signature_b64 + "\"}";
 }
 
 runtime::Expected<Es256Key, std::string> Es256Key::generate() {
@@ -207,6 +280,87 @@ runtime::Expected<std::string, std::string> Es256Key::to_pem() const {
     return Result::fail("PEM output is unavailable");
   }
   return Result::ok(std::string(memory->data, memory->length));
+}
+
+runtime::Expected<EcPublicJwk, std::string> Es256Key::public_jwk() const {
+  ERR_clear_error();
+  using Result = runtime::Expected<EcPublicJwk, std::string>;
+  if (!key_) {
+    return Result::fail("key is empty");
+  }
+  BIGNUM* x_raw = nullptr;
+  if (EVP_PKEY_get_bn_param(key_.get(), OSSL_PKEY_PARAM_EC_PUB_X, &x_raw) !=
+      1) {
+    return Result::fail(CryptoError("cannot read the P-256 X coordinate"));
+  }
+  std::unique_ptr<BIGNUM, decltype(&BN_free)> x(x_raw, &BN_free);
+  BIGNUM* y_raw = nullptr;
+  if (EVP_PKEY_get_bn_param(key_.get(), OSSL_PKEY_PARAM_EC_PUB_Y, &y_raw) !=
+      1) {
+    return Result::fail(CryptoError("cannot read the P-256 Y coordinate"));
+  }
+  std::unique_ptr<BIGNUM, decltype(&BN_free)> y(y_raw, &BN_free);
+  unsigned char x_bytes[32];
+  unsigned char y_bytes[32];
+  if (BN_bn2binpad(x.get(), x_bytes, sizeof(x_bytes)) !=
+          static_cast<int>(sizeof(x_bytes)) ||
+      BN_bn2binpad(y.get(), y_bytes, sizeof(y_bytes)) !=
+          static_cast<int>(sizeof(y_bytes))) {
+    return Result::fail("P-256 coordinate does not fit 32 bytes");
+  }
+  EcPublicJwk jwk;
+  jwk.x = base64url_encode(std::string_view(
+      reinterpret_cast<const char*>(x_bytes), sizeof(x_bytes)));
+  jwk.y = base64url_encode(std::string_view(
+      reinterpret_cast<const char*>(y_bytes), sizeof(y_bytes)));
+  return Result::ok(std::move(jwk));
+}
+
+runtime::Expected<FlattenedJws, std::string> Es256Key::sign_jws(
+    std::string_view protected_header_json, std::string_view payload) const {
+  ERR_clear_error();
+  using Result = runtime::Expected<FlattenedJws, std::string>;
+  if (!key_) {
+    return Result::fail("key is empty");
+  }
+  FlattenedJws jws;
+  jws.protected_b64 = base64url_encode(protected_header_json);
+  jws.payload_b64 = base64url_encode(payload);
+  std::string signing_input;
+  signing_input.reserve(jws.protected_b64.size() + 1 +
+                        jws.payload_b64.size());
+  signing_input += jws.protected_b64;
+  signing_input.push_back('.');
+  signing_input += jws.payload_b64;
+
+  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(
+      EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+  if (!context) {
+    return Result::fail(CryptoError("cannot create a signing context"));
+  }
+  if (EVP_DigestSignInit(context.get(), nullptr, EVP_sha256(), nullptr,
+                         key_.get()) != 1) {
+    return Result::fail(CryptoError("cannot initialize ES256 signing"));
+  }
+  const auto* input =
+      reinterpret_cast<const unsigned char*>(signing_input.data());
+  std::size_t der_length = 0;
+  if (EVP_DigestSign(context.get(), nullptr, &der_length, input,
+                     signing_input.size()) != 1) {
+    return Result::fail(CryptoError("cannot size the ES256 signature"));
+  }
+  std::vector<unsigned char> der(der_length);
+  if (EVP_DigestSign(context.get(), der.data(), &der_length, input,
+                     signing_input.size()) != 1) {
+    return Result::fail(CryptoError("cannot produce the ES256 signature"));
+  }
+  der.resize(der_length);
+  auto raw = EncodeRawSignature(der.data(), der.size());
+  if (!raw.has_value()) {
+    return Result::fail(raw.error());
+  }
+  jws.signature_b64 = base64url_encode(raw.value());
+  return Result::ok(std::move(jws));
 }
 
 }  // namespace ronfire::acme
