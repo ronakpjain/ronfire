@@ -105,9 +105,15 @@ class TlsContext {
 
   /**
    * @brief Checks the loaded leaf certificate against an exact DNS name.
+   *
+   * Matching uses subject alternative names only and permits a standard
+   * whole-label wildcard but not partial wildcards. The subject common name is
+   * deliberately ignored so configured certificate checks do not depend on
+   * legacy CN fallback behavior.
+   *
    * @param hostname Normalized DNS name without a trailing dot.
-   * @return Whether the certificate's subject alternative names or subject
-   *         common name match @p hostname.
+   * @return Whether a certificate subject alternative name matches
+   *         @p hostname.
    */
   bool matches_hostname(const std::string& hostname) const;
 
@@ -183,8 +189,8 @@ class TlsContextStore {
    * @brief Reports whether a certificate is configured for an exact hostname.
    *
    * Named identities are matched directly. The default identity is matched
-   * against its certificate, so a hostname covered by its subject alternative
-   * names or common name counts as served.
+   * against its certificate subject alternative names, so a hostname covered
+   * by a SAN counts as served. Common-name matching is not used.
    *
    * @param hostname Raw DNS name; normalization is applied here.
    * @return Whether the store can present a certificate for @p hostname.
