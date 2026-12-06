@@ -8,6 +8,8 @@
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -16,6 +18,7 @@
 #include "acme/state.h"
 
 using ronfire::acme::CertificateBundle;
+using ronfire::acme::Es256Key;
 using ronfire::acme::kCertificateBundleName;
 using ronfire::acme::StateDirectory;
 
@@ -144,6 +147,28 @@ std::string SerializeForTest(std::string_view certificate,
   data += certificate;
   data += key;
   return data;
+}
+
+/**
+ * @brief Serializes a test account key.
+ * @param key Key to serialize.
+ * @return Unencrypted PKCS#8 PEM.
+ */
+std::string Pem(const Es256Key& key) {
+  auto pem = key.to_pem();
+  EXPECT_TRUE(pem.has_value()) << pem.error();
+  return pem.has_value() ? pem.value() : std::string();
+}
+
+/**
+ * @brief Reads one small test file.
+ * @param path File to read.
+ * @return Complete contents.
+ */
+std::string ReadRaw(const fs::path& path) {
+  std::ifstream input(path, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(input),
+                     std::istreambuf_iterator<char>());
 }
 
 /**
@@ -322,4 +347,125 @@ TEST(AcmeState, MissingBundle) {
   auto loaded = state.value()->load_certificate_bundle();
   ASSERT_FALSE(loaded.has_value());
   EXPECT_NE(loaded.error().find("not installed"), std::string::npos);
+}
+
+/** @brief Account keys are stable, URL-scoped, private, and reloadable. */
+TEST(AcmeState, AccountKeyCreateReloadAndScope) {
+  StateFixture fixture;
+  auto state = Open(fixture);
+  ASSERT_TRUE(state.has_value()) << state.error();
+  const std::string first_url = "https://acme.example.test/directory";
+  const std::string second_url = "https://acme.example.test/other";
+
+  auto first_name = StateDirectory::account_key_name(first_url);
+  ASSERT_TRUE(first_name.has_value()) << first_name.error();
+  EXPECT_EQ(first_name.value().size(), 76u);
+  EXPECT_EQ(first_name.value().rfind("account-", 0), 0u);
+  EXPECT_EQ(StateDirectory::account_key_name(first_url).value(),
+            first_name.value());
+  EXPECT_NE(StateDirectory::account_key_name(second_url).value(),
+            first_name.value());
+  EXPECT_FALSE(StateDirectory::account_key_name("").has_value());
+
+  auto first = state.value()->load_or_create_account_key(first_url);
+  ASSERT_TRUE(first.has_value()) << first.error();
+  const std::string first_pem = Pem(first.value());
+  ASSERT_FALSE(first_pem.empty());
+
+  const fs::path account_path = fixture.state / first_name.value();
+  struct stat info {};
+  ASSERT_EQ(::stat(account_path.c_str(), &info), 0);
+  EXPECT_EQ(info.st_mode & 0777, 0600);
+
+  auto loaded = state.value()->load_account_key(first_url);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error();
+  EXPECT_EQ(Pem(loaded.value()), first_pem);
+
+  auto again = state.value()->load_or_create_account_key(first_url);
+  ASSERT_TRUE(again.has_value()) << again.error();
+  EXPECT_EQ(Pem(again.value()), first_pem);
+
+  auto second = state.value()->load_or_create_account_key(second_url);
+  ASSERT_TRUE(second.has_value()) << second.error();
+  EXPECT_NE(Pem(second.value()), first_pem);
+
+  std::size_t account_files = 0;
+  for (const auto& entry : fs::directory_iterator(fixture.state)) {
+    if (entry.path().filename().string().rfind("account-", 0) == 0) {
+      ++account_files;
+    }
+  }
+  EXPECT_EQ(account_files, 2u);
+}
+
+/** @brief Missing account state is distinct from corruption and is not replaced. */
+TEST(AcmeState, AccountKeyMissingVersusCorruption) {
+  StateFixture fixture;
+  auto state = Open(fixture);
+  ASSERT_TRUE(state.has_value()) << state.error();
+  const std::string url = "https://acme.example.test/directory";
+  auto name = StateDirectory::account_key_name(url);
+  ASSERT_TRUE(name.has_value());
+  const fs::path account_path = fixture.state / name.value();
+
+  auto missing = state.value()->load_account_key(url);
+  ASSERT_FALSE(missing.has_value());
+  EXPECT_NE(missing.error().find("not installed"), std::string::npos);
+
+  WriteRaw(account_path, "not an account key", 0600);
+  auto corrupt = state.value()->load_account_key(url);
+  ASSERT_FALSE(corrupt.has_value());
+  EXPECT_EQ(corrupt.error().find("not installed"), std::string::npos);
+  EXPECT_NE(corrupt.error().find("corrupt"), std::string::npos);
+
+  auto refused = state.value()->load_or_create_account_key(url);
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(ReadRaw(account_path), "not an account key");
+
+  ASSERT_EQ(::chmod(account_path.c_str(), 0644), 0);
+  auto wrong_mode = state.value()->load_account_key(url);
+  ASSERT_FALSE(wrong_mode.has_value());
+  EXPECT_NE(wrong_mode.error().find("permissions"), std::string::npos);
+  EXPECT_EQ(ReadRaw(account_path), "not an account key");
+}
+
+/** @brief An existing valid account key is never replaced by get-or-create. */
+TEST(AcmeState, AccountKeyCreateIfAbsentPreservesExisting) {
+  StateFixture fixture;
+  auto state = Open(fixture);
+  ASSERT_TRUE(state.has_value()) << state.error();
+  const std::string url = "https://acme.example.test/directory";
+  auto name = StateDirectory::account_key_name(url);
+  ASSERT_TRUE(name.has_value());
+  const fs::path account_path = fixture.state / name.value();
+
+  auto replacement = Es256Key::generate();
+  ASSERT_TRUE(replacement.has_value()) << replacement.error();
+  const std::string replacement_pem = Pem(replacement.value());
+  WriteRaw(account_path, replacement_pem, 0600);
+
+  auto loaded = state.value()->load_or_create_account_key(url);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error();
+  EXPECT_EQ(Pem(loaded.value()), replacement_pem);
+  EXPECT_EQ(ReadRaw(account_path), replacement_pem);
+}
+
+/** @brief A storage failure does not leave a partial account key behind. */
+TEST(AcmeState, AccountKeyStorageFailureCreatesNothing) {
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "permission failure cannot be simulated as root";
+  }
+  StateFixture fixture;
+  auto state = Open(fixture);
+  ASSERT_TRUE(state.has_value()) << state.error();
+  const std::string url = "https://acme.example.test/directory";
+  auto name = StateDirectory::account_key_name(url);
+  ASSERT_TRUE(name.has_value());
+  const fs::path account_path = fixture.state / name.value();
+
+  ASSERT_EQ(::chmod(fixture.state.c_str(), 0500), 0);
+  auto failed = state.value()->load_or_create_account_key(url);
+  EXPECT_FALSE(failed.has_value());
+  ASSERT_EQ(::chmod(fixture.state.c_str(), 0700), 0);
+  EXPECT_FALSE(fs::exists(account_path));
 }
