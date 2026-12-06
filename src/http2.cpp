@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -211,13 +212,28 @@ HttpResponse SimpleResponse(const std::string& status, const std::string& body) 
   return response;
 }
 
-/** @brief One request stream's request-body and response send state. */
+/** @brief Bounded per-stream queue between a producer task and the owner. */
+struct StreamSink {
+  static constexpr std::size_t kMaxBufferedBytes = 64 * 1024;
+
+  std::deque<std::vector<std::uint8_t>> chunks; ///< Buffered decoded chunk bytes.
+  std::size_t buffered = 0; ///< Sum of @ref chunks sizes.
+  bool ended = false;       ///< Producer reached its logical end.
+  bool failed = false;      ///< Producer reported an error after headers.
+  bool closed = false;      ///< Connection closed; producer must stop.
+};
+
+/** @brief One request stream's response and send-window state. */
 struct Stream {
   std::uint32_t id = 0;           ///< Client stream identifier.
   bool headers_sent = false;      ///< Response HEADERS have been queued.
-  std::vector<std::uint8_t> body; ///< Remaining response body being sent.
+  std::vector<std::uint8_t> body; ///< Buffered response body or current chunk.
   std::size_t offset = 0;         ///< Bytes of @c body already queued.
   std::int64_t send_window = 65535; ///< Peer receive window for this stream.
+
+  std::shared_ptr<StreamSink> sink; ///< Non-null for a streaming response.
+  std::shared_ptr<HttpResponse::BodyProducer> producer; ///< Cancellable source.
+  bool failed = false; ///< Streaming producer failed after headers.
 
   // Opt-in request-body state. Reverse-proxy routes buffer a bounded body
   // until END_STREAM; legacy routes discard it after sending an error.
@@ -232,8 +248,17 @@ struct Stream {
 
 /** @brief Response produced by a detached handler task. */
 struct Completion {
+  /** @brief Completion kinds understood by the connection owner. */
+  enum class Kind {
+    Response,    ///< Fully buffered response.
+    StreamStart  ///< Response headers plus a streaming sink.
+  };
+
+  Kind kind = Kind::Response; ///< Event kind.
   std::uint32_t stream_id = 0; ///< Stream that produced the response.
-  HttpResponse response;       ///< Finalized response to encode.
+  HttpResponse response;       ///< Response headers/body.
+  std::shared_ptr<StreamSink> sink; ///< Streaming queue for @c StreamStart.
+  std::shared_ptr<HttpResponse::BodyProducer> producer; ///< Cancellable source.
 };
 
 /**
@@ -261,7 +286,41 @@ class CompletionQueue {
     if (!open_) {
       return;
     }
-    items_.push_back(Completion{stream_id, std::move(response)});
+    Completion item;
+    item.kind = Completion::Kind::Response;
+    item.stream_id = stream_id;
+    item.response = std::move(response);
+    items_.push_back(std::move(item));
+    notify();
+  }
+
+  /**
+   * @param stream_id Source stream.
+   * @param response Response headers with a non-null body producer.
+   * @param sink Bounded queue shared with the producer task.
+   * @param producer Cancellable body source.
+   */
+  void push_stream(std::uint32_t stream_id, HttpResponse response,
+                   std::shared_ptr<StreamSink> sink,
+                   std::shared_ptr<HttpResponse::BodyProducer> producer) {
+    if (!open_) {
+      return;
+    }
+    Completion item;
+    item.kind = Completion::Kind::StreamStart;
+    item.stream_id = stream_id;
+    item.response = std::move(response);
+    item.sink = std::move(sink);
+    item.producer = std::move(producer);
+    items_.push_back(std::move(item));
+    notify();
+  }
+
+  /** @brief Wakes the connection owner without adding a completion item. */
+  void notify() {
+    if (!open_) {
+      return;
+    }
     const char byte = 1;
     for (;;) {
       const ssize_t written = ::write(write_fd_, &byte, 1);
@@ -270,6 +329,9 @@ class CompletionQueue {
       }
     }
   }
+
+  /** @return Whether handler tasks may still publish results. */
+  bool open() const noexcept { return open_; }
 
   /** @brief Prevents future pushes and drains the queue. */
   void close() {
@@ -312,7 +374,42 @@ runtime::Task<void> DispatchRequest(std::shared_ptr<CompletionQueue> queue,
     response = SimpleResponse("HTTP/1.1 500 Internal Server Error\r\n",
                               "<h1>500 Internal Server Error</h1>");
   }
-  queue->push(stream_id, std::move(response));
+  if (response.stream == nullptr) {
+    queue->push(stream_id, std::move(response));
+    co_return;
+  }
+  auto producer = response.stream;
+  auto sink = std::make_shared<StreamSink>();
+  queue->push_stream(stream_id, std::move(response), sink, producer);
+  for (;;) {
+    while (queue->open() && !sink->closed &&
+           sink->buffered >= StreamSink::kMaxBufferedBytes) {
+      // Bound per-stream memory. The connection owner drains the sink as the
+      // client's flow-control windows allow.
+      co_await runtime::sleep(std::chrono::milliseconds(1));
+    }
+    if (!queue->open() || sink->closed) {
+      producer->cancel();
+      co_return;
+    }
+    auto chunk = co_await producer->next();
+    if (!chunk.has_value()) {
+      sink->failed = true;
+      sink->ended = true;
+      queue->notify();
+      co_return;
+    }
+    if (!chunk.value().data.empty()) {
+      sink->buffered += chunk.value().data.size();
+      sink->chunks.push_back(std::move(chunk.value().data));
+      queue->notify();
+    }
+    if (chunk.value().end) {
+      sink->ended = true;
+      queue->notify();
+      co_return;
+    }
+  }
 }
 
 /**
@@ -330,6 +427,19 @@ class Http2Connection {
    */
   Http2Connection(int fd, SSL* ssl, const AsyncLogger& logger)
       : fd_(fd), ssl_(ssl), logger_(logger) {}
+
+  /** @brief Cancels any outstanding response producers before destruction. */
+  ~Http2Connection() {
+    for (auto& [ignored, stream] : streams_) {
+      (void)ignored;
+      if (stream.producer != nullptr) {
+        stream.producer->cancel();
+      }
+      if (stream.sink != nullptr) {
+        stream.sink->closed = true;
+      }
+    }
+  }
 
   /**
    * @brief Runs the preface handshake and frame loop to completion.
@@ -365,7 +475,13 @@ class Http2Connection {
       while (!completions_->items().empty()) {
         Completion completion = std::move(completions_->items().front());
         completions_->items().pop_front();
-        SubmitResponse(completion.stream_id, std::move(completion.response));
+        if (completion.kind == Completion::Kind::StreamStart) {
+          SubmitStream(completion.stream_id, std::move(completion.response),
+                       std::move(completion.sink),
+                       std::move(completion.producer));
+        } else {
+          SubmitResponse(completion.stream_id, std::move(completion.response));
+        }
       }
       PumpData();
       if (!out_.empty()) {
@@ -509,7 +625,25 @@ class Http2Connection {
     std::string payload;
     AppendUint32(payload, error_code);
     AppendFrame(out_, kRstStream, 0, stream_id, payload);
-    streams_.erase(stream_id);
+    CloseStream(stream_id);
+  }
+
+  /**
+   * @brief Cancels a stream's producer and releases its buffered state.
+   * @param stream_id Stream to close.
+   */
+  void CloseStream(std::uint32_t stream_id) {
+    const auto it = streams_.find(stream_id);
+    if (it == streams_.end()) {
+      return;
+    }
+    if (it->second.producer != nullptr) {
+      it->second.producer->cancel();
+    }
+    if (it->second.sink != nullptr) {
+      it->second.sink->closed = true;
+    }
+    streams_.erase(it);
   }
 
   /**
@@ -635,7 +769,7 @@ class Http2Connection {
           FailConnection(kProtocolError, "RST_STREAM on the connection");
           return false;
         }
-        streams_.erase(stream_id);
+        CloseStream(stream_id);
         return true;
       case kSettings:
         return HandleSettings(flags, stream_id, std::move(payload));
@@ -1116,15 +1250,12 @@ class Http2Connection {
   }
 
   /**
-   * @brief Converts a shared handler response into HEADERS and queued DATA.
-   * @param stream_id Target stream.
-   * @param response Finalized response.
+   * @brief Encodes response fields for one HPACK header block.
+   * @param response Finalized or streaming response head.
+   * @return Encoded field block.
    */
-  void SubmitResponse(std::uint32_t stream_id, HttpResponse response) {
-    const auto it = streams_.find(stream_id);
-    if (it == streams_.end() || it->second.headers_sent) {
-      return;
-    }
+  std::vector<std::uint8_t> EncodeResponseHeaders(
+      const HttpResponse& response) {
     HpackHeaders fields;
     fields.emplace_back(":status", H2Status(response.status));
     std::size_t at = 0;
@@ -1154,8 +1285,18 @@ class Http2Connection {
       }
       at = end + 2;
     }
-    const std::vector<std::uint8_t> encoded = encode_hpack(fields);
-    const bool has_body = !response.body.empty();
+    return encode_hpack(fields);
+  }
+
+  /**
+   * @brief Queues one HEADERS/CONTINUATION sequence.
+   * @param stream_id Target stream.
+   * @param encoded HPACK field block.
+   * @param end_stream Whether END_STREAM belongs on the last HEADERS frame.
+   */
+  void AppendHeaderFrames(std::uint32_t stream_id,
+                          const std::vector<std::uint8_t>& encoded,
+                          bool end_stream) {
     std::size_t offset = 0;
     bool first = true;
     do {
@@ -1166,7 +1307,7 @@ class Http2Connection {
       if (last) {
         flags = static_cast<std::uint8_t>(flags | kFlagEndHeaders);
       }
-      if (first && !has_body) {
+      if (end_stream && last) {
         flags = static_cast<std::uint8_t>(flags | kFlagEndStream);
       }
       const auto* data = reinterpret_cast<const char*>(encoded.data() + offset);
@@ -1175,13 +1316,54 @@ class Http2Connection {
       offset += count;
       first = false;
     } while (offset < encoded.size());
+  }
 
+  /**
+   * @brief Converts a shared handler response into HEADERS and queued DATA.
+   * @param stream_id Target stream.
+   * @param response Finalized response.
+   */
+  void SubmitResponse(std::uint32_t stream_id, HttpResponse response) {
+    const auto it = streams_.find(stream_id);
+    if (it == streams_.end() || it->second.headers_sent) {
+      return;
+    }
+    const std::vector<std::uint8_t> encoded = EncodeResponseHeaders(response);
+    const bool has_body = !response.body.empty();
+    AppendHeaderFrames(stream_id, encoded, !has_body);
     if (!has_body) {
       streams_.erase(it);
       return;
     }
     it->second.headers_sent = true;
     it->second.body = std::move(response.body);
+    it->second.offset = 0;
+  }
+
+  /**
+   * @brief Sends response headers for a streamed body without END_STREAM.
+   * @param stream_id Target stream.
+   * @param response Response head.
+   * @param sink Bounded body queue.
+   * @param producer Cancellable upstream source.
+   */
+  void SubmitStream(std::uint32_t stream_id, HttpResponse response,
+                    std::shared_ptr<StreamSink> sink,
+                    std::shared_ptr<HttpResponse::BodyProducer> producer) {
+    const auto it = streams_.find(stream_id);
+    if (it == streams_.end() || it->second.headers_sent) {
+      if (sink != nullptr) {
+        sink->closed = true;
+      }
+      producer->cancel();
+      return;
+    }
+    const std::vector<std::uint8_t> encoded = EncodeResponseHeaders(response);
+    AppendHeaderFrames(stream_id, encoded, false);
+    it->second.headers_sent = true;
+    it->second.sink = std::move(sink);
+    it->second.producer = std::move(producer);
+    it->second.body.clear();
     it->second.offset = 0;
   }
 
@@ -1201,12 +1383,69 @@ class Http2Connection {
         if (out_.size() >= kMaxOutputBytes || connection_window_ <= 0) {
           break;
         }
-        if (!stream.headers_sent || stream.offset >= stream.body.size()) {
+        if (!stream.headers_sent) {
+          continue;
+        }
+        if (stream.sink != nullptr && stream.sink->failed) {
+          stream.failed = true;
           continue;
         }
         const std::int64_t available =
             std::min(connection_window_, stream.send_window);
         if (available <= 0) {
+          continue;
+        }
+
+        if (stream.sink != nullptr) {
+          if (stream.offset >= stream.body.size()) {
+            stream.body.clear();
+            stream.offset = 0;
+            if (!stream.sink->chunks.empty()) {
+              stream.body = std::move(stream.sink->chunks.front());
+              stream.sink->chunks.pop_front();
+              stream.sink->buffered -= stream.body.size();
+            } else if (stream.sink->ended) {
+              AppendFrame(out_, kData, kFlagEndStream, id, {});
+              stream.body.clear();
+              stream.offset = 0;
+              stream.sink.reset();
+              stream.producer.reset();
+              progress = true;
+              continue;
+            } else {
+              continue;
+            }
+          }
+          const std::size_t remaining = stream.body.size() - stream.offset;
+          const std::size_t count = std::min<std::size_t>(
+              remaining, static_cast<std::size_t>(std::min<std::int64_t>(
+                             available, static_cast<std::int64_t>(
+                                            peer_max_frame_size_))));
+          if (count == 0) {
+            continue;
+          }
+          const bool last =
+              stream.sink->ended && stream.sink->chunks.empty() &&
+              stream.offset + count == stream.body.size();
+          const auto* data = reinterpret_cast<const char*>(
+              stream.body.data() + stream.offset);
+          AppendFrame(out_, kData,
+                      static_cast<std::uint8_t>(last ? kFlagEndStream : 0), id,
+                      std::string_view(data, count));
+          stream.offset += count;
+          connection_window_ -= static_cast<std::int64_t>(count);
+          stream.send_window -= static_cast<std::int64_t>(count);
+          if (last) {
+            stream.body.clear();
+            stream.offset = 0;
+            stream.sink.reset();
+            stream.producer.reset();
+          }
+          progress = true;
+          continue;
+        }
+
+        if (stream.offset >= stream.body.size()) {
           continue;
         }
         const std::size_t remaining = stream.body.size() - stream.offset;
@@ -1230,8 +1469,19 @@ class Http2Connection {
       }
     }
     for (auto it = streams_.begin(); it != streams_.end();) {
-      if (it->second.headers_sent &&
-          it->second.offset >= it->second.body.size()) {
+      if (it->second.failed) {
+        if (it->second.producer != nullptr) {
+          it->second.producer->cancel();
+        }
+        if (it->second.sink != nullptr) {
+          it->second.sink->closed = true;
+        }
+        std::string payload;
+        AppendUint32(payload, kInternalError);
+        AppendFrame(out_, kRstStream, 0, it->first, payload);
+        it = streams_.erase(it);
+      } else if (it->second.headers_sent && it->second.sink == nullptr &&
+                 it->second.offset >= it->second.body.size()) {
         it = streams_.erase(it);
       } else {
         ++it;

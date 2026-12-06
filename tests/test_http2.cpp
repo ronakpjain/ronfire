@@ -323,13 +323,52 @@ Task<void> ServeEcho(ProxyUpstream* upstream, std::string* captured_body) {
 
 /**
  * @param upstream Listener.
+ * @param streaming Whether to enable streamed responses.
  * @return A reverse-proxy config routing every host/path to @p upstream.
  */
-std::string ProxyConfig(const ProxyUpstream& upstream) {
+std::string ProxyConfig(const ProxyUpstream& upstream, bool streaming = false) {
   return "[plugin.reverse_proxy.api]\nprefix = /\nhost = localhost\n"
          "url = " + upstream.url() +
          "\ntimeout_seconds = 2\nmax_request_body_bytes = 1048576\n"
-         "max_response_bytes = 1048576\n";
+         "max_response_bytes = 1048576\n" +
+         (streaming ? "streaming = true\n" : "");
+}
+
+/**
+ * @brief Accepts one proxy request, sends a scripted SSE-like response, then
+ *        marks completion after a short delay.
+ * @param upstream Listener state.
+ * @param first Headers plus first chunk.
+ * @param second Later chunk plus terminator.
+ * @param[out] finished Set after the second write.
+ * @return A task completing after the exchange.
+ */
+Task<void> ServeStreamScript(ProxyUpstream* upstream, std::string first,
+                             std::string second, bool* finished) {
+  auto connection =
+      co_await ronfire::accept_once(upstream->listener, std::nullopt);
+  if (!connection.has_value()) {
+    co_return;
+  }
+  ++upstream->accepted;
+  std::string request;
+  auto deadline = Clock::now() + std::chrono::seconds(5);
+  while (request.find("\r\n\r\n") == std::string::npos) {
+    char chunk[4096];
+    auto got = co_await read_once(connection.value(), chunk, sizeof(chunk),
+                                  deadline);
+    if (!got.has_value() || got.value() == 0) {
+      ::close(connection.value());
+      co_return;
+    }
+    request.append(chunk, static_cast<std::size_t>(got.value()));
+  }
+  co_await write_all(connection.value(), first.data(), first.size(), deadline);
+  co_await sleep(std::chrono::milliseconds(150));
+  co_await write_all(connection.value(), second.data(), second.size(),
+                     deadline);
+  *finished = true;
+  ::close(connection.value());
 }
 
 /** @brief One stream's decoded response while a test reads frames. */
@@ -896,6 +935,71 @@ TEST(Http2, ReverseProxyUnframedBodyLimit) {
     ::shutdown(client_fd, SHUT_WR);
     const bool stopped = co_await WaitForServer(&server_done);
     co_return stopped && HeaderValue(state.headers, ":status") == "413";
+  };
+  EXPECT_TRUE(block_on(scenario()));
+}
+
+/** @brief Sends HTTP/2 DATA before the upstream streaming body completes. */
+TEST(Http2, ReverseProxyStreamsFirstChunk) {
+  ProxyUpstream upstream;
+  auto routes_result =
+      ronfire::RouteConfig::parse(ProxyConfig(upstream, /*streaming=*/true));
+  ronfire::DocumentRoot root =
+      ronfire::DocumentRoot::make(".", std::nullopt).value();
+  ronfire::TtlCache cache;
+  const ronfire::AsyncLogger logger;
+  bool finished = false;
+
+  SocketPair pair;
+  const int server_fd = pair.release_first();
+  const int client_fd = pair.second();
+  bool server_done = false;
+
+  auto scenario = [&]() -> Task<bool> {
+    EventLoop::current()->spawn(
+        RunServer(server_fd, &routes_result, &root, &cache, &logger,
+                  &server_done));
+    EventLoop::current()->spawn(ServeStreamScript(
+        &upstream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n4\r\none\n\r\n",
+        "4\r\ntwo\n\r\n0\r\n\r\n", &finished));
+    H2Client client(client_fd);
+    if (!co_await client.Start()) co_return false;
+    const ronfire::HpackHeaders request = {
+        {":method", "GET"}, {":scheme", "https"},
+        {":authority", "localhost"}, {":path", "/stream"}};
+    if (!co_await client.SendRequest(1, request, true)) co_return false;
+
+    ronfire::HpackDecoder decoder;
+    ResponseState state;
+    bool decode_error = false;
+    bool saw_data = false;
+    bool first_before_finish = false;
+    while (!state.ended) {
+      Frame frame;
+      if (!co_await client.ReadFrame(frame)) {
+        break;
+      }
+      if (frame.stream != 1) {
+        continue;
+      }
+      if (frame.type != 0 && frame.type != 1 && frame.type != 9) {
+        continue;
+      }
+      ApplyFrame(state, frame, decoder, decode_error);
+      if (frame.type == 0 && !saw_data) {
+        saw_data = true;
+        first_before_finish = !finished;
+      }
+    }
+    ::shutdown(client_fd, SHUT_WR);
+    const bool stopped = co_await WaitForServer(&server_done);
+    co_return !decode_error && state.ended && saw_data && first_before_finish &&
+              HeaderValue(state.headers, ":status") == "200" &&
+              HeaderValue(state.headers, "content-type") ==
+                  "text/event-stream" &&
+              state.body == "one\ntwo\n" && finished && stopped;
   };
   EXPECT_TRUE(block_on(scenario()));
 }
