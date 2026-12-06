@@ -160,7 +160,7 @@ runtime::Task<runtime::Expected<Response, Error>> perform(
  * The response head is available before the body completes. Body reads use a
  * per-chunk idle deadline rather than the absolute request deadline, so SSE
  * streams can stay open indefinitely while still detecting a stalled upstream.
- * Streaming ignores @ref Request::max_response_bytes; downstream writers apply
+ * Streaming ignores @c Request::max_response_bytes; downstream writers apply
  * bounded per-chunk buffering instead of accumulating the whole body.
  *
  * @param url Fixed origin.
