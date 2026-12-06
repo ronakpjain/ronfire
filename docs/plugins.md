@@ -150,6 +150,10 @@ Forwarding behavior:
 - Ordinary methods are forwarded; `CONNECT` is rejected with `405`.
 - `Content-Length` bodies are read exactly. Chunked request bodies are decoded,
   bounded, and sent upstream with an exact `Content-Length`.
+- HTTP/2 downstream bodies for this route are buffered by the HTTP/2 connection
+  owner and handed to the plugin through the same request body field; padding,
+  `END_STREAM`, `content-length`, the route limit, and the request timeout are
+  enforced before dispatch.
 - `Expect: 100-continue` receives an interim response only after valid bounded
   framing is known. Unsupported expectations get `417` and the connection is
   closed.

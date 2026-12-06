@@ -20,6 +20,9 @@ Supported:
 - HEADERS and CONTINUATION with the 16 KiB decoded header-list limit.
 - Requests with `:method`, `:path`, `:scheme`, and `:authority`, followed by
   ordinary request fields.
+- Bounded request bodies for opt-in routes such as `reverse_proxy`. HEADERS
+  without `END_STREAM` buffer DATA up to the handler's configured limit, honor
+  `content-length`, and dispatch only after `END_STREAM`.
 - Multiple concurrent client streams (up to 100 open streams) with the same
   GET/HEAD, routing, plugin, range, and HEAD behavior as HTTP/1.x.
 - DATA validation, connection and stream WINDOW_UPDATE accounting, PING,
@@ -29,9 +32,12 @@ Supported:
 
 Not supported:
 
-- Request bodies or trailers. A HEADERS frame without `END_STREAM` receives a
-  400 response; later DATA bytes are discarded. A `content-length` other than
-  zero is rejected.
+- Request bodies on routes that do not opt in. A HEADERS frame without
+  `END_STREAM` receives a 400 response for legacy routes; later DATA bytes are
+  discarded. A `content-length` other than zero on such a route is rejected or
+  produces an incomplete-body error.
+- Request trailers. DATA content is consumed and validated, but trailer fields
+  are not decoded or forwarded.
 - Server push, PRIORITY scheduling, extended CONNECT, and request
   prioritization.
 - Dynamic-table-based response compression or Huffman-coded output. Responses
@@ -89,16 +95,23 @@ connection window, the stream window, the peer's maximum frame size, and the
 output cap.
 
 Received DATA is consumed immediately and replenished with connection and
-stream WINDOW_UPDATE frames, including padding bytes. Request body bytes are
-discarded because bodies are unsupported, but their flow-control cost is still
-returned so a client cannot deadlock the connection window.
+stream WINDOW_UPDATE frames, including padding bytes and the pad-length byte.
+Opt-in request bodies are buffered per stream, excluding padding from the body
+while charging the full payload to flow control. A body that exceeds its
+route's configured limit receives 413; a length mismatch receives 400; an
+upload that does not finish within the request idle timeout receives 408.
+Bytes arriving after one of those responses are still consumed for flow
+control but do not affect other streams. Legacy routes continue to reject
+bodies without buffering them.
 
 ## Testing
 
 [`tests/test_http2.cpp`](../tests/test_http2.cpp) drives the connection owner
 over a non-blocking socket pair. It covers concurrent streams with 200/206/404
-responses, range handling, response HEADERS/DATA decoding, and two 200 KB
-bodies that require WINDOW_UPDATE replenishment. [`tests/test_hpack.cpp`](../tests/test_hpack.cpp)
+responses, range handling, response HEADERS/DATA decoding, two 200 KB bodies
+that require WINDOW_UPDATE replenishment, concurrent reverse-proxy request
+bodies with padding, per-stream legacy body rejection, and body length/limit
+failures. [`tests/test_hpack.cpp`](../tests/test_hpack.cpp)
 covers RFC 7541 representations, dynamic-table updates, size limits, malformed
 blocks, and encoder round trips.
 

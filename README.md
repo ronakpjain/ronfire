@@ -167,9 +167,11 @@ within the same 30 seconds and caps a single encoded block at 64 KiB. By
 default HTTP/1.x request bodies are unsupported: `Content-Length` and
 `Transfer-Encoding` are rejected. A `reverse_proxy` route opts in to bounded
 `Content-Length` and chunked bodies up to its configured limit. HTTP/2
-currently answers a request without `END_STREAM` with 400 and accepts only
-`content-length: 0`. HTTP/2 allows up to 100 concurrent client streams and
-keeps separate connection and per-stream flow-control windows.
+likewise accepts bodies only for opt-in routes, buffering DATA up to the same
+limit and honoring `content-length`, `END_STREAM`, padding-aware flow control,
+and the request idle timeout; legacy routes still receive 400 for a body.
+HTTP/2 allows up to 100 concurrent client streams and keeps separate
+connection and per-stream flow-control windows.
 
 HTTP/1.1 connections persist by default; HTTP/1.0 requires
 `Connection: keep-alive`. `Connection: close` takes priority in either version.
