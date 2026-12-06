@@ -81,21 +81,20 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
   -keyout key.pem -out cert.pem -subj '/CN=localhost' \
   -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1'
 ./build/ronfire --port 8443 --tls-cert cert.pem --tls-key key.pem --root ./static
-curl --fail --insecure https://localhost:8443/
+curl --fail --cacert cert.pem https://localhost:8443/
 ```
 
 The certificate file may contain a chain, with the leaf first. The key must be
 unencrypted PEM and match the certificate. TLS 1.2 is the minimum version.
 ALPN offers `h2` first and then `http/1.1`; a client that does not offer `h2`,
-or sends no ALPN extension, uses HTTP/1.x. Clients still verify the
-certificate and hostname; the sample above uses `--insecure` only because its
-certificate is self-signed. TLS and HTTP/2 are available only with `--port`,
-not the Unix socket.
+or sends no ALPN extension, uses HTTP/1.x. The sample uses `--cacert` to
+trust the local self-signed certificate while still verifying the hostname.
+TLS and HTTP/2 are available only with `--port`, not the Unix socket.
 
 Ask curl for HTTP/2 explicitly and confirm the negotiated version:
 
 ```sh
-curl --insecure --http2 -o /dev/null \
+curl --cacert cert.pem --http2 -o /dev/null \
   -w 'HTTP/%{http_version} %{http_code}\n' https://localhost:8443/
 ```
 
