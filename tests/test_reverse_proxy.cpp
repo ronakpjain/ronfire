@@ -212,6 +212,12 @@ TEST(ReverseProxy, ConfigValidation) {
                   "url = http://user@127.0.0.1/\ntimeout_seconds = 1\n"
                   "max_request_body_bytes = 1\nmax_response_bytes = 1\n"));
   EXPECT_TRUE(bad("[plugin.reverse_proxy.api]\nprefix = /api\n"
+                  "url = http://127.0.0.1:/\ntimeout_seconds = 1\n"
+                  "max_request_body_bytes = 1\nmax_response_bytes = 1\n"));
+  EXPECT_TRUE(bad("[plugin.reverse_proxy.api]\nprefix = /api\n"
+                  "url = http://::1/\ntimeout_seconds = 1\n"
+                  "max_request_body_bytes = 1\nmax_response_bytes = 1\n"));
+  EXPECT_TRUE(bad("[plugin.reverse_proxy.api]\nprefix = /api\n"
                   "host = example.com:8080\nurl = http://127.0.0.1/\n"
                   "timeout_seconds = 1\nmax_request_body_bytes = 1\n"
                   "max_response_bytes = 1\n"));

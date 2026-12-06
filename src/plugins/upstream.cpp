@@ -769,14 +769,26 @@ std::optional<Url> parse_url(const std::string& value, std::string& error) {
         return std::nullopt;
       }
       port = tail.substr(1);
+      if (port.empty()) {
+        error = "origin URL contains an empty port";
+        return std::nullopt;
+      }
     }
   } else {
-    const std::size_t colon = authority.rfind(':');
-    if (colon == std::string::npos) {
-      url.host = ToLower(authority);
+    const std::size_t first_colon = authority.find(':');
+    if (first_colon != std::string::npos) {
+      if (authority.find(':', first_colon + 1) != std::string::npos) {
+        error = "origin URL IPv6 hosts must use brackets";
+        return std::nullopt;
+      }
+      url.host = ToLower(authority.substr(0, first_colon));
+      port = authority.substr(first_colon + 1);
+      if (port.empty()) {
+        error = "origin URL contains an empty port";
+        return std::nullopt;
+      }
     } else {
-      url.host = ToLower(authority.substr(0, colon));
-      port = authority.substr(colon + 1);
+      url.host = ToLower(authority);
     }
   }
   if (url.host.empty()) {
