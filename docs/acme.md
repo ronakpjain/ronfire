@@ -63,9 +63,11 @@ Not implemented here:
 The concrete adapter in `upstream_transport.h` reuses `upstream::perform` for
 one bounded HTTP/1.1 request per call. It rejects methods other than GET, HEAD,
 and POST, enforces HTTPS unless a test-only plaintext override is enabled, and
-does not follow redirects or retain connections. It is not wired into a CLI,
-server listener, or renewal scheduler. Protocol tests use a fake transport and
-never contact a CA; adapter tests use only loopback.
+does not follow redirects. Completed requests may leave a reusable connection
+in the same per-origin idle pool used by `reverse_proxy`; the adapter itself
+holds no connection state. It is not wired into a CLI, server listener, or
+renewal scheduler. Protocol tests use a fake transport and never contact a CA;
+adapter tests use only loopback.
 
 ## Security and origin policy
 

@@ -183,6 +183,47 @@ upstream representation `Content-Length`. Redirects are returned unchanged.
 On the ordinary path, an upstream `101 Switching Protocols` is rejected with
 `502`; a validated WebSocket handshake takes the upgrade path instead.
 
+### Upstream connection reuse
+
+Ordinary upstream requests use HTTP/1.1 keep-alive. ronfire keeps a small idle
+pool keyed only by origin scheme, host, and effective port. Every
+`reverse_proxy` instance that points at the same origin shares those
+connections, and so do ACME fetches. No route, instance, or request state is
+stored with a pooled connection: `Host` is rebuilt from the configured origin,
+and all end-to-end headers (including any `Authorization` removed by a route's
+authentication gate) are rebuilt per request before checkout. That per-request
+construction is why sharing a pool across routes on one origin cannot leak
+credentials or route-specific fields.
+
+The defaults are eight idle connections per origin and a 60-second idle
+timeout. Expiry is lazy: there is no background timer, so expired or dead
+connections may stay open until the next checkout or return, but they are
+never handed to a request. The oldest idle connection is evicted when the
+per-origin bound is exceeded.
+
+A connection returns to the pool only after a response reaches a clean message
+boundary:
+
+- The complete body was consumed, with either `Content-Length` or chunked
+  framing.
+- No `Connection: close` token was sent by the backend and no unexpected bytes
+  remain buffered.
+- The response was HTTP/1.1, or HTTP/1.0 with an explicit
+  `Connection: keep-alive`.
+- The exchange was not a protocol upgrade.
+
+Close-delimited bodies, `Connection: close`, an unread body remainder, stream
+cancellation, an upstream error, a timeout, and WebSocket upgrade handoffs all
+close the connection instead. Buffered responses return their connection when
+the response is complete; streamed responses return it when the body producer
+reaches its final chunk.
+
+Before reuse, the pooled connection is checked for EOF, reset, or stray bytes.
+A dead connection is discarded and one fresh connection is opened. If a pooled
+connection fails while the request is still being written, the transport also
+discards it and tries one fresh connection, but only when no request body bytes
+were sent. A request whose body was partly written is never retried.
+
 ### WebSocket upgrades
 
 A valid RFC 6455 handshake on a `reverse_proxy` route is relayed to the fixed
@@ -245,7 +286,8 @@ With streaming enabled:
 - `timeout_seconds` becomes the idle timeout for each upstream read; a
   long-lived SSE stream can remain open while still failing a stalled upstream.
 - A downstream write failure, stream reset, or connection close cancels the
-  producer and releases the upstream connection.
+  producer and closes the upstream connection. A fully consumed, cleanly framed
+  body instead returns the connection to the idle pool described above.
 - `max_response_bytes` is not used in this mode. Buffering is bounded by the
   per-chunk and per-stream queues, not by a total response size.
 
@@ -337,8 +379,9 @@ Limitations:
 - Buffered mode (the default) accumulates the complete response. Streaming
   mode streams ordinary responses; WebSocket upgrades use the bounded byte
   relay instead of response streaming.
-- There is no automatic retry, connection reuse, caching, compression
-  handling, or redirect following.
+- There is no caching, compression handling, or redirect following. The only
+  automatic retry is replacing a failed pooled connection before any request
+  body bytes are sent, as described under upstream connection reuse.
 - HTTP/1.1 is used to the upstream; HTTP/2 upstreams are not supported.
 - Path rewriting is limited to the configured origin base path/query.
   WebSocket proxying is a pure byte relay with no frame or Close handling.

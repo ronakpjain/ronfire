@@ -25,10 +25,11 @@ struct UpstreamTransportOptions {
  * @brief Concrete ACME transport using the verified upstream HTTP client.
  *
  * The adapter performs one fixed-origin request through
- * @c upstream::perform. It does not follow redirects, retain connections, or
- * bypass the upstream TLS trust and hostname checks. The caller supplies an
- * absolute URL; its path and query become the HTTP target and its authority is
- * used for @c Host and TLS verification.
+ * @c upstream::perform. It does not follow redirects or bypass the upstream
+ * TLS trust and hostname checks, and it owns no connection state. A completed
+ * request may return its connection to the shared per-origin idle pool. The
+ * caller supplies an absolute URL; its path and query become the HTTP target
+ * and its authority is used for @c Host and TLS verification.
  *
  * The adapter is stateless and may be shared by one event-loop thread. It does
  * not own the request body after the coroutine completes.
