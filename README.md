@@ -232,5 +232,10 @@ the runtime guide explains scheduling, I/O, and task ownership. See
 [`tests/`](tests/) for test and benchmark code, and the
 [plugin guide](docs/plugins.md#add-a-compiled-in-plugin) for extension points.
 
-Use `type(scope): describe the change` for commit subjects, for example
-`docs(readme): clarify socket setup`.
+Use a single-line commit message in the form `type(scope): describe the change`,
+for example `docs(readme): clarify socket setup`. Leave the message body empty.
+CI checks new commits; enable the same check locally from the repository root:
+
+```sh
+git config --local core.hooksPath "$(git rev-parse --show-toplevel)/.githooks"
+```
