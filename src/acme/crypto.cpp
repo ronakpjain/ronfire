@@ -497,11 +497,13 @@ runtime::Expected<std::string, std::string> make_csr_der(
       GENERAL_NAME_free(entry);
       return Result::fail(CryptoError("cannot allocate a DNS name value"));
     }
-    if (ASN1_STRING_set(text, name.data(), static_cast<int>(name.size())) != 1) {
+    char* const dns_name = OPENSSL_strdup(name.c_str());
+    if (dns_name == nullptr) {
       ASN1_IA5STRING_free(text);
       GENERAL_NAME_free(entry);
       return Result::fail(CryptoError("cannot set a DNS name value"));
     }
+    ASN1_STRING_set0(text, dns_name, static_cast<int>(name.size()));
     GENERAL_NAME_set0_value(entry, GEN_DNS, text);
     if (sk_GENERAL_NAME_push(names.get(), entry) <= 0) {
       GENERAL_NAME_free(entry);

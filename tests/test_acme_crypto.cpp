@@ -331,9 +331,13 @@ TEST(AcmeCrypto, CsrContainsDnsSubjectAltNamesAndVerifies) {
         GENERAL_NAME_get0_value(entry, &type));
     EXPECT_EQ(type, GEN_DNS);
     ASSERT_TRUE(value != nullptr);
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+    const std::size_t length = ASN1_STRING_get_length(value);
+#else
+    const auto length = static_cast<std::size_t>(ASN1_STRING_length(value));
+#endif
     found.emplace_back(
-        reinterpret_cast<const char*>(ASN1_STRING_get0_data(value)),
-        static_cast<std::size_t>(ASN1_STRING_length(value)));
+        reinterpret_cast<const char*>(ASN1_STRING_get0_data(value)), length);
   }
   GENERAL_NAMES_free(subject_alt_names);
   sk_X509_EXTENSION_pop_free(extensions, X509_EXTENSION_free);
