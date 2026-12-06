@@ -16,6 +16,13 @@ endif()
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS SSL Crypto)
 
+add_library(ronfire_runtime STATIC
+  src/runtime/loop.cpp
+  src/runtime/io.cpp
+)
+target_include_directories(ronfire_runtime PUBLIC src)
+target_link_libraries(ronfire_runtime PUBLIC Threads::Threads)
+
 add_library(ronfire_lib STATIC
   src/acme/challenges.cpp
   src/acme/client.cpp
@@ -35,8 +42,6 @@ add_library(ronfire_lib STATIC
   src/plugins/reverse_proxy.cpp
   src/plugins/upstream.cpp
   src/redirect.cpp
-  src/runtime/loop.cpp
-  src/runtime/io.cpp
   src/server.cpp
   src/static_files.cpp
   src/tls.cpp
@@ -45,7 +50,7 @@ add_library(ronfire_lib STATIC
   src/websocket.cpp
 )
 target_include_directories(ronfire_lib PUBLIC src)
-target_link_libraries(ronfire_lib PUBLIC Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
+target_link_libraries(ronfire_lib PUBLIC ronfire_runtime OpenSSL::SSL OpenSSL::Crypto)
 
 add_executable(ronfire src/main.cpp)
 target_link_libraries(ronfire PRIVATE ronfire_lib)
