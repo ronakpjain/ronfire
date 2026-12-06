@@ -302,9 +302,9 @@ runtime::Expected<HttpRequest, RequestReadError> parse_http_request(
  * @brief Parses one request header block under an explicit body policy.
  *
  * With @c RequestBodyPolicy::Allow, unambiguous @c Content-Length or chunked
- * framing is recorded in @ref HttpRequest::framing. Conflicting duplicate
- * lengths, transfer codings other than a single @c chunked token, and
- * simultaneous @c Transfer-Encoding and @c Content-Length are always rejected.
+ * framing is recorded in @c request.framing. Conflicting duplicate lengths,
+ * transfer codings other than a single @c chunked token, and simultaneous
+ * @c Transfer-Encoding and @c Content-Length are always rejected.
  *
  * @param bytes One complete block ending in CRLF CRLF.
  * @param policy Whether body framing is accepted.

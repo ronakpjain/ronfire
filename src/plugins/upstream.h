@@ -77,7 +77,10 @@ struct Response {
   std::vector<std::pair<std::string, std::string>> headers; ///< Wire order.
   std::vector<std::uint8_t> body; ///< Decoded body, empty for HEAD/204/304.
 
-  /** @return The first matching header value, or @c nullopt if absent. */
+  /**
+   * @param name Header name to find.
+   * @return The first matching header value, or @c nullopt if absent.
+   */
   std::optional<std::string> header(const std::string& name) const;
 };
 

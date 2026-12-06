@@ -107,7 +107,11 @@ class PluginHandler {
   virtual std::optional<std::string> host() const { return std::nullopt; }
   /** @return Whether route() is a path prefix rather than an exact path. */
   virtual bool is_prefix_route() const { return false; }
-  /** @return Whether the handler accepts non-GET/HEAD request methods. */
+  /**
+   * @brief Checks whether the handler accepts a request method.
+   * @param method Request method as received.
+   * @return Whether the method may be dispatched to this handler.
+   */
   virtual bool accepts_method(const std::string& method) const {
     return method == "GET" || method == "HEAD";
   }
