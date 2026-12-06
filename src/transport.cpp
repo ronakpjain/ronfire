@@ -2,6 +2,7 @@
 
 #include "transport.h"
 
+#include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -10,6 +11,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -54,6 +56,72 @@ runtime::Expected<int> create_socket(const std::string& socket_path) {
   }
   runtime::set_nonblocking(fd);
   return runtime::Expected<int>::ok(fd);
+}
+
+namespace {
+
+/**
+ * @brief Creates, binds, and listens on one wildcard TCP address family.
+ * @param family Address family, @c AF_INET6 or @c AF_INET.
+ * @param port TCP port to bind.
+ * @param[out] error Last system error on failure.
+ * @return A configured listener descriptor, or -1 on failure.
+ */
+int BindTcpWildcard(int family, int port, int& error) {
+  const int fd = ::socket(family, SOCK_STREAM, 0);
+  if (fd < 0) {
+    error = errno;
+    return -1;
+  }
+  int one = 1;
+  ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  if (family == AF_INET6) {
+    // Accept IPv4-mapped clients where the platform supports dual stacking.
+    int zero = 0;
+    ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
+  }
+  sockaddr_storage storage{};
+  socklen_t length = 0;
+  if (family == AF_INET6) {
+    auto& address = reinterpret_cast<sockaddr_in6&>(storage);
+    address.sin6_family = AF_INET6;
+    address.sin6_addr = in6addr_any;
+    address.sin6_port = htons(static_cast<std::uint16_t>(port));
+    length = sizeof(address);
+  } else {
+    auto& address = reinterpret_cast<sockaddr_in&>(storage);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons(static_cast<std::uint16_t>(port));
+    length = sizeof(address);
+  }
+  if (::bind(fd, reinterpret_cast<const sockaddr*>(&storage), length) != 0) {
+    error = errno;
+    ::close(fd);
+    return -1;
+  }
+  if (::listen(fd, SOMAXCONN) != 0) {
+    error = errno;
+    ::close(fd);
+    return -1;
+  }
+  runtime::set_nonblocking(fd);
+  return fd;
+}
+
+}  // namespace
+
+runtime::Expected<int> create_tcp_socket(int port) {
+  int error = EAFNOSUPPORT;
+  const int dual_stack = BindTcpWildcard(AF_INET6, port, error);
+  if (dual_stack >= 0) {
+    return runtime::Expected<int>::ok(dual_stack);
+  }
+  const int ipv4 = BindTcpWildcard(AF_INET, port, error);
+  if (ipv4 >= 0) {
+    return runtime::Expected<int>::ok(ipv4);
+  }
+  return runtime::Expected<int>::fail(runtime::IoError{error, false});
 }
 
 runtime::Task<runtime::Expected<int>> accept_once(

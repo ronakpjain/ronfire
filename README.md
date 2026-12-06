@@ -5,9 +5,10 @@
 
 **A Unix socket web server for static sites and fixed upstream routes.**
 
-ronfire runs on Linux and macOS and is built with C++20. Connect directly
-over the socket for local use, or put a reverse proxy such as Caddy in front
-to serve a site over HTTPS.
+ronfire runs on Linux and macOS and is built with C++20. It listens on a Unix
+socket by default, or directly on a TCP port with `--port`. Connect over the
+socket for local use, bind TCP for network access, or put a reverse proxy such
+as Caddy in front to terminate HTTPS.
 
 [Quick start](#quick-start) · [Configuration](#configuration) ·
 [Deployment](#deployment) · [Development](#development)
@@ -16,6 +17,8 @@ to serve a site over HTTPS.
 
 - **Static sites:** directory indexes, extensionless URLs, MIME types, and
   in-memory file caching.
+- **Listeners:** Unix stream socket by default, or a direct TCP port with
+  `--port`.
 - **HTTP:** HTTP/1.0 and HTTP/1.1, `GET` and `HEAD`, persistent connections,
   and single byte-range responses.
 - **Upstream routes:** a compiled-in plugin for fixed HTTP or HTTPS
@@ -53,6 +56,18 @@ In another terminal, request the sample page over the socket:
 curl --fail --unix-socket /tmp/ronfire.sock http://localhost/
 ```
 
+To serve the same site directly on a TCP port instead, replace the socket
+path with `--port`:
+
+```sh
+./build/ronfire --port 8080 --root ./static
+curl --fail http://localhost:8080/
+```
+
+The TCP listener binds the wildcard address on all interfaces. Use a firewall
+or a loopback-only reverse proxy when the site should not be reachable from
+other hosts.
+
 For a prebuilt Linux x86-64 binary, see the [latest release](https://github.com/ronakpjain/ronfire/releases/latest).
 
 ## Configuration
@@ -60,16 +75,18 @@ For a prebuilt Linux x86-64 binary, see the [latest release](https://github.com/
 ### Command line
 
 ```text
-ronfire [socket-path] [--root PATH] [--config PATH]
+ronfire [socket-path] [--port PORT] [--root PATH] [--config PATH]
 ```
 
 | Argument | Default | Description |
 | --- | --- | --- |
-| `socket-path` | `/tmp/ronfire.sock` | Socket to bind. Its parent directory must exist. Startup unlinks any existing entry at this path. |
+| `socket-path` | `/tmp/ronfire.sock` | Unix socket to bind. Its parent directory must exist. Startup unlinks any existing entry at this path. |
+| `--port PORT` | Off | Bind a TCP listener on this port instead of a Unix socket. The wildcard address accepts IPv6 and, through a dual-stack listener, IPv4 clients. |
 | `--root PATH` | Current directory | Document root for static files. Use a directory containing only files intended for serving. |
 | `--config PATH` | `./ronfire.conf` | Plugin configuration loaded at startup. The default file is optional; an explicitly supplied file must be readable. |
 
-Both named options also accept `--option=PATH`.
+Path and port options also accept `--option=VALUE`. A positional socket path
+and `--port` are mutually exclusive.
 
 ### Static files
 

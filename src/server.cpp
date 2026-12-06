@@ -165,10 +165,13 @@ runtime::Task<void> run(std::vector<std::string> args) {
     throw std::runtime_error(document_root.error());
   }
   const AsyncLogger logger;
-  auto listener = create_socket(options.socket_path);
+  auto listener = options.port.has_value()
+                      ? create_tcp_socket(*options.port)
+                      : create_socket(options.socket_path);
   if (!listener.has_value()) {
-    throw std::runtime_error("could not create ronfire Unix socket: " +
-                             std::string(std::strerror(listener.error().err)));
+    throw std::runtime_error(
+        std::string("could not create ronfire listener: ") +
+        std::strerror(listener.error().err));
   }
   for (;;) {
     auto accepted = co_await accept_once(listener.value(), std::nullopt);

@@ -6,6 +6,33 @@
 #include <utility>
 
 namespace ronfire {
+namespace {
+
+/**
+ * @brief Parses a decimal TCP port.
+ * @param text Port text without a sign.
+ * @param[out] port Parsed port, unchanged on failure.
+ * @return Whether the text is a decimal port in the range 0-65535.
+ */
+bool ParsePort(const std::string& text, int& port) {
+  if (text.empty() || text.size() > 5) {
+    return false;
+  }
+  int value = 0;
+  for (char c : text) {
+    if (c < '0' || c > '9') {
+      return false;
+    }
+    value = value * 10 + (c - '0');
+  }
+  if (value > 65535) {
+    return false;
+  }
+  port = value;
+  return true;
+}
+
+}  // namespace
 
 runtime::Expected<Args, std::string> parse_args(
     const std::vector<std::string>& args) {
@@ -16,16 +43,28 @@ runtime::Expected<Args, std::string> parse_args(
     const std::string& arg = args[i];
     const auto equals = arg.find('=');
     const auto flag = std::string_view(arg).substr(0, equals);
-    if (flag == "--config" || flag == "--root") {
+    if (flag == "--config" || flag == "--root" || flag == "--port") {
       const bool is_config = flag == "--config";
-      std::string& path = is_config ? parsed.config_path : parsed.root_path;
+      const bool is_port = flag == "--port";
+      std::string value;
       if (equals == std::string::npos && i + 1 < args.size()) {
-        path = args[++i];
+        value = args[++i];
       } else if (equals != std::string::npos && equals + 1 < arg.size()) {
-        path = arg.substr(equals + 1);
+        value = arg.substr(equals + 1);
       } else {
-        return Result::fail(std::string(flag) + " requires a path");
+        return Result::fail(std::string(flag) +
+                            (is_port ? " requires a port" : " requires a path"));
       }
+      if (is_port) {
+        int port = 0;
+        if (!ParsePort(value, port)) {
+          return Result::fail("invalid port: " + value);
+        }
+        parsed.port = port;
+        continue;
+      }
+      std::string& path = is_config ? parsed.config_path : parsed.root_path;
+      path = std::move(value);
       if (is_config) {
         parsed.config_explicit = true;
       }
@@ -37,6 +76,9 @@ runtime::Expected<Args, std::string> parse_args(
       parsed.socket_path = arg;
       have_socket = true;
     }
+  }
+  if (have_socket && parsed.port.has_value()) {
+    return Result::fail("cannot combine a socket path with --port");
   }
   return Result::ok(std::move(parsed));
 }

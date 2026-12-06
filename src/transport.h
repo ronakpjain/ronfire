@@ -40,6 +40,20 @@ class AsyncLogger {
 runtime::Expected<int> create_socket(const std::string& socket_path);
 
 /**
+ * @brief Opens, binds, and listens on a TCP socket.
+ *
+ * Prefers a dual-stack IPv6 wildcard listener so both IPv6 and IPv4 clients
+ * can connect, falling back to an IPv4 wildcard listener when IPv6 is
+ * unavailable. The listener is set to non-blocking mode on a best-effort
+ * basis.
+ *
+ * @param port TCP port in the range 0-65535, where zero asks the kernel to
+ *             choose an ephemeral port.
+ * @return A listener descriptor owned by the caller, or an I/O error.
+ */
+runtime::Expected<int> create_tcp_socket(int port);
+
+/**
  * @brief Accepts one connection, waiting for readiness if needed.
  * @param listener_fd Borrowed non-blocking listener.
  * @param deadline Absolute readiness deadline, or @c nullopt to wait indefinitely.
