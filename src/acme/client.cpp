@@ -1,0 +1,796 @@
+/** @file acme/client.cpp @brief RFC 8555 directory, nonce, and account client. */
+
+#include "acme/client.h"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <utility>
+
+namespace ronfire::acme {
+namespace {
+
+/** @brief Maximum accepted absolute URL length. */
+constexpr std::size_t kMaxUrlBytes = 4096;
+
+/** @brief Maximum accepted Replay-Nonce length. */
+constexpr std::size_t kMaxNonceBytes = 1024;
+
+/** @brief Parsed endpoint origin and the fields needed to compare it. */
+struct AcmeUrl {
+  std::string origin; ///< Canonical @c https://host[:port] origin.
+};
+
+/**
+ * @param status HTTP status code.
+ * @return Whether the status is in the 2xx range.
+ */
+bool IsSuccess(int status) { return status >= 200 && status < 300; }
+
+/**
+ * @param kind Error category.
+ * @param detail Diagnostic text.
+ * @return An error carrying both fields.
+ */
+Error MakeError(Error::Kind kind, std::string detail) {
+  Error error;
+  error.kind = kind;
+  error.detail = std::move(detail);
+  return error;
+}
+
+/** @return A fold of one ASCII letter to lowercase. */
+char ToLowerAscii(char character) {
+  return (character >= 'A' && character <= 'Z')
+             ? static_cast<char>(character + ('a' - 'A'))
+             : character;
+}
+
+/**
+ * @brief Validates one hostname label or bracketed IPv6 literal.
+ * @param host Host text, including brackets for IPv6.
+ * @return Whether the host is restricted to characters valid in ACME URLs.
+ */
+bool IsValidHost(std::string_view host) {
+  if (host.empty()) {
+    return false;
+  }
+  if (host.front() == '[') {
+    if (host.size() < 3 || host.back() != ']') {
+      return false;
+    }
+    for (std::size_t index = 1; index + 1 < host.size(); ++index) {
+      const char character = host[index];
+      const bool hex = (character >= '0' && character <= '9') ||
+                       (character >= 'a' && character <= 'f') ||
+                       (character >= 'A' && character <= 'F');
+      if (!hex && character != ':' && character != '.') {
+        return false;
+      }
+    }
+    return true;
+  }
+  for (const char character : host) {
+    const bool allowed = (character >= '0' && character <= '9') ||
+                         (character >= 'a' && character <= 'z') ||
+                         (character >= 'A' && character <= 'Z') ||
+                         character == '-' || character == '.';
+    if (!allowed) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * @brief Parses an absolute lowercase-HTTPS URL and normalizes its origin.
+ *
+ * User information, fragments, whitespace, control bytes, backslashes,
+ * unbracketed IPv6 literals, and non-HTTPS schemes are rejected. The default
+ * port is omitted from the canonical origin so equivalent spellings compare
+ * equal.
+ *
+ * @param value Borrowed URL text.
+ * @param[out] parsed Receives the canonical origin on success.
+ * @param[out] error Receives a diagnostic on failure.
+ * @return Whether the URL is acceptable.
+ */
+bool ParseAcmeUrl(std::string_view value, AcmeUrl& parsed, std::string& error) {
+  if (value.empty()) {
+    error = "URL is empty";
+    return false;
+  }
+  if (value.size() > kMaxUrlBytes) {
+    error = "URL exceeds the byte limit";
+    return false;
+  }
+  if (value.substr(0, 8) != "https://") {
+    error = "URL must use lowercase https://";
+    return false;
+  }
+  if (value.find('#') != std::string_view::npos) {
+    error = "URL must not contain a fragment";
+    return false;
+  }
+  if (value.find('\\') != std::string_view::npos) {
+    error = "URL must not contain a backslash";
+    return false;
+  }
+  for (const char character : value) {
+    const unsigned char byte = static_cast<unsigned char>(character);
+    if (byte <= 0x20 || byte == 0x7F) {
+      error = "URL contains whitespace or a control byte";
+      return false;
+    }
+  }
+  const std::string_view remainder = value.substr(8);
+  const std::size_t authority_end = remainder.find_first_of("/?");
+  const std::string_view authority =
+      remainder.substr(0, authority_end == std::string_view::npos
+                              ? remainder.size()
+                              : authority_end);
+  if (authority.empty()) {
+    error = "URL has no authority";
+    return false;
+  }
+  if (authority.find('@') != std::string_view::npos) {
+    error = "URL must not contain user information";
+    return false;
+  }
+
+  std::string_view host;
+  std::string_view port;
+  if (authority.front() == '[') {
+    const std::size_t close = authority.find(']');
+    if (close == std::string_view::npos || close == 1) {
+      error = "URL has an invalid IPv6 literal";
+      return false;
+    }
+    host = authority.substr(0, close + 1);
+    if (close + 1 < authority.size()) {
+      if (authority[close + 1] != ':') {
+        error = "URL has trailing authority text";
+        return false;
+      }
+      port = authority.substr(close + 2);
+      if (port.empty()) {
+        error = "URL has an empty port";
+        return false;
+      }
+    }
+  } else {
+    const std::size_t colon = authority.rfind(':');
+    if (colon != std::string_view::npos) {
+      if (authority.find(':') != colon) {
+        error = "URL has an unbracketed IPv6 literal";
+        return false;
+      }
+      host = authority.substr(0, colon);
+      port = authority.substr(colon + 1);
+      if (port.empty()) {
+        error = "URL has an empty port";
+        return false;
+      }
+    } else {
+      host = authority;
+    }
+  }
+  if (!IsValidHost(host) || host.size() > 253) {
+    error = "URL has an invalid host";
+    return false;
+  }
+
+  std::string normalized_port = "443";
+  if (!port.empty()) {
+    std::uint32_t port_value = 0;
+    for (const char character : port) {
+      if (character < '0' || character > '9') {
+        error = "URL port is not numeric";
+        return false;
+      }
+      port_value = port_value * 10 + static_cast<std::uint32_t>(character - '0');
+      if (port_value > 65535) {
+        error = "URL port is out of range";
+        return false;
+      }
+    }
+    if (port_value == 0) {
+      error = "URL port is out of range";
+      return false;
+    }
+    normalized_port = std::to_string(port_value);
+  }
+  std::string normalized_host(host);
+  for (char& character : normalized_host) {
+    character = ToLowerAscii(character);
+  }
+  parsed.origin = "https://" + normalized_host;
+  if (normalized_port != "443") {
+    parsed.origin += ":" + normalized_port;
+  }
+  return true;
+}
+
+/**
+ * @brief Appends a quoted JSON string using RFC 8259 escaping.
+ *
+ * Only the escapes required by JSON are produced. UTF-8 bytes are passed
+ * through unchanged; callers only supply URLs, nonces, identifiers, and
+ * contact URIs, never arbitrary binary data.
+ *
+ * @param[out] output Destination text.
+ * @param value Borrowed string bytes.
+ */
+void AppendJsonString(std::string& output, std::string_view value) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  output.push_back('"');
+  for (const char character : value) {
+    const unsigned char byte = static_cast<unsigned char>(character);
+    switch (character) {
+      case '"':
+        output += "\\\"";
+        break;
+      case '\\':
+        output += "\\\\";
+        break;
+      case '\b':
+        output += "\\b";
+        break;
+      case '\f':
+        output += "\\f";
+        break;
+      case '\n':
+        output += "\\n";
+        break;
+      case '\r':
+        output += "\\r";
+        break;
+      case '\t':
+        output += "\\t";
+        break;
+      default:
+        if (byte < 0x20) {
+          output += "\\u00";
+          output.push_back(kHex[(byte >> 4) & 0x0F]);
+          output.push_back(kHex[byte & 0x0F]);
+        } else {
+          output.push_back(character);
+        }
+        break;
+    }
+  }
+  output.push_back('"');
+}
+
+/** @brief Parsed ACME problem document fields used by this client. */
+struct ProblemInfo {
+  std::string type;   ///< Problem type URN.
+  std::string detail; ///< Human-readable detail, or empty.
+};
+
+/**
+ * @param body Bounded response body.
+ * @param max_bytes Parser limit.
+ * @return Problem fields when the body is a JSON object with a string type.
+ */
+std::optional<ProblemInfo> ParseProblem(std::string_view body,
+                                        std::size_t max_bytes) {
+  if (body.empty() || body.size() > max_bytes) {
+    return std::nullopt;
+  }
+  JsonLimits limits;
+  limits.max_bytes = max_bytes;
+  auto parsed = parse_json(body, limits);
+  if (!parsed.has_value() || !parsed.value().is_object()) {
+    return std::nullopt;
+  }
+  const JsonValue* type = parsed.value().member("type");
+  if (type == nullptr || !type->is_string()) {
+    return std::nullopt;
+  }
+  ProblemInfo problem;
+  problem.type = std::string(type->string().value());
+  const JsonValue* detail = parsed.value().member("detail");
+  if (detail != nullptr && detail->is_string()) {
+    problem.detail = std::string(detail->string().value());
+  }
+  return problem;
+}
+
+/**
+ * @param response Non-success response.
+ * @param max_bytes JSON body limit.
+ * @return A status error enriched with any ACME problem document.
+ */
+Error StatusError(const HttpResponse& response, std::size_t max_bytes) {
+  Error error;
+  error.kind = Error::Kind::HttpStatus;
+  error.http_status = response.status;
+  if (auto problem = ParseProblem(response.body, max_bytes)) {
+    error.problem_type = std::move(problem->type);
+    error.detail = problem->detail.empty() ? "ACME request failed"
+                                           : std::move(problem->detail);
+  } else {
+    error.detail = "unexpected HTTP status";
+  }
+  return error;
+}
+
+/**
+ * @param response Candidate response.
+ * @param max_bytes JSON body limit.
+ * @return Whether the response carries an ACME badNonce problem.
+ */
+bool IsBadNonce(const HttpResponse& response, std::size_t max_bytes) {
+  auto problem = ParseProblem(response.body, max_bytes);
+  return problem.has_value() &&
+         problem->type == "urn:ietf:params:acme:error:badNonce";
+}
+
+/**
+ * @param nonce Candidate Replay-Nonce header value.
+ * @return Whether the value is nonempty, bounded, and printable ASCII.
+ */
+bool IsValidNonce(std::string_view nonce) {
+  if (nonce.empty() || nonce.size() > kMaxNonceBytes) {
+    return false;
+  }
+  for (const char character : nonce) {
+    const unsigned char byte = static_cast<unsigned char>(character);
+    if (byte <= 0x20 || byte >= 0x7F) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * @param kind Transport failure category.
+ * @return The protocol client category used for that failure.
+ */
+Error::Kind MapTransportKind(TransportError::Kind kind) {
+  switch (kind) {
+    case TransportError::Kind::Timeout:
+      return Error::Kind::Timeout;
+    case TransportError::Kind::Protocol:
+    case TransportError::Kind::TooLarge:
+      return Error::Kind::Protocol;
+    case TransportError::Kind::Connect:
+    case TransportError::Kind::Tls:
+    case TransportError::Kind::Io:
+      return Error::Kind::Transport;
+  }
+  return Error::Kind::Transport;
+}
+
+/**
+ * @param body Bounded JSON body.
+ * @param max_bytes Parser limit.
+ * @return Parsed JSON or a client error.
+ */
+runtime::Expected<JsonValue, Error> ParseJsonBody(std::string_view body,
+                                                 std::size_t max_bytes) {
+  using Result = runtime::Expected<JsonValue, Error>;
+  if (body.size() > max_bytes) {
+    return Result::fail(
+        MakeError(Error::Kind::Protocol, "response body exceeds the JSON limit"));
+  }
+  JsonLimits limits;
+  limits.max_bytes = max_bytes;
+  auto parsed = parse_json(body, limits);
+  if (!parsed.has_value()) {
+    return Result::fail(
+        MakeError(Error::Kind::Json, parsed.error()));
+  }
+  return Result::ok(std::move(parsed).value());
+}
+
+/**
+ * @param object Parsed JSON object.
+ * @param key Required member name.
+ * @param context Field description for diagnostics.
+ * @return The string value or a protocol error.
+ */
+runtime::Expected<std::string, Error> RequiredString(const JsonValue& object,
+                                                     std::string_view key,
+                                                     const char* context) {
+  using Result = runtime::Expected<std::string, Error>;
+  const JsonValue* member = object.member(key);
+  if (member == nullptr || !member->is_string()) {
+    return Result::fail(MakeError(
+        Error::Kind::Protocol,
+        std::string(context) + " is missing or not a string"));
+  }
+  return Result::ok(std::string(member->string().value()));
+}
+
+}  // namespace
+
+std::string Error::message() const {
+  std::string result;
+  switch (kind) {
+    case Kind::InvalidInput:
+      result = "invalid input";
+      break;
+    case Kind::Url:
+      result = "URL policy";
+      break;
+    case Kind::Transport:
+      result = "transport";
+      break;
+    case Kind::Timeout:
+      result = "timeout";
+      break;
+    case Kind::HttpStatus:
+      result = "HTTP status";
+      break;
+    case Kind::Json:
+      result = "JSON";
+      break;
+    case Kind::Protocol:
+      result = "protocol";
+      break;
+    case Kind::Nonce:
+      result = "nonce";
+      break;
+  }
+  if (http_status != 0) {
+    result += " " + std::to_string(http_status);
+  }
+  if (!problem_type.empty()) {
+    result += " " + problem_type;
+  }
+  if (!detail.empty()) {
+    result += ": " + detail;
+  }
+  return result;
+}
+
+Client::Client(ClientOptions options, Es256Key account_key,
+               HttpTransport& transport)
+    : options_(options),
+      key_(std::move(account_key)),
+      transport_(&transport) {}
+
+bool Client::validate_endpoint(std::string_view url, std::string& error) const {
+  AcmeUrl parsed;
+  if (!ParseAcmeUrl(url, parsed, error)) {
+    return false;
+  }
+  if (!origin_.empty() && parsed.origin != origin_) {
+    error = "endpoint origin does not match the directory origin";
+    return false;
+  }
+  return true;
+}
+
+runtime::Task<runtime::Expected<HttpResponse, Error>> Client::send(
+    HttpRequest request) {
+  using Result = runtime::Expected<HttpResponse, Error>;
+  if (transport_ == nullptr) {
+    co_return Result::fail(MakeError(Error::Kind::Transport,
+                                     "HTTP transport is not configured"));
+  }
+  auto transported = co_await transport_->send(std::move(request));
+  if (!transported.has_value()) {
+    const TransportError& failure = transported.error();
+    co_return Result::fail(
+        Error{MapTransportKind(failure.kind), 0, {}, failure.detail});
+  }
+  HttpResponse response = std::move(transported).value();
+  if (auto nonce = response.header("Replay-Nonce")) {
+    if (IsValidNonce(*nonce)) {
+      nonce_ = std::move(*nonce);
+    }
+  }
+  co_return Result::ok(std::move(response));
+}
+
+runtime::Task<runtime::Expected<HttpResponse, Error>> Client::get(
+    std::string_view url, std::string_view accept, std::size_t max_body,
+    runtime::TimePoint deadline) {
+  using Result = runtime::Expected<HttpResponse, Error>;
+  std::string error;
+  if (!validate_endpoint(url, error)) {
+    co_return Result::fail(MakeError(Error::Kind::Url, std::move(error)));
+  }
+  HttpRequest request;
+  request.method = "GET";
+  request.url = std::string(url);
+  if (!accept.empty()) {
+    request.headers.emplace_back("Accept", std::string(accept));
+  }
+  request.max_response_bytes = max_body;
+  request.deadline = deadline;
+  auto response = co_await send(std::move(request));
+  if (!response.has_value()) {
+    co_return Result::fail(response.error());
+  }
+  if (response.value().body.size() > max_body) {
+    co_return Result::fail(MakeError(
+        Error::Kind::Protocol, "response body exceeds the requested limit"));
+  }
+  co_return Result::ok(std::move(response).value());
+}
+
+runtime::Task<runtime::Expected<HttpResponse, Error>> Client::head(
+    std::string_view url, runtime::TimePoint deadline) {
+  using Result = runtime::Expected<HttpResponse, Error>;
+  std::string error;
+  if (!validate_endpoint(url, error)) {
+    co_return Result::fail(MakeError(Error::Kind::Url, std::move(error)));
+  }
+  HttpRequest request;
+  request.method = "HEAD";
+  request.url = std::string(url);
+  request.deadline = deadline;
+  co_return co_await send(std::move(request));
+}
+
+runtime::Task<runtime::Expected<HttpResponse, Error>> Client::post(
+    std::string_view url, std::string_view payload, bool use_jwk,
+    runtime::TimePoint deadline) {
+  using Result = runtime::Expected<HttpResponse, Error>;
+  std::string error;
+  if (!validate_endpoint(url, error)) {
+    co_return Result::fail(MakeError(Error::Kind::Url, std::move(error)));
+  }
+  if (!use_jwk && account_url_.empty()) {
+    co_return Result::fail(
+        MakeError(Error::Kind::InvalidInput, "account URL is not available"));
+  }
+  for (std::size_t attempt = 0;; ++attempt) {
+    if (nonce_.empty()) {
+      auto fetched = co_await fetch_nonce(deadline);
+      if (!fetched.has_value()) {
+        co_return Result::fail(fetched.error());
+      }
+    }
+    std::string protected_header;
+    auto jwk = use_jwk ? key_.public_jwk()
+                       : runtime::Expected<EcPublicJwk, std::string>::ok(
+                             EcPublicJwk{});
+    if (use_jwk && !jwk.has_value()) {
+      co_return Result::fail(
+          MakeError(Error::Kind::InvalidInput, jwk.error()));
+    }
+    protected_header = "{\"alg\":\"ES256\",\"";
+    if (use_jwk) {
+      protected_header += "\"jwk\":";
+      protected_header += jwk.value().canonical_json();
+    } else {
+      protected_header += "\"kid\":";
+      AppendJsonString(protected_header, account_url_);
+    }
+    protected_header += ",\"nonce\":";
+    AppendJsonString(protected_header, nonce_);
+    protected_header += ",\"url\":";
+    AppendJsonString(protected_header, url);
+    protected_header += "}";
+
+    auto jws = key_.sign_jws(protected_header, payload);
+    if (!jws.has_value()) {
+      co_return Result::fail(
+          MakeError(Error::Kind::InvalidInput, jws.error()));
+    }
+    HttpRequest request;
+    request.method = "POST";
+    request.url = std::string(url);
+    request.headers.emplace_back("Content-Type", "application/jose+json");
+    request.headers.emplace_back("Accept", "application/json");
+    request.body = jws.value().json();
+    request.max_response_bytes = options_.max_json_bytes;
+    request.deadline = deadline;
+    nonce_.clear();
+    auto response = co_await send(std::move(request));
+    if (!response.has_value()) {
+      co_return Result::fail(response.error());
+    }
+    if (!IsSuccess(response.value().status) &&
+        IsBadNonce(response.value(), options_.max_json_bytes) &&
+        attempt < options_.max_bad_nonce_retries) {
+      continue;
+    }
+    co_return response;
+  }
+}
+
+runtime::Task<runtime::Expected<std::string, Error>> Client::fetch_nonce(
+    runtime::TimePoint deadline) {
+  using Result = runtime::Expected<std::string, Error>;
+  if (!discovered_) {
+    co_return Result::fail(
+        MakeError(Error::Kind::InvalidInput, "directory is not available"));
+  }
+  auto response = co_await head(directory_.new_nonce, deadline);
+  if (!response.has_value()) {
+    co_return Result::fail(response.error());
+  }
+  if (!IsSuccess(response.value().status)) {
+    co_return Result::fail(
+        StatusError(response.value(), options_.max_json_bytes));
+  }
+  const auto nonce = response.value().header("Replay-Nonce");
+  if (!nonce.has_value() || !IsValidNonce(*nonce)) {
+    co_return Result::fail(
+        MakeError(Error::Kind::Nonce, "newNonce response has no usable nonce"));
+  }
+  nonce_ = *nonce;
+  co_return Result::ok(nonce_);
+}
+
+runtime::Task<runtime::Expected<Directory, Error>> Client::discover(
+    std::string_view directory_url) {
+  using Result = runtime::Expected<Directory, Error>;
+  AcmeUrl parsed;
+  std::string error;
+  if (!ParseAcmeUrl(directory_url, parsed, error)) {
+    co_return Result::fail(MakeError(Error::Kind::Url, std::move(error)));
+  }
+  const auto deadline = runtime::Clock::now() + options_.request_timeout;
+  auto response =
+      co_await get(directory_url, "application/json", options_.max_json_bytes,
+                   deadline);
+  if (!response.has_value()) {
+    co_return Result::fail(response.error());
+  }
+  if (!IsSuccess(response.value().status)) {
+    co_return Result::fail(
+        StatusError(response.value(), options_.max_json_bytes));
+  }
+  auto document =
+      ParseJsonBody(response.value().body, options_.max_json_bytes);
+  if (!document.has_value()) {
+    co_return Result::fail(document.error());
+  }
+  if (!document.value().is_object()) {
+    co_return Result::fail(
+        MakeError(Error::Kind::Protocol, "directory is not a JSON object"));
+  }
+
+  const auto endpoint = [&](std::string_view key,
+                            bool required) -> runtime::Expected<std::string, Error> {
+    using EndpointResult = runtime::Expected<std::string, Error>;
+    const JsonValue* member = document.value().member(key);
+    if (member == nullptr) {
+      if (required) {
+        return EndpointResult::fail(MakeError(
+            Error::Kind::Protocol,
+            "directory is missing " + std::string(key)));
+      }
+      return EndpointResult::ok(std::string());
+    }
+    if (!member->is_string()) {
+      return EndpointResult::fail(MakeError(
+          Error::Kind::Protocol,
+          "directory endpoint " + std::string(key) + " is not a string"));
+    }
+    std::string value(member->string().value());
+    AcmeUrl endpoint_url;
+    std::string url_error;
+    if (!ParseAcmeUrl(value, endpoint_url, url_error)) {
+      return EndpointResult::fail(MakeError(Error::Kind::Url, url_error));
+    }
+    if (endpoint_url.origin != parsed.origin) {
+      return EndpointResult::fail(MakeError(
+          Error::Kind::Url,
+          "directory endpoint does not share the directory origin"));
+    }
+    return EndpointResult::ok(std::move(value));
+  };
+
+  Directory directory;
+  auto new_nonce = endpoint("newNonce", true);
+  if (!new_nonce.has_value()) {
+    co_return Result::fail(new_nonce.error());
+  }
+  auto new_account = endpoint("newAccount", true);
+  if (!new_account.has_value()) {
+    co_return Result::fail(new_account.error());
+  }
+  auto new_order = endpoint("newOrder", true);
+  if (!new_order.has_value()) {
+    co_return Result::fail(new_order.error());
+  }
+  auto revoke_cert = endpoint("revokeCert", false);
+  if (!revoke_cert.has_value()) {
+    co_return Result::fail(revoke_cert.error());
+  }
+  auto key_change = endpoint("keyChange", false);
+  if (!key_change.has_value()) {
+    co_return Result::fail(key_change.error());
+  }
+  directory.new_nonce = std::move(new_nonce).value();
+  directory.new_account = std::move(new_account).value();
+  directory.new_order = std::move(new_order).value();
+  directory.revoke_cert = std::move(revoke_cert).value();
+  directory.key_change = std::move(key_change).value();
+
+  origin_ = parsed.origin;
+  directory_ = directory;
+  account_url_.clear();
+  nonce_.clear();
+  discovered_ = true;
+  co_return Result::ok(std::move(directory));
+}
+
+runtime::Task<runtime::Expected<std::string, Error>> Client::new_nonce() {
+  const auto deadline = runtime::Clock::now() + options_.request_timeout;
+  co_return co_await fetch_nonce(deadline);
+}
+
+runtime::Task<runtime::Expected<Account, Error>> Client::new_account(
+    const NewAccountRequest& request) {
+  using Result = runtime::Expected<Account, Error>;
+  if (!discovered_) {
+    co_return Result::fail(
+        MakeError(Error::Kind::InvalidInput, "directory is not available"));
+  }
+  std::string payload = "{";
+  bool first = true;
+  if (request.terms_of_service_agreed) {
+    payload += "\"termsOfServiceAgreed\":true";
+    first = false;
+  }
+  if (!request.contacts.empty()) {
+    if (!first) {
+      payload.push_back(',');
+    }
+    payload += "\"contact\":[";
+    for (std::size_t index = 0; index < request.contacts.size(); ++index) {
+      if (index != 0) {
+        payload.push_back(',');
+      }
+      AppendJsonString(payload, request.contacts[index]);
+    }
+    payload.push_back(']');
+    first = false;
+  }
+  if (request.only_return_existing) {
+    if (!first) {
+      payload.push_back(',');
+    }
+    payload += "\"onlyReturnExisting\":true";
+  }
+  payload.push_back('}');
+
+  const auto deadline = runtime::Clock::now() + options_.request_timeout;
+  auto response = co_await post(directory_.new_account, payload, true, deadline);
+  if (!response.has_value()) {
+    co_return Result::fail(response.error());
+  }
+  if (response.value().status != 200 && response.value().status != 201) {
+    co_return Result::fail(
+        StatusError(response.value(), options_.max_json_bytes));
+  }
+  const auto location = response.value().header("Location");
+  if (!location.has_value()) {
+    co_return Result::fail(
+        MakeError(Error::Kind::Protocol, "newAccount response has no Location"));
+  }
+  std::string location_error;
+  if (!validate_endpoint(*location, location_error)) {
+    co_return Result::fail(
+        MakeError(Error::Kind::Url, std::move(location_error)));
+  }
+  auto document =
+      ParseJsonBody(response.value().body, options_.max_json_bytes);
+  if (!document.has_value()) {
+    co_return Result::fail(document.error());
+  }
+  if (!document.value().is_object()) {
+    co_return Result::fail(
+        MakeError(Error::Kind::Protocol, "account is not a JSON object"));
+  }
+  auto status = RequiredString(document.value(), "status", "account status");
+  if (!status.has_value()) {
+    co_return Result::fail(status.error());
+  }
+  account_url_ = *location;
+  Account account;
+  account.url = *location;
+  account.status = std::move(status).value();
+  co_return Result::ok(std::move(account));
+}
+
+}  // namespace ronfire::acme

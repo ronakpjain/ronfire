@@ -18,6 +18,7 @@ find_package(OpenSSL REQUIRED COMPONENTS SSL Crypto)
 
 add_library(ronfire_lib STATIC
   src/acme/challenges.cpp
+  src/acme/client.cpp
   src/acme/crypto.cpp
   src/acme/http01.cpp
   src/acme/json.cpp
