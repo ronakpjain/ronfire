@@ -15,9 +15,11 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 #include "runtime/io.h"
@@ -305,16 +307,13 @@ OpenTlsChannel(int fd, const Url& url, runtime::TimePoint deadline) {
   co_return Result::ok(channel);
 }
 
-/**
- * @brief Closes a plain descriptor; a TLS channel owns its descriptor.
- * @param fd Descriptor to close when no channel owns it.
- * @param channel Owning TLS channel, or @c nullptr.
- */
-void CloseDescriptor(int fd, const std::shared_ptr<TlsChannel>& channel) {
-  if (!channel) {
-    ::close(fd);
-  }
-}
+/** @brief Outcome of one complete request write, including partial progress. */
+struct WriteOutcome {
+  std::size_t written = 0; ///< Bytes accepted before success or failure.
+  std::optional<Error> error; ///< Failure, or empty on success.
+  /** @return Whether every byte was written. */
+  bool ok() const noexcept { return !error.has_value(); }
+};
 
 /**
  * @brief Writes all request bytes over plain TCP or TLS.
@@ -322,34 +321,55 @@ void CloseDescriptor(int fd, const std::shared_ptr<TlsChannel>& channel) {
  * @param channel TLS channel, or @c nullptr for plain transport.
  * @param bytes Bytes to write.
  * @param deadline Absolute readiness deadline.
- * @return A task yielding success or an I/O or timeout error.
+ * @return A task yielding the byte count on success or a partial count and an
+ *         I/O or timeout error on failure.
  */
-runtime::Task<runtime::Expected<bool, Error>> WriteAll(
+runtime::Task<WriteOutcome> WriteAll(
     int fd, const std::shared_ptr<TlsChannel>& channel, const std::string& bytes,
     runtime::TimePoint deadline) {
-  using Result = runtime::Expected<bool, Error>;
+  WriteOutcome outcome;
   if (!channel) {
-    auto sent = co_await runtime::write_all(fd, bytes.data(), bytes.size(),
-                                            deadline);
-    if (!sent.has_value()) {
-      if (sent.error().timed_out) {
-        co_return Result::fail(
-            MakeError(Error::Kind::Timeout, "upstream write timed out"));
+    while (outcome.written < bytes.size()) {
+      const ssize_t n =
+          ::write(fd, bytes.data() + outcome.written,
+                  bytes.size() - outcome.written);
+      if (n > 0) {
+        outcome.written += static_cast<std::size_t>(n);
+        continue;
       }
-      co_return Result::fail(MakeError(
+      if (n == 0) {
+        outcome.error =
+            MakeError(Error::Kind::Io, "upstream write failed: " +
+                                           std::string(std::strerror(EIO)));
+        co_return outcome;
+      }
+      const int error = errno;
+      if (error == EINTR) {
+        continue;
+      }
+      if (error == EAGAIN || error == EWOULDBLOCK) {
+        const bool timed_out = co_await runtime::ReadyAwaitable{
+            fd, POLLOUT, deadline};
+        if (timed_out) {
+          outcome.error =
+              MakeError(Error::Kind::Timeout, "upstream write timed out");
+          co_return outcome;
+        }
+        continue;
+      }
+      outcome.error = MakeError(
           Error::Kind::Io,
-          std::string("upstream write failed: ") +
-              std::strerror(sent.error().err)));
+          std::string("upstream write failed: ") + std::strerror(error));
+      co_return outcome;
     }
-    co_return Result::ok(true);
+    co_return outcome;
   }
-  std::size_t written = 0;
-  while (written < bytes.size()) {
+  while (outcome.written < bytes.size()) {
     const int rc =
-        SSL_write(channel->ssl, bytes.data() + written,
-                  static_cast<int>(bytes.size() - written));
+        SSL_write(channel->ssl, bytes.data() + outcome.written,
+                  static_cast<int>(bytes.size() - outcome.written));
     if (rc > 0) {
-      written += static_cast<std::size_t>(rc);
+      outcome.written += static_cast<std::size_t>(rc);
       continue;
     }
     const int error = SSL_get_error(channel->ssl, rc);
@@ -359,15 +379,16 @@ runtime::Task<runtime::Expected<bool, Error>> WriteAll(
           static_cast<short>(error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT),
           deadline};
       if (timed_out) {
-        co_return Result::fail(
-            MakeError(Error::Kind::Timeout, "upstream write timed out"));
+        outcome.error =
+            MakeError(Error::Kind::Timeout, "upstream write timed out");
+        co_return outcome;
       }
       continue;
     }
-    co_return Result::fail(
-        MakeError(Error::Kind::Io, "TLS write failed"));
+    outcome.error = MakeError(Error::Kind::Io, "TLS write failed");
+    co_return outcome;
   }
-  co_return Result::ok(true);
+  co_return outcome;
 }
 
 /**
@@ -725,6 +746,7 @@ struct Reader {
 struct ParsedHead {
   int status = 0; ///< Three-digit status code.
   std::string reason; ///< Reason phrase, possibly empty.
+  std::string version; ///< Validated wire version, either HTTP/1.0 or HTTP/1.1.
   std::vector<std::pair<std::string, std::string>> headers; ///< Wire order.
 };
 
@@ -762,6 +784,7 @@ runtime::Expected<ParsedHead, Error> ParseResponseHead(const std::string& head) 
   }
   ParsedHead result;
   result.status = static_cast<int>(code);
+  result.version = version;
   if (status_line.size() > first_space + 5) {
     result.reason = status_line.substr(first_space + 5);
     for (char c : result.reason) {
@@ -938,7 +961,11 @@ Connection& Connection::operator=(Connection&& other) noexcept {
 runtime::Task<runtime::Expected<bool, Error>> Connection::write(
     const std::string& bytes, runtime::TimePoint deadline) {
   auto channel = std::static_pointer_cast<TlsChannel>(tls_);
-  co_return co_await WriteAll(fd_, channel, bytes, deadline);
+  auto outcome = co_await WriteAll(fd_, channel, bytes, deadline);
+  if (!outcome.ok()) {
+    co_return runtime::Expected<bool, Error>::fail(*outcome.error);
+  }
+  co_return runtime::Expected<bool, Error>::ok(true);
 }
 
 runtime::Task<runtime::Expected<ResponseHead, Error>> Connection::read_head(
@@ -968,13 +995,14 @@ runtime::Task<runtime::Expected<ResponseHead, Error>> Connection::read_head(
   ResponseHead result;
   result.status = parsed.status;
   result.reason = std::move(parsed.reason);
+  result.version = std::move(parsed.version);
   result.headers = std::move(parsed.headers);
   result.buffered = std::move(reader.buffer);
   co_return Result::ok(std::move(result));
 }
 
 runtime::Task<runtime::Expected<Response, Error>> Connection::read_response(
-    ResponseHead head, const Request& request) {
+    ResponseHead head, const Request& request, bool* unread_tail) {
   using Result = runtime::Expected<Response, Error>;
   if (head.status == 101) {
     co_return Result::fail(MakeError(
@@ -990,6 +1018,9 @@ runtime::Task<runtime::Expected<Response, Error>> Connection::read_response(
   auto got = co_await ReadResponseBody(reader, request, response);
   if (!got.has_value()) {
     co_return Result::fail(got.error());
+  }
+  if (unread_tail != nullptr) {
+    *unread_tail = !reader.buffer.empty();
   }
   co_return Result::ok(std::move(response));
 }
@@ -1016,6 +1047,312 @@ runtime::Task<runtime::Expected<Connection, Error>> open_connection(
   co_return Result::ok(std::move(result));
 }
 
+namespace {
+
+/**
+ * @brief Builds the collision-free key used to group idle connections.
+ * @param url Fixed origin.
+ * @return Scheme, host, and effective port in one key.
+ */
+std::string PoolKey(const Url& url) {
+  const std::string port =
+      url.port.empty() ? (url.scheme == "https" ? "443" : "80") : url.port;
+  return url.scheme + "\n" + url.host + "\n" + port;
+}
+
+/**
+ * @brief Checks that an idle connection is still open and carries no stray data.
+ *
+ * Plain sockets are probed with a non-blocking peek. TLS sessions use
+ * @c SSL_peek so post-handshake control records such as session tickets are
+ * processed instead of being mistaken for pipelined response bytes.
+ *
+ * @param connection Idle connection to validate.
+ * @return Whether the connection can safely carry another request.
+ */
+bool IdleConnectionIsUsable(const Connection& connection) {
+  if (!connection.connected()) {
+    return false;
+  }
+  char byte = 0;
+  if (connection.ssl() != nullptr) {
+    if (SSL_pending(connection.ssl()) > 0) {
+      return false;
+    }
+    const int rc = SSL_peek(connection.ssl(), &byte, 1);
+    if (rc > 0) {
+      return false; // Unexpected application data before the next response.
+    }
+    if (rc == 0) {
+      return false; // Clean TLS shutdown.
+    }
+    const int error = SSL_get_error(connection.ssl(), rc);
+    if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE) {
+      return true;
+    }
+    if (error == SSL_ERROR_SYSCALL) {
+      return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+    }
+    return false;
+  }
+  const ssize_t n = ::recv(connection.fd(), &byte, 1, MSG_PEEK);
+  if (n == 0) {
+    return false; // Peer closed the idle connection.
+  }
+  if (n > 0) {
+    return false; // Unexpected bytes make the message boundary unsafe.
+  }
+  return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+}
+
+/**
+ * @brief Collects connection-control tokens from response headers.
+ * @param headers Wire-order response fields.
+ * @param[out] close Set when a @c close token is present.
+ * @param[out] keep_alive Set when a @c keep-alive token is present.
+ * @param[out] upgrade Set when an @c upgrade token is present.
+ */
+void ConnectionTokens(const std::vector<std::pair<std::string, std::string>>&
+                          headers,
+                      bool& close, bool& keep_alive, bool& upgrade) {
+  close = false;
+  keep_alive = false;
+  upgrade = false;
+  for (const auto& [name, value] : headers) {
+    if (!EqIgnoreCase(name, "connection")) {
+      continue;
+    }
+    std::size_t at = 0;
+    for (;;) {
+      const std::size_t comma = value.find(',', at);
+      const std::string token = Trim(value.substr(
+          at, comma == std::string::npos ? std::string::npos : comma - at));
+      if (EqIgnoreCase(token, "close")) {
+        close = true;
+      } else if (EqIgnoreCase(token, "keep-alive")) {
+        keep_alive = true;
+      } else if (EqIgnoreCase(token, "upgrade")) {
+        upgrade = true;
+      }
+      if (comma == std::string::npos) {
+        break;
+      }
+      at = comma + 1;
+    }
+  }
+}
+
+/**
+ * @brief Decides whether a completed response left the connection reusable.
+ * @param version Response wire version.
+ * @param headers Response headers in wire order.
+ * @param close_delimited Whether the body ended at upstream EOF.
+ * @param unread_tail Whether bytes remained buffered after the declared body.
+ * @return Whether the connection ended at a clean HTTP/1.1 message boundary.
+ */
+bool ResponseAllowsReuse(
+    const std::string& version,
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    bool close_delimited, bool unread_tail) {
+  if (close_delimited || unread_tail) {
+    return false;
+  }
+  bool close = false;
+  bool keep_alive = false;
+  bool upgrade = false;
+  ConnectionTokens(headers, close, keep_alive, upgrade);
+  if (upgrade) {
+    return false;
+  }
+  if (version == "HTTP/1.1") {
+    return !close;
+  }
+  if (version == "HTTP/1.0") {
+    return keep_alive && !close;
+  }
+  return false;
+}
+
+/**
+ * @brief Builds the complete request head for one upstream exchange.
+ *
+ * @c Host is always fixed from the origin. Hop-by-hop and framing fields from
+ * the caller are replaced with transport-controlled values.
+ *
+ * @param url Fixed origin.
+ * @param request Filtered request fields.
+ * @return Request head ending in CRLFCRLF.
+ */
+std::string BuildRequestHead(const Url& url, const Request& request) {
+  std::string head = request.method + " " + request.target + " HTTP/1.1\r\n";
+  head += "Host: " + url.host_header + "\r\n";
+  for (const auto& [name, value] : request.headers) {
+    if (EqIgnoreCase(name, "host") || EqIgnoreCase(name, "content-length") ||
+        EqIgnoreCase(name, "transfer-encoding") ||
+        EqIgnoreCase(name, "connection")) {
+      continue;
+    }
+    head += name;
+    head += ": ";
+    head += value;
+    head += "\r\n";
+  }
+  if (request.body_framed || !request.body.empty()) {
+    head += "Content-Length: " + std::to_string(request.body.size()) + "\r\n";
+  }
+  head += "Connection: keep-alive\r\n\r\n";
+  return head;
+}
+
+/** @brief Result of writing one request, including body progress. */
+struct RequestWrite {
+  std::optional<Error> error; ///< Failure, or empty when fully sent.
+  std::size_t body_written = 0; ///< Request body bytes accepted before failure.
+  /** @return Whether the complete request was written. */
+  bool ok() const noexcept { return !error.has_value(); }
+};
+
+/**
+ * @brief Writes one complete request over an established connection.
+ * @param connection Borrowed established connection.
+ * @param url Fixed origin used for the head.
+ * @param request Filtered request fields.
+ * @return A task yielding success or an error plus body progress.
+ */
+runtime::Task<RequestWrite> WriteRequest(Connection& connection, const Url& url,
+                                         const Request& request) {
+  RequestWrite result;
+  const auto channel =
+      std::static_pointer_cast<TlsChannel>(connection.tls_channel());
+  const std::string head = BuildRequestHead(url, request);
+  auto sent_head = co_await WriteAll(connection.fd(), channel, head,
+                                     request.deadline);
+  if (!sent_head.ok()) {
+    result.error = sent_head.error;
+    co_return result;
+  }
+  if (!request.body.empty()) {
+    const std::string body(request.body.begin(), request.body.end());
+    auto sent_body = co_await WriteAll(connection.fd(), channel, body,
+                                       request.deadline);
+    result.body_written = sent_body.written;
+    if (!sent_body.ok()) {
+      result.error = sent_body.error;
+      co_return result;
+    }
+  }
+  co_return result;
+}
+
+}  // namespace
+
+/** @brief Private per-origin idle storage for one connection pool. */
+struct ConnectionPool::Impl {
+  /** @brief One idle connection and the time it was returned. */
+  struct Entry {
+    Connection connection; ///< Owned idle connection.
+    runtime::TimePoint idle_since; ///< Return time used for expiry.
+  };
+
+  explicit Impl(Options limits) : options(limits) {}
+
+  /**
+   * @brief Removes expired idle connections from every origin.
+   * @param now Current monotonic time.
+   */
+  void PruneExpired(runtime::TimePoint now) {
+    for (auto it = origins.begin(); it != origins.end();) {
+      auto& queue = it->second;
+      while (!queue.empty() &&
+             now - queue.front().idle_since >= options.idle_timeout) {
+        queue.pop_front();
+        ++counters.expired;
+      }
+      if (queue.empty()) {
+        it = origins.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  Options options; ///< Idle bound and timeout.
+  std::unordered_map<std::string, std::deque<Entry>> origins; ///< Idle queues.
+  Stats counters; ///< Activity counters.
+};
+
+ConnectionPool::ConnectionPool() : ConnectionPool(Options{}) {}
+
+ConnectionPool::ConnectionPool(Options options)
+    : impl_(std::make_unique<Impl>(options)) {}
+
+ConnectionPool::~ConnectionPool() = default;
+
+ConnectionPool::Stats ConnectionPool::stats() const { return impl_->counters; }
+
+std::size_t ConnectionPool::idle_count() const {
+  std::size_t count = 0;
+  for (const auto& [key, queue] : impl_->origins) {
+    (void)key;
+    count += queue.size();
+  }
+  return count;
+}
+
+void ConnectionPool::prune(runtime::TimePoint now) {
+  impl_->PruneExpired(now);
+}
+
+std::optional<Connection> ConnectionPool::take(const Url& origin,
+                                               runtime::TimePoint now) {
+  impl_->PruneExpired(now);
+  auto it = impl_->origins.find(PoolKey(origin));
+  if (it == impl_->origins.end()) {
+    ++impl_->counters.misses;
+    return std::nullopt;
+  }
+  auto& queue = it->second;
+  while (!queue.empty()) {
+    Connection candidate = std::move(queue.back().connection);
+    queue.pop_back();
+    if (IdleConnectionIsUsable(candidate)) {
+      ++impl_->counters.hits;
+      if (queue.empty()) {
+        impl_->origins.erase(it);
+      }
+      return std::optional<Connection>(std::move(candidate));
+    }
+    ++impl_->counters.stale_discarded;
+    // The candidate leaves scope here and its destructor closes it.
+  }
+  impl_->origins.erase(it);
+  ++impl_->counters.misses;
+  return std::nullopt;
+}
+
+void ConnectionPool::release(const Url& origin, Connection connection,
+                             runtime::TimePoint now) {
+  if (!connection.connected()) {
+    return;
+  }
+  impl_->PruneExpired(now);
+  if (impl_->options.max_idle_per_origin == 0) {
+    return; // Connection closes when this parameter is destroyed.
+  }
+  auto& queue = impl_->origins[PoolKey(origin)];
+  while (queue.size() >= impl_->options.max_idle_per_origin) {
+    queue.pop_front();
+    ++impl_->counters.idle_evictions;
+  }
+  queue.push_back(Impl::Entry{std::move(connection), now});
+  ++impl_->counters.released;
+}
+
+ConnectionPool& default_connection_pool() {
+  static ConnectionPool pool;
+  return pool;
+}
+
 /** @brief Maximum decoded bytes returned by one producer pull. */
 constexpr std::size_t kStreamChunkBytes = 16 * 1024;
 
@@ -1024,8 +1361,11 @@ struct BodyStream::Impl {
   /** @brief Upstream body framing. */
   enum class Framing { ContentLength, Chunked, CloseDelimited };
 
-  int fd = -1; ///< Upstream descriptor.
-  std::shared_ptr<TlsChannel> tls; ///< TLS session, or empty for plain transport.
+  Connection connection; ///< Owned upstream connection.
+  ConnectionPool* pool = nullptr; ///< Pool receiving the connection on success.
+  Url origin; ///< Fixed origin used as the pool key.
+  bool poolable = false; ///< Whether the response boundary permits reuse.
+  bool returned = false; ///< Whether ownership already moved to the pool.
   Reader reader; ///< Buffered upstream reader.
   Framing framing = Framing::CloseDelimited; ///< Framing to decode.
   std::optional<std::uint64_t> remaining; ///< Bytes left for ContentLength.
@@ -1038,19 +1378,23 @@ struct BodyStream::Impl {
 
   /**
    * @brief Adopts the upstream connection and creates the cancellation pipe.
-   * @param upstream_fd Connected descriptor.
-   * @param channel TLS session, or @c nullptr.
+   * @param upstream_connection Owned established connection.
+   * @param connection_pool Pool to return to after a clean completion.
+   * @param upstream_origin Fixed origin used as the pool key.
+   * @param reusable Whether the response framing permits reuse.
    * @param upstream_reader Buffered reader after the response head.
    * @param body_framing Framing to decode.
    * @param content_length Remaining byte count for known-length bodies.
    * @param idle Per-chunk read timeout.
    */
-  Impl(int upstream_fd, std::shared_ptr<TlsChannel> channel,
-       Reader upstream_reader, Framing body_framing,
-       std::optional<std::uint64_t> content_length,
+  Impl(Connection upstream_connection, ConnectionPool* connection_pool,
+       Url upstream_origin, bool reusable, Reader upstream_reader,
+       Framing body_framing, std::optional<std::uint64_t> content_length,
        std::chrono::milliseconds idle)
-      : fd(upstream_fd),
-        tls(std::move(channel)),
+      : connection(std::move(upstream_connection)),
+        pool(connection_pool),
+        origin(std::move(upstream_origin)),
+        poolable(reusable),
         reader(std::move(upstream_reader)),
         framing(body_framing),
         remaining(content_length),
@@ -1063,15 +1407,31 @@ struct BodyStream::Impl {
   }
 
   ~Impl() {
+    TryReturnToPool();
     if (cancel_pipe[0] >= 0) {
       ::close(cancel_pipe[0]);
     }
     if (cancel_pipe[1] >= 0) {
       ::close(cancel_pipe[1]);
     }
-    if (tls == nullptr && fd >= 0) {
-      ::close(fd);
+  }
+
+  /**
+   * @brief Returns the connection to its pool once the body ends cleanly.
+   *
+   * Cancellation, an upstream error, an unread tail, and close-delimited
+   * bodies all leave @ref poolable or @ref done false, so the owned connection
+   * closes instead of being retained.
+   */
+  void TryReturnToPool() {
+    if (returned || !poolable || pool == nullptr || !done || cancelled) {
+      return;
     }
+    if (!reader.buffer.empty()) {
+      return;
+    }
+    returned = true;
+    pool->release(origin, std::move(connection), runtime::Clock::now());
   }
 };
 
@@ -1106,6 +1466,7 @@ BodyStream::next() {
     co_return Result::fail("response stream cancelled");
   }
   if (state.done) {
+    state.TryReturnToPool();
     HttpResponse::StreamChunk chunk;
     chunk.end = true;
     co_return Result::ok(std::move(chunk));
@@ -1120,6 +1481,7 @@ BodyStream::next() {
   if (state.framing == Impl::Framing::ContentLength) {
     if (!state.remaining.has_value() || *state.remaining == 0) {
       state.done = true;
+      state.TryReturnToPool();
       chunk.end = true;
       co_return Result::ok(std::move(chunk));
     }
@@ -1142,6 +1504,7 @@ BodyStream::next() {
     *state.remaining -= take;
     if (*state.remaining == 0) {
       state.done = true;
+      state.TryReturnToPool();
       chunk.end = true;
     }
     co_return Result::ok(std::move(chunk));
@@ -1215,6 +1578,7 @@ BodyStream::next() {
         }
       }
       state.done = true;
+      state.TryReturnToPool();
       chunk.end = true;
       co_return Result::ok(std::move(chunk));
     }
@@ -1246,150 +1610,146 @@ BodyStream::next() {
 runtime::Task<runtime::Expected<StreamResponse, Error>> perform_stream(
     const Url& url, const Request& request,
     std::chrono::milliseconds idle_timeout) {
+  co_return co_await perform_stream(url, request, idle_timeout,
+                                    default_connection_pool());
+}
+
+runtime::Task<runtime::Expected<StreamResponse, Error>> perform_stream(
+    const Url& url, const Request& request,
+    std::chrono::milliseconds idle_timeout, ConnectionPool& pool) {
   using Result = runtime::Expected<StreamResponse, Error>;
-  auto connected = co_await Connect(url, request.deadline);
-  if (!connected.has_value()) {
-    co_return Result::fail(connected.error());
-  }
-  const int fd = connected.value();
-  std::shared_ptr<TlsChannel> channel;
-  if (url.scheme == "https") {
-    auto opened = co_await OpenTlsChannel(fd, url, request.deadline);
-    if (!opened.has_value()) {
-      CloseDescriptor(fd, channel);
-      co_return Result::fail(opened.error());
-    }
-    channel = opened.value();
-  }
-
-  std::string head = request.method + " " + request.target + " HTTP/1.1\r\n";
-  head += "Host: " + url.host_header + "\r\n";
-  for (const auto& [name, value] : request.headers) {
-    if (EqIgnoreCase(name, "host") || EqIgnoreCase(name, "content-length") ||
-        EqIgnoreCase(name, "transfer-encoding") ||
-        EqIgnoreCase(name, "connection")) {
-      continue;
-    }
-    head += name;
-    head += ": ";
-    head += value;
-    head += "\r\n";
-  }
-  if (request.body_framed || !request.body.empty()) {
-    head += "Content-Length: " + std::to_string(request.body.size()) + "\r\n";
-  }
-  head += "Connection: close\r\n\r\n";
-  auto sent = co_await WriteAll(fd, channel, head, request.deadline);
-  if (!sent.has_value()) {
-    CloseDescriptor(fd, channel);
-    co_return Result::fail(sent.error());
-  }
-  if (!request.body.empty()) {
-    const std::string body(request.body.begin(), request.body.end());
-    auto sent_body = co_await WriteAll(fd, channel, body, request.deadline);
-    if (!sent_body.has_value()) {
-      CloseDescriptor(fd, channel);
-      co_return Result::fail(sent_body.error());
-    }
-  }
-
-  Reader reader{fd, request.deadline, "", channel, -1};
-  StreamResponse response;
+  bool retried = false;
+  bool force_fresh = false;
   for (;;) {
-    auto header_end = co_await reader.find_headers();
-    if (!header_end.has_value()) {
-      CloseDescriptor(fd, channel);
-      co_return Result::fail(header_end.error());
+    Connection connection;
+    bool from_pool = false;
+    if (!force_fresh) {
+      if (auto pooled = pool.take(url, runtime::Clock::now())) {
+        connection = std::move(*pooled);
+        from_pool = true;
+      }
     }
-    const std::string head_block =
-        reader.buffer.substr(0, header_end.value());
-    reader.buffer.erase(0, header_end.value() + 4);
-    auto parsed = ParseResponseHead(head_block);
-    if (!parsed.has_value()) {
-      CloseDescriptor(fd, channel);
-      co_return Result::fail(parsed.error());
+    if (!connection.connected()) {
+      auto opened = co_await open_connection(url, request.deadline);
+      if (!opened.has_value()) {
+        co_return Result::fail(opened.error());
+      }
+      connection = std::move(opened.value());
+      force_fresh = true;
     }
-    response.status = parsed.value().status;
-    response.reason = std::move(parsed.value().reason);
-    response.headers = std::move(parsed.value().headers);
-    if (response.status >= 100 && response.status < 200 &&
-        response.status != 101) {
-      continue;
+    auto sent = co_await WriteRequest(connection, url, request);
+    if (!sent.ok()) {
+      if (from_pool && !retried && sent.body_written == 0) {
+        retried = true;
+        force_fresh = true;
+        continue; // The pooled connection closes; one fresh attempt follows.
+      }
+      co_return Result::fail(*sent.error);
     }
-    break;
-  }
-  if (response.status == 101) {
-    CloseDescriptor(fd, channel);
-    co_return Result::fail(MakeError(
-        Error::Kind::Protocol, "upstream protocol upgrades are not supported"));
-  }
 
-  std::optional<std::uint64_t> content_length;
-  bool transfer_encoding = false;
-  bool chunked = false;
-  for (const auto& [name, value] : response.headers) {
-    if (EqIgnoreCase(name, "transfer-encoding")) {
-      transfer_encoding = true;
-      std::size_t at = 0;
-      for (;;) {
-        const std::size_t comma = value.find(',', at);
-        const std::string coding = Trim(value.substr(
-            at, comma == std::string::npos ? std::string::npos : comma - at));
-        if (coding.empty() || !EqIgnoreCase(coding, "chunked") || chunked) {
-          CloseDescriptor(fd, channel);
+    auto channel =
+        std::static_pointer_cast<TlsChannel>(connection.tls_channel());
+    Reader reader{connection.fd(), request.deadline, "", channel, -1};
+    StreamResponse response;
+    std::string version;
+    for (;;) {
+      auto header_end = co_await reader.find_headers();
+      if (!header_end.has_value()) {
+        co_return Result::fail(header_end.error());
+      }
+      const std::string head_block =
+          reader.buffer.substr(0, header_end.value());
+      reader.buffer.erase(0, header_end.value() + 4);
+      auto parsed = ParseResponseHead(head_block);
+      if (!parsed.has_value()) {
+        co_return Result::fail(parsed.error());
+      }
+      response.status = parsed.value().status;
+      response.reason = std::move(parsed.value().reason);
+      version = std::move(parsed.value().version);
+      response.headers = std::move(parsed.value().headers);
+      if (response.status >= 100 && response.status < 200 &&
+          response.status != 101) {
+        continue;
+      }
+      break;
+    }
+    if (response.status == 101) {
+      co_return Result::fail(MakeError(
+          Error::Kind::Protocol,
+          "upstream protocol upgrades are not supported"));
+    }
+
+    std::optional<std::uint64_t> content_length;
+    bool transfer_encoding = false;
+    bool chunked = false;
+    for (const auto& [name, value] : response.headers) {
+      if (EqIgnoreCase(name, "transfer-encoding")) {
+        transfer_encoding = true;
+        std::size_t at = 0;
+        for (;;) {
+          const std::size_t comma = value.find(',', at);
+          const std::string coding = Trim(value.substr(
+              at, comma == std::string::npos ? std::string::npos : comma - at));
+          if (coding.empty() || !EqIgnoreCase(coding, "chunked") || chunked) {
+            co_return Result::fail(MakeError(
+                Error::Kind::Protocol,
+                "unsupported upstream transfer-encoding"));
+          }
+          chunked = true;
+          if (comma == std::string::npos) {
+            break;
+          }
+          at = comma + 1;
+        }
+      } else if (EqIgnoreCase(name, "content-length")) {
+        std::uint64_t parsed = 0;
+        if (!ParseU64(Trim(value), parsed)) {
           co_return Result::fail(MakeError(
-              Error::Kind::Protocol,
-              "unsupported upstream transfer-encoding"));
+              Error::Kind::Protocol, "invalid upstream Content-Length"));
         }
-        chunked = true;
-        if (comma == std::string::npos) {
-          break;
+        if (content_length.has_value() && *content_length != parsed) {
+          co_return Result::fail(MakeError(
+              Error::Kind::Protocol, "ambiguous upstream Content-Length"));
         }
-        at = comma + 1;
+        content_length = parsed;
       }
-    } else if (EqIgnoreCase(name, "content-length")) {
-      std::uint64_t parsed = 0;
-      if (!ParseU64(Trim(value), parsed)) {
-        CloseDescriptor(fd, channel);
-        co_return Result::fail(MakeError(
-            Error::Kind::Protocol, "invalid upstream Content-Length"));
-      }
-      if (content_length.has_value() && *content_length != parsed) {
-        CloseDescriptor(fd, channel);
-        co_return Result::fail(MakeError(
-            Error::Kind::Protocol, "ambiguous upstream Content-Length"));
-      }
-      content_length = parsed;
     }
-  }
-  if (transfer_encoding && content_length.has_value()) {
-    CloseDescriptor(fd, channel);
-    co_return Result::fail(MakeError(
-        Error::Kind::Protocol,
-        "upstream response has both transfer-encoding and content-length"));
-  }
+    if (transfer_encoding && content_length.has_value()) {
+      co_return Result::fail(MakeError(
+          Error::Kind::Protocol,
+          "upstream response has both transfer-encoding and content-length"));
+    }
 
-  response.no_body = EqIgnoreCase(request.method, "HEAD") ||
-                     response.status == 204 || response.status == 304;
-  response.chunked = chunked;
-  response.content_length = content_length;
-  response.close_delimited =
-      !response.no_body && !chunked && !content_length.has_value();
-  if (response.no_body) {
-    CloseDescriptor(fd, channel);
+    response.no_body = EqIgnoreCase(request.method, "HEAD") ||
+                       response.status == 204 || response.status == 304;
+    response.chunked = chunked;
+    response.content_length = content_length;
+    response.close_delimited =
+        !response.no_body && !chunked && !content_length.has_value();
+    const bool reusable =
+        ResponseAllowsReuse(version, response.headers, response.close_delimited,
+                            response.no_body && !reader.buffer.empty());
+    if (response.no_body) {
+      if (reusable) {
+        pool.release(url, std::move(connection), runtime::Clock::now());
+      }
+      co_return Result::ok(std::move(response));
+    }
+
+    BodyStream::Impl::Framing framing =
+        BodyStream::Impl::Framing::CloseDelimited;
+    if (chunked) {
+      framing = BodyStream::Impl::Framing::Chunked;
+    } else if (content_length.has_value()) {
+      framing = BodyStream::Impl::Framing::ContentLength;
+    }
+    auto impl = std::make_unique<BodyStream::Impl>(
+        std::move(connection), &pool, url, reusable, std::move(reader), framing,
+        content_length, idle_timeout);
+    response.body = std::make_shared<BodyStream>(std::move(impl));
     co_return Result::ok(std::move(response));
   }
-
-  BodyStream::Impl::Framing framing = BodyStream::Impl::Framing::CloseDelimited;
-  if (chunked) {
-    framing = BodyStream::Impl::Framing::Chunked;
-  } else if (content_length.has_value()) {
-    framing = BodyStream::Impl::Framing::ContentLength;
-  }
-  auto impl = std::make_unique<BodyStream::Impl>(
-      fd, channel, std::move(reader), framing, content_length, idle_timeout);
-  response.body = std::make_shared<BodyStream>(std::move(impl));
-  co_return Result::ok(std::move(response));
 }
 
 std::optional<Url> parse_url(const std::string& value, std::string& error) {
@@ -1536,91 +1896,79 @@ std::optional<std::string> Response::header(const std::string& name) const {
 
 runtime::Task<runtime::Expected<Response, Error>> perform(
     const Url& url, const Request& request) {
+  co_return co_await perform(url, request, default_connection_pool());
+}
+
+runtime::Task<runtime::Expected<Response, Error>> perform(
+    const Url& url, const Request& request, ConnectionPool& pool) {
   using Result = runtime::Expected<Response, Error>;
-  auto connected = co_await Connect(url, request.deadline);
-  if (!connected.has_value()) {
-    co_return Result::fail(connected.error());
-  }
-  const int fd = connected.value();
-  std::shared_ptr<TlsChannel> channel;
-  if (url.scheme == "https") {
-    auto opened = co_await OpenTlsChannel(fd, url, request.deadline);
-    if (!opened.has_value()) {
-      CloseDescriptor(fd, channel);
-      co_return Result::fail(opened.error());
-    }
-    channel = opened.value();
-  }
-
-  std::string head = request.method + " " + request.target + " HTTP/1.1\r\n";
-  head += "Host: " + url.host_header + "\r\n";
-  for (const auto& [name, value] : request.headers) {
-    if (EqIgnoreCase(name, "host") || EqIgnoreCase(name, "content-length") ||
-        EqIgnoreCase(name, "transfer-encoding") ||
-        EqIgnoreCase(name, "connection")) {
-      continue;
-    }
-    head += name;
-    head += ": ";
-    head += value;
-    head += "\r\n";
-  }
-  if (request.body_framed || !request.body.empty()) {
-    head += "Content-Length: " + std::to_string(request.body.size()) + "\r\n";
-  }
-  head += "Connection: close\r\n\r\n";
-  auto sent = co_await WriteAll(fd, channel, head, request.deadline);
-  if (!sent.has_value()) {
-    CloseDescriptor(fd, channel);
-    co_return Result::fail(sent.error());
-  }
-  if (!request.body.empty()) {
-    const std::string body(request.body.begin(), request.body.end());
-    auto sent_body = co_await WriteAll(fd, channel, body, request.deadline);
-    if (!sent_body.has_value()) {
-      CloseDescriptor(fd, channel);
-      co_return Result::fail(sent_body.error());
-    }
-  }
-
-  Reader reader{fd, request.deadline, "", channel};
-  Response response;
+  bool retried = false;
+  bool force_fresh = false;
   for (;;) {
-    auto header_end = co_await reader.find_headers();
-    if (!header_end.has_value()) {
-      CloseDescriptor(fd, channel);
-      co_return Result::fail(header_end.error());
+    Connection connection;
+    bool from_pool = false;
+    if (!force_fresh) {
+      if (auto pooled = pool.take(url, runtime::Clock::now())) {
+        connection = std::move(*pooled);
+        from_pool = true;
+      }
     }
-    const std::string head_block =
-        reader.buffer.substr(0, header_end.value());
-    reader.buffer.erase(0, header_end.value() + 4);
-    auto parsed = ParseResponseHead(head_block);
-    if (!parsed.has_value()) {
-      CloseDescriptor(fd, channel);
-      co_return Result::fail(parsed.error());
+    if (!connection.connected()) {
+      auto opened = co_await open_connection(url, request.deadline);
+      if (!opened.has_value()) {
+        co_return Result::fail(opened.error());
+      }
+      connection = std::move(opened.value());
+      force_fresh = true;
     }
-    response.status = parsed.value().status;
-    response.reason = std::move(parsed.value().reason);
-    response.headers = std::move(parsed.value().headers);
-    if (response.status >= 100 && response.status < 200 &&
-        response.status != 101) {
-      continue; // Discard interim responses.
+    auto sent = co_await WriteRequest(connection, url, request);
+    if (!sent.ok()) {
+      if (from_pool && !retried && sent.body_written == 0) {
+        retried = true;
+        force_fresh = true;
+        continue; // The pooled connection closes; one fresh attempt follows.
+      }
+      co_return Result::fail(*sent.error);
     }
-    break;
-  }
-  if (response.status == 101) {
-    CloseDescriptor(fd, channel);
-    co_return Result::fail(MakeError(
-        Error::Kind::Protocol, "upstream protocol upgrades are not supported"));
-  }
 
-  auto got = co_await ReadResponseBody(reader, request, response);
-  if (!got.has_value()) {
-    CloseDescriptor(fd, channel);
-    co_return Result::fail(got.error());
+    auto head = co_await connection.read_head(request.deadline);
+    if (!head.has_value()) {
+      co_return Result::fail(head.error());
+    }
+    if (head.value().status == 101) {
+      co_return Result::fail(MakeError(
+          Error::Kind::Protocol,
+          "upstream protocol upgrades are not supported"));
+    }
+    const std::string version = head.value().version;
+    bool unread_tail = false;
+    auto response = co_await connection.read_response(
+        std::move(head.value()), request, &unread_tail);
+    if (!response.has_value()) {
+      co_return Result::fail(response.error());
+    }
+
+    const bool no_body = EqIgnoreCase(request.method, "HEAD") ||
+                         response.value().status == 204 ||
+                         response.value().status == 304;
+    bool has_transfer_encoding = false;
+    bool has_content_length = false;
+    for (const auto& [name, value] : response.value().headers) {
+      (void)value;
+      if (EqIgnoreCase(name, "transfer-encoding")) {
+        has_transfer_encoding = true;
+      } else if (EqIgnoreCase(name, "content-length")) {
+        has_content_length = true;
+      }
+    }
+    const bool close_delimited =
+        !no_body && !has_transfer_encoding && !has_content_length;
+    if (ResponseAllowsReuse(version, response.value().headers, close_delimited,
+                            unread_tail)) {
+      pool.release(url, std::move(connection), runtime::Clock::now());
+    }
+    co_return Result::ok(std::move(response.value()));
   }
-  CloseDescriptor(fd, channel);
-  co_return Result::ok(std::move(response));
 }
 
 }  // namespace ronfire::upstream

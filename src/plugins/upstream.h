@@ -99,6 +99,7 @@ struct Response {
 struct ResponseHead {
   int status = 0; ///< Three-digit status code.
   std::string reason; ///< Validated reason phrase, possibly empty.
+  std::string version; ///< Validated wire version, either HTTP/1.0 or HTTP/1.1.
   std::vector<std::pair<std::string, std::string>> headers; ///< Wire order.
   std::string buffered; ///< Bytes read after the header terminator.
 };
@@ -135,6 +136,15 @@ class Connection {
   int fd() const noexcept { return fd_; }
   /** @return Established TLS session, or @c nullptr for plaintext. */
   struct ssl_st* ssl() const noexcept { return ssl_; }
+  /**
+   * @brief Returns the owning TLS channel handle for transport internals.
+   *
+   * This opaque reference exists so streaming body state can share the session
+   * without taking over connection ownership. It is empty for plaintext.
+   *
+   * @return Owning TLS channel handle, or an empty pointer for plaintext.
+   */
+  std::shared_ptr<void> tls_channel() const noexcept { return tls_; }
   /** @return Whether this value owns a connected descriptor. */
   bool connected() const noexcept { return fd_ >= 0; }
 
@@ -169,10 +179,12 @@ class Connection {
    *
    * @param head Parsed response head and buffered body prefix.
    * @param request Method/length/deadline limits for the body.
+   * @param[out] unread_tail Set to whether bytes remained buffered after the
+   *             declared body, which makes the connection unsafe to reuse.
    * @return A task yielding the complete response or a framing/I/O error.
    */
   runtime::Task<runtime::Expected<Response, Error>> read_response(
-      ResponseHead head, const Request& request);
+      ResponseHead head, const Request& request, bool* unread_tail = nullptr);
 
  private:
   friend runtime::Task<runtime::Expected<Connection, Error>> open_connection(
@@ -182,6 +194,112 @@ class Connection {
   struct ssl_st* ssl_ = nullptr; ///< Borrowed session when @c tls_ is present.
   std::shared_ptr<void> tls_; ///< Owning TLS channel when HTTPS is used.
 };
+
+/**
+ * @brief Per-origin pool of idle established HTTP/1.1 connections.
+ *
+ * The pool is intentionally not synchronized. ronfire drives exactly one event
+ * loop on one thread, and every transport coroutine runs on that thread, so
+ * checkout, return, expiry, and eviction all happen without races. A pool key is
+ * only @c scheme, @c host, and effective @c port; routes, instances, and
+ * headers are deliberately absent. Connections therefore carry no per-route
+ * state and may be shared by any route that targets the same origin. Request
+ * headers, including authentication stripping, are rebuilt per request before
+ * the connection is borrowed, so pooled reuse cannot leak fields across
+ * requests.
+ *
+ * Idle connections are validated before reuse and pruned lazily at checkout
+ * and return. There is no background timer: an expired or dead connection can
+ * remain open until the next pool operation, but it is never handed to a
+ * caller. A connection is retained only after a response reached a clean
+ * HTTP/1.1 message boundary; see @ref perform and @ref perform_stream.
+ */
+class ConnectionPool {
+ public:
+  /** @brief Idle retention limits applied to each origin independently. */
+  struct Options {
+    /** @brief Maximum idle connections kept for one scheme/host/port. */
+    std::size_t max_idle_per_origin = 8;
+    /** @brief How long an idle connection may remain pooled. */
+    std::chrono::milliseconds idle_timeout{std::chrono::seconds(60)};
+  };
+
+  /** @brief Counters describing pool activity. */
+  struct Stats {
+    std::uint64_t hits = 0; ///< Take calls returning a live pooled connection.
+    std::uint64_t misses = 0; ///< Take calls that required a fresh connection.
+    std::uint64_t stale_discarded = 0; ///< Dead connections discarded at checkout.
+    std::uint64_t expired = 0; ///< Idle connections removed by the idle timeout.
+    std::uint64_t released = 0; ///< Connections accepted into the idle set.
+    std::uint64_t idle_evictions = 0; ///< Oldest idle entries evicted by the bound.
+  };
+
+  /** @brief Creates an empty pool with the default idle limits. */
+  ConnectionPool();
+  /**
+   * @brief Creates an empty pool with the supplied limits.
+   * @param options Idle bound and timeout.
+   */
+  explicit ConnectionPool(Options options);
+  /** @brief Closes every retained idle connection. */
+  ~ConnectionPool();
+  ConnectionPool(const ConnectionPool&) = delete;
+  ConnectionPool& operator=(const ConnectionPool&) = delete;
+  ConnectionPool(ConnectionPool&&) = delete;
+  ConnectionPool& operator=(ConnectionPool&&) = delete;
+
+  /** @return A snapshot of the activity counters. */
+  Stats stats() const;
+
+  /** @return Number of retained idle connections, including unpruned ones. */
+  std::size_t idle_count() const;
+
+  /**
+   * @brief Closes idle connections that exceeded the configured timeout.
+   * @param now Current monotonic time.
+   */
+  void prune(runtime::TimePoint now);
+
+  /**
+   * @brief Takes one validated idle connection for an origin.
+   *
+   * Dead connections discovered while scanning are discarded. The caller must
+   * open exactly one fresh connection when this returns @c nullopt.
+   *
+   * @param origin Fixed origin used as the pool key.
+   * @param now Current monotonic time used for expiry.
+   * @return A live idle connection, or @c nullopt when none is available.
+   */
+  std::optional<Connection> take(const Url& origin, runtime::TimePoint now);
+
+  /**
+   * @brief Retains a connection after a cleanly completed exchange, or closes it.
+   *
+   * Expired entries are pruned first. Retaining beyond the per-origin bound
+   * evicts the oldest idle connection. A disconnected value is ignored.
+   *
+   * @param origin Fixed origin used as the pool key.
+   * @param connection Connection ownership transferred to the pool.
+   * @param now Current monotonic time recorded as the idle start.
+   */
+  void release(const Url& origin, Connection connection, runtime::TimePoint now);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+/**
+ * @brief Returns the process-wide default idle connection pool.
+ *
+ * Ordinary reverse-proxy requests and ACME fetches use this pool. It is safe
+ * without locks because the runtime only calls the transport from its single
+ * event-loop thread. Tests may instead construct a local @c ConnectionPool and
+ * use the overloads of @c perform and @c perform_stream that accept one.
+ *
+ * @return The shared pool.
+ */
+ConnectionPool& default_connection_pool();
 
 /**
  * @brief Opens a raw connection to a fixed origin.
@@ -248,10 +366,16 @@ struct StreamResponse {
 };
 
 /**
- * @brief Issues one HTTP/1.1 request without redirects, caching, or pooling.
+ * @brief Issues one HTTP/1.1 request without redirects or caching.
  *
- * The transport always sends @c Connection: @c close and a fixed @c Host
- * header derived from @p url. Upstream @c 3xx responses are returned as-is.
+ * The transport sends @c Connection: @c keep-alive and a fixed @c Host header
+ * derived from @p url. It reuses an idle connection from the default pool when
+ * the previous exchange ended at a clean HTTP/1.1 message boundary; otherwise
+ * it opens one fresh connection. Upstream @c 3xx responses are returned as-is.
+ * A pooled connection that is dead at checkout, or that fails before any
+ * request body bytes are sent, is discarded and replaced by exactly one fresh
+ * connection. A request whose body was partly sent is never retried.
+ *
  * For HTTPS, the certificate chain and peer hostname are both verified against
  * the OpenSSL default trust store.
  *
@@ -264,6 +388,16 @@ runtime::Task<runtime::Expected<Response, Error>> perform(
     const Url& url, const Request& request);
 
 /**
+ * @brief Issues one HTTP/1.1 request using an explicit connection pool.
+ * @param url Fixed origin.
+ * @param request Filtered request fields and bounds.
+ * @param pool Pool to borrow from and return to; it must outlive the task.
+ * @return A task yielding the buffered response or a transport error.
+ */
+runtime::Task<runtime::Expected<Response, Error>> perform(
+    const Url& url, const Request& request, ConnectionPool& pool);
+
+/**
  * @brief Issues one HTTP/1.1 request and returns its head plus a body producer.
  *
  * The response head is available before the body completes. Body reads use a
@@ -271,6 +405,11 @@ runtime::Task<runtime::Expected<Response, Error>> perform(
  * streams can stay open indefinitely while still detecting a stalled upstream.
  * Streaming ignores @c Request::max_response_bytes; downstream writers apply
  * bounded per-chunk buffering instead of accumulating the whole body.
+ *
+ * The upstream connection returns to the default pool only after the body
+ * completes at a clean, fully consumed message boundary. Cancellation, an
+ * upstream error, a close-delimited body, a client disconnect, or a buffered
+ * remainder after the body closes the connection instead.
  *
  * @param url Fixed origin.
  * @param request Filtered request fields.
@@ -281,5 +420,17 @@ runtime::Task<runtime::Expected<Response, Error>> perform(
 runtime::Task<runtime::Expected<StreamResponse, Error>> perform_stream(
     const Url& url, const Request& request,
     std::chrono::milliseconds idle_timeout);
+
+/**
+ * @brief Issues one streamed HTTP/1.1 request using an explicit connection pool.
+ * @param url Fixed origin.
+ * @param request Filtered request fields.
+ * @param idle_timeout Maximum wait for the next upstream bytes.
+ * @param pool Pool to borrow from and return to; it must outlive the producer.
+ * @return A task yielding the head and optional body producer, or an error.
+ */
+runtime::Task<runtime::Expected<StreamResponse, Error>> perform_stream(
+    const Url& url, const Request& request,
+    std::chrono::milliseconds idle_timeout, ConnectionPool& pool);
 
 }  // namespace ronfire::upstream
