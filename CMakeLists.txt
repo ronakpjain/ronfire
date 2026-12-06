@@ -37,6 +37,7 @@ add_library(ronfire_lib STATIC
   src/static_files.cpp
   src/tls.cpp
   src/transport.cpp
+  src/tunnel.cpp
   src/websocket.cpp
 )
 target_include_directories(ronfire_lib PUBLIC src)
