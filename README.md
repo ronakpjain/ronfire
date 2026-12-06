@@ -231,7 +231,9 @@ It preserves the client's method, path, query, headers, and bounded body,
 then returns the upstream status, headers, and body without redirects or
 caching. HTTPS upstreams verify both the certificate chain and hostname.
 Both upstream plugins support opt-in per-route HTTP Basic authentication with
-high-entropy tokens. See the
+high-entropy tokens. Set `streaming = true` to forward Server-Sent Events and
+other long-lived responses with early headers, bounded chunks, and HTTP/1.x or
+HTTP/2 backpressure. See the
 [reverse proxy guide](docs/plugins.md#configure-the-reverse-proxy) and the
 [authentication guide](docs/plugins.md#protect-a-route-with-http-basic-authentication).
 

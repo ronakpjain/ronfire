@@ -116,9 +116,10 @@ max_response_bytes = 10485760
 | `prefix` | Yes | Case-sensitive local path prefix beginning with `/`. `/` is the catchall. Other values match only on segment boundaries, so `/api` matches `/api` and `/api/x`, not `/apix`. No trailing slash except `/`. |
 | `host` | No | Exact virtual host. Matching is ASCII-case-insensitive and ignores an optional request port. Wildcards, ports in the configured value, and host-agnostic fallback from a mismatched host are not supported. Omit it for a host-agnostic route. |
 | `url` | Yes | Fixed `http://` or `https://` origin with a hostname, IPv4/IPv6 address, or `localhost`, an optional numeric port, an optional base path, and an optional query. User information and fragments are rejected. |
-| `timeout_seconds` | Yes | Positive readiness budget for one upstream request. DNS resolution is synchronous. |
+| `timeout_seconds` | Yes | Positive upstream connect/head budget. In streaming mode the same value is also the per-chunk idle timeout. DNS resolution is synchronous. |
 | `max_request_body_bytes` | Yes | Positive maximum decoded request body size. |
-| `max_response_bytes` | Yes | Positive maximum decoded upstream response body size. |
+| `max_response_bytes` | Yes | Positive maximum decoded upstream body when buffering. Ignored when `streaming = true`; streaming memory is bounded per chunk instead. |
+| `streaming` | No | Set to `true` to stream response bodies instead of buffering. Defaults to `false`. |
 | `auth_sha256` | No | Enables HTTP Basic authentication with a 64-digit SHA-256 verifier. See [protect a route](#protect-a-route-with-http-basic-authentication). |
 | `auth_realm` | No | Optional challenge realm, up to 128 printable ASCII characters without quotes or backslashes. Requires `auth_sha256`; defaults to `restricted`. |
 
@@ -180,6 +181,42 @@ and `304` responses never wait for a body; `HEAD` and `304` preserve the
 upstream representation `Content-Length`. Redirects are returned unchanged.
 Upstream `101 Switching Protocols` is rejected with `502`.
 
+### Streamed responses
+
+Set `streaming = true` on a route when the client needs the first bytes before
+the upstream response completes, such as Server-Sent Events:
+
+```ini
+[plugin.reverse_proxy.events]
+prefix = /events
+url = http://127.0.0.1:9000
+timeout_seconds = 30
+max_request_body_bytes = 1048576
+max_response_bytes = 1
+streaming = true
+```
+
+With streaming enabled:
+
+- Response headers are sent as soon as the upstream head is parsed, before the
+  body completes.
+- HTTP/1.1 uses `Content-Length` when the upstream declares it, otherwise
+  chunked transfer coding. HTTP/1.0 clients receive a close-delimited body.
+- HTTP/2 sends response HEADERS first, then DATA as stream and connection
+  flow-control windows allow. Each stream is buffered to a bounded queue, so a
+  slow client applies backpressure rather than growing memory without limit.
+- Known-length, chunked, and close-delimited upstream bodies are decoded
+  incrementally in bounded chunks.
+- `timeout_seconds` becomes the idle timeout for each upstream read; a
+  long-lived SSE stream can remain open while still failing a stalled upstream.
+- A downstream write failure, stream reset, or connection close cancels the
+  producer and releases the upstream connection.
+- `max_response_bytes` is not used in this mode. Buffering is bounded by the
+  per-chunk and per-stream queues, not by a total response size.
+
+Streaming still applies the same status, header, redirect, security, and
+request-body behavior as buffered mode. WebSocket upgrades remain unsupported.
+
 HTTPS upstreams verify both the certificate chain and peer hostname against
 OpenSSL's default trust store. There is no option to disable verification.
 
@@ -240,6 +277,8 @@ The upstream is not called for a denied request. On an authenticated
 `reverse_proxy` request, the consumed `Authorization` field is removed before
 forwarding; other end-to-end headers are unchanged. On an unprotected
 `reverse_proxy` route, `Authorization` continues to be forwarded as before.
+The same gate runs before a streaming upstream request is opened, and the
+field is stripped before the request is sent.
 The `proxy` plugin never forwarded client headers, and authentication remains
 purely a local gate there.
 
@@ -257,7 +296,8 @@ controls.
 
 Limitations:
 
-- Requests and responses are fully buffered; there is no streaming.
+- Buffered mode (the default) accumulates the complete response; streaming
+  mode streams it but still does not support WebSocket upgrades or tunnels.
 - There is no automatic retry, connection reuse, caching, compression
   handling, or redirect following.
 - HTTP/1.1 is used to the upstream; HTTP/2 upstreams are not supported.

@@ -23,6 +23,9 @@ Supported:
 - Bounded request bodies for opt-in routes such as `reverse_proxy`. HEADERS
   without `END_STREAM` buffer DATA up to the handler's configured limit, honor
   `content-length`, and dispatch only after `END_STREAM`.
+- Streamed response bodies from opt-in routes. Response HEADERS are sent
+  before the body completes; DATA is forwarded under connection and stream
+  flow control with a bounded per-stream queue.
 - Multiple concurrent client streams (up to 100 open streams) with the same
   GET/HEAD, routing, plugin, range, and HEAD behavior as HTTP/1.x.
 - DATA validation, connection and stream WINDOW_UPDATE accounting, PING,
@@ -78,12 +81,16 @@ streams to make progress, and wakes the owner immediately when a response is
 ready. Handlers that finish after the connection closes drop their result
 instead of touching a closed descriptor.
 
-Response headers are encoded immediately. Response bodies are retained by
-stream and emitted in DATA frames as flow-control windows allow. Each pump pass
-gives every ready stream at most one frame, so a large response cannot starve a
-smaller concurrent response. The pending output buffer is capped at 256 KiB and
-refilled after each socket write. A blocked write suspends only the connection
-coroutine; other connections continue on the event loop.
+Response headers are encoded immediately. Buffered response bodies are retained
+by stream, while streamed bodies are pulled through a bounded per-stream sink by
+a detached producer task. DATA is emitted as flow-control windows allow. Each
+pump pass gives every ready stream at most one frame, so a large response
+cannot starve a smaller concurrent response. The pending output buffer is
+capped at 256 KiB and each streaming sink is capped at 64 KiB, refilled after
+socket writes and flow-control progress. A blocked write suspends only the
+connection coroutine; other connections continue on the event loop. A stream
+reset or connection close cancels its producer and releases the upstream
+connection.
 
 ## Flow control
 
@@ -104,14 +111,20 @@ Bytes arriving after one of those responses are still consumed for flow
 control but do not affect other streams. Legacy routes continue to reject
 bodies without buffering them.
 
+Streamed responses use the same send windows. When a stream or connection
+window is exhausted, DATA stops and the producer pauses once its bounded sink
+is full. WINDOW_UPDATE and RST_STREAM processing therefore keeps making
+progress even while an upstream SSE body is idle.
+
 ## Testing
 
 [`tests/test_http2.cpp`](../tests/test_http2.cpp) drives the connection owner
 over a non-blocking socket pair. It covers concurrent streams with 200/206/404
 responses, range handling, response HEADERS/DATA decoding, two 200 KB bodies
 that require WINDOW_UPDATE replenishment, concurrent reverse-proxy request
-bodies with padding, per-stream legacy body rejection, and body length/limit
-failures. [`tests/test_hpack.cpp`](../tests/test_hpack.cpp)
+bodies with padding, per-stream legacy body rejection, body length/limit
+failures, and an SSE-style streamed response whose first DATA frame arrives
+before the upstream finishes. [`tests/test_hpack.cpp`](../tests/test_hpack.cpp)
 covers RFC 7541 representations, dynamic-table updates, size limits, malformed
 blocks, and encoder round trips.
 
