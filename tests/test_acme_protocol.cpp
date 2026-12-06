@@ -106,6 +106,11 @@ class FakeTransport final : public HttpTransport {
   Task<Expected<HttpResponse, TransportError>> send(
       HttpRequest request) override {
     using Result = Expected<HttpResponse, TransportError>;
+    if (request.url == kCertificateUrl && request.method != "POST") {
+      co_return Result::fail(TransportError{
+          TransportError::Kind::Protocol,
+          "certificate resource requires signed POST-as-GET"});
+    }
     calls.push_back(std::move(request));
     if (replies.empty()) {
       co_return Result::fail(
@@ -454,7 +459,8 @@ TEST(AcmeProtocol, FullHttp01Workflow) {
       200, OrderBody("valid", kCertificateUrl), "application/json",
       {{"Replay-Nonce", "n10"}})));
   transport.replies.push_back(Reply(Response(
-      200, kPemChain, "application/pem-certificate-chain")));
+      200, kPemChain, "application/pem-certificate-chain",
+      {{"Replay-Nonce", "n11"}})));
 
   auto directory = block_on(client.discover(kDirectoryUrl));
   ASSERT_TRUE(directory.has_value()) << directory.error().message();
@@ -488,12 +494,12 @@ TEST(AcmeProtocol, FullHttp01Workflow) {
   EXPECT_TRUE(HasHeader(transport.calls[0], "Accept", "application/json"));
   EXPECT_EQ(transport.calls[1].method, "HEAD");
   EXPECT_EQ(transport.calls[1].url, kNewNonceUrl);
-  for (std::size_t index = 2; index <= 10; ++index) {
+  for (std::size_t index = 2; index <= 11; ++index) {
     ExpectJws(transport.calls[index], key);
   }
   EXPECT_TRUE(HasHeader(transport.calls[11], "Accept",
                         "application/pem-certificate-chain"));
-  EXPECT_EQ(transport.calls[11].method, "GET");
+  EXPECT_EQ(transport.calls[11].method, "POST");
   EXPECT_EQ(transport.calls[11].url, kCertificateUrl);
 
   ExpectHeader(transport.calls[2], "n1", true);
@@ -505,6 +511,7 @@ TEST(AcmeProtocol, FullHttp01Workflow) {
   ExpectHeader(transport.calls[8], "n7", false, kAccountUrl);
   ExpectHeader(transport.calls[9], "n8", false, kAccountUrl);
   ExpectHeader(transport.calls[10], "n9", false, kAccountUrl);
+  ExpectHeader(transport.calls[11], "n10", false, kAccountUrl);
 
   auto account_payload = PayloadObject(transport.calls[2]);
   ASSERT_TRUE(account_payload.has_value());
@@ -526,7 +533,7 @@ TEST(AcmeProtocol, FullHttp01Workflow) {
   ASSERT_TRUE(finalize_payload.has_value());
   EXPECT_EQ(StringMember(*finalize_payload, "csr"),
             base64url_encode(csr.value()));
-  for (std::size_t index : {4U, 6U, 7U, 9U, 10U}) {
+  for (std::size_t index : {4U, 6U, 7U, 9U, 10U, 11U}) {
     auto view = ParseJws(transport.calls[index].body);
     ASSERT_TRUE(view.has_value());
     EXPECT_TRUE(view->payload.empty());
@@ -904,12 +911,16 @@ TEST(AcmeProtocol, CertificateRequiresSameOriginAndPemBody) {
   }
   {
     FakeTransport transport;
-    Client client(ClientOptions{}, generated.value(), transport);
-    transport.replies.push_back(Reply(Response(200, DirectoryBody(),
-                                               "application/json")));
+    ClientOptions options;
+    Client client(options, generated.value(), transport);
+    QueueAccount(options, transport);
     transport.replies.push_back(Reply(Response(
-        200, "<html>not a certificate</html>", "text/html")));
+        200, "<html>not a certificate</html>", "text/html",
+        {{"Replay-Nonce", "n3"}})));
     ASSERT_TRUE(block_on(client.discover(kDirectoryUrl)).has_value());
+    ASSERT_TRUE(
+        block_on(client.new_account(NewAccountRequest{true, {}, false}))
+            .has_value());
     auto chain = block_on(client.certificate(kCertificateUrl));
     ASSERT_FALSE(chain.has_value());
     EXPECT_EQ(chain.error().kind, Error::Kind::Protocol);
@@ -919,11 +930,14 @@ TEST(AcmeProtocol, CertificateRequiresSameOriginAndPemBody) {
     ClientOptions options;
     options.max_certificate_bytes = 16;
     Client client(options, generated.value(), transport);
-    transport.replies.push_back(Reply(Response(200, DirectoryBody(),
-                                               "application/json")));
+    QueueAccount(options, transport);
     transport.replies.push_back(Reply(Response(
-        200, kPemChain, "application/pem-certificate-chain")));
+        200, kPemChain, "application/pem-certificate-chain",
+        {{"Replay-Nonce", "n3"}})));
     ASSERT_TRUE(block_on(client.discover(kDirectoryUrl)).has_value());
+    ASSERT_TRUE(
+        block_on(client.new_account(NewAccountRequest{true, {}, false}))
+            .has_value());
     auto chain = block_on(client.certificate(kCertificateUrl));
     ASSERT_FALSE(chain.has_value());
     EXPECT_EQ(chain.error().kind, Error::Kind::Protocol);

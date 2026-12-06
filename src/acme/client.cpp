@@ -759,8 +759,11 @@ runtime::Task<runtime::Expected<HttpResponse, Error>> Client::head(
 
 runtime::Task<runtime::Expected<HttpResponse, Error>> Client::post(
     std::string_view url, std::string_view payload, bool use_jwk,
-    runtime::TimePoint deadline) {
+    runtime::TimePoint deadline, std::string_view accept,
+    std::size_t max_response_bytes) {
   using Result = runtime::Expected<HttpResponse, Error>;
+  const std::size_t response_limit =
+      max_response_bytes == 0 ? options_.max_json_bytes : max_response_bytes;
   std::string error;
   if (!validate_endpoint(url, error)) {
     co_return Result::fail(MakeError(Error::Kind::Url, std::move(error)));
@@ -807,14 +810,20 @@ runtime::Task<runtime::Expected<HttpResponse, Error>> Client::post(
     request.method = "POST";
     request.url = std::string(url);
     request.headers.emplace_back("Content-Type", "application/jose+json");
-    request.headers.emplace_back("Accept", "application/json");
+    if (!accept.empty()) {
+      request.headers.emplace_back("Accept", std::string(accept));
+    }
     request.body = jws.value().json();
-    request.max_response_bytes = options_.max_json_bytes;
+    request.max_response_bytes = response_limit;
     request.deadline = deadline;
     nonce_.clear();
     auto response = co_await send(std::move(request));
     if (!response.has_value()) {
       co_return Result::fail(response.error());
+    }
+    if (response.value().body.size() > response_limit) {
+      co_return Result::fail(MakeError(
+          Error::Kind::Protocol, "response body exceeds the requested limit"));
     }
     if (!IsSuccess(response.value().status)) {
       auto problem = ParseProblem(response.value().body, options_.max_json_bytes);
@@ -1406,8 +1415,9 @@ runtime::Task<runtime::Expected<std::string, Error>> Client::certificate(
   }
   const auto deadline = runtime::Clock::now() + options_.request_timeout;
   auto response =
-      co_await get(url, "application/pem-certificate-chain",
-                   options_.max_certificate_bytes, deadline);
+      co_await post(url, "", false, deadline,
+                    "application/pem-certificate-chain",
+                    options_.max_certificate_bytes);
   if (!response.has_value()) {
     co_return Result::fail(response.error());
   }

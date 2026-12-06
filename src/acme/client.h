@@ -247,7 +247,9 @@ class Client {
       std::string_view url, runtime::TimePoint deadline);
   runtime::Task<runtime::Expected<HttpResponse, Error>> post(
       std::string_view url, std::string_view payload, bool use_jwk,
-      runtime::TimePoint deadline);
+      runtime::TimePoint deadline,
+      std::string_view accept = "application/json",
+      std::size_t max_response_bytes = 0);
   runtime::Task<runtime::Expected<HttpResponse, Error>> send(
       HttpRequest request);
   runtime::Task<runtime::Expected<std::string, Error>> fetch_nonce(
