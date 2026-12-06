@@ -378,6 +378,39 @@ struct Reader {
   runtime::TimePoint deadline;     ///< Absolute deadline for waits.
   std::string buffer;              ///< Bytes read but not yet consumed.
   std::shared_ptr<TlsChannel> tls; ///< TLS session, or empty for plain transport.
+  int cancel_fd = -1;              ///< Optional cancellation-notification descriptor.
+
+  /**
+   * @brief Waits for descriptor readiness or cancellation.
+   * @param events Poll events for the upstream descriptor.
+   * @return A task yielding @c true for upstream readiness, or a timeout or
+   *         cancellation error.
+   */
+  runtime::Task<runtime::Expected<bool, Error>> wait_ready(short events) {
+    using Result = runtime::Expected<bool, Error>;
+    if (cancel_fd < 0) {
+      const bool timed_out =
+          co_await runtime::ReadyAwaitable{fd, events, deadline};
+      if (timed_out) {
+        co_return Result::fail(
+            MakeError(Error::Kind::Timeout, "upstream read timed out"));
+      }
+      co_return Result::ok(true);
+    }
+    runtime::ReadyAnyAwaitable wait;
+    wait.watches = {{fd, events}, {cancel_fd, POLLIN}};
+    wait.deadline = deadline;
+    co_await wait;
+    if (wait.state->timed_out) {
+      co_return Result::fail(
+          MakeError(Error::Kind::Timeout, "upstream read timed out"));
+    }
+    if (wait.state->ready_fd == cancel_fd) {
+      co_return Result::fail(
+          MakeError(Error::Kind::Cancelled, "response stream cancelled"));
+    }
+    co_return Result::ok(true);
+  }
 
   /**
    * @brief Appends the next available bytes.
@@ -395,14 +428,11 @@ struct Reader {
         }
         const int error = SSL_get_error(tls->ssl, rc);
         if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE) {
-          const bool timed_out = co_await runtime::ReadyAwaitable{
-              fd,
+          auto ready = co_await wait_ready(
               static_cast<short>(error == SSL_ERROR_WANT_READ ? POLLIN
-                                                              : POLLOUT),
-              deadline};
-          if (timed_out) {
-            co_return Result::fail(
-                MakeError(Error::Kind::Timeout, "upstream read timed out"));
+                                                              : POLLOUT));
+          if (!ready.has_value()) {
+            co_return Result::fail(ready.error());
           }
           continue;
         }
@@ -414,6 +444,32 @@ struct Reader {
         }
         co_return Result::fail(
             MakeError(Error::Kind::Io, "TLS read failed"));
+      }
+    }
+    if (cancel_fd >= 0) {
+      for (;;) {
+        const ssize_t n = ::read(fd, chunk, sizeof(chunk));
+        if (n > 0) {
+          buffer.append(chunk, static_cast<std::size_t>(n));
+          co_return Result::ok(true);
+        }
+        if (n == 0) {
+          co_return Result::ok(false);
+        }
+        const int error = errno;
+        if (error == EINTR) {
+          continue;
+        }
+        if (error == EAGAIN || error == EWOULDBLOCK) {
+          auto ready = co_await wait_ready(POLLIN);
+          if (!ready.has_value()) {
+            co_return Result::fail(ready.error());
+          }
+          continue;
+        }
+        co_return Result::fail(MakeError(
+            Error::Kind::Io,
+            std::string("upstream read failed: ") + std::strerror(error)));
       }
     }
     auto got =
@@ -497,6 +553,31 @@ struct Reader {
       buffer.erase(0, static_cast<std::size_t>(take));
       count -= take;
     }
+    co_return Result::ok(true);
+  }
+
+  /**
+   * @brief Consumes one CRLF delimiter, waiting for more bytes if needed.
+   * @return A task yielding success or a framing error.
+   */
+  runtime::Task<runtime::Expected<bool, Error>> read_crlf() {
+    using Result = runtime::Expected<bool, Error>;
+    while (buffer.size() < 2) {
+      auto more = co_await fill();
+      if (!more.has_value()) {
+        co_return Result::fail(more.error());
+      }
+      if (!more.value()) {
+        co_return Result::fail(MakeError(
+            Error::Kind::Protocol,
+            "connection closed before upstream chunk delimiter"));
+      }
+    }
+    if (buffer[0] != '\r' || buffer[1] != '\n') {
+      co_return Result::fail(
+          MakeError(Error::Kind::Protocol, "malformed upstream chunk delimiter"));
+    }
+    buffer.erase(0, 2);
     co_return Result::ok(true);
   }
 
@@ -730,6 +811,382 @@ runtime::Expected<ResponseHead, Error> ParseResponseHead(const std::string& head
 
 }  // namespace
 
+/** @brief Maximum decoded bytes returned by one producer pull. */
+constexpr std::size_t kStreamChunkBytes = 16 * 1024;
+
+/** @brief Private state for one streaming upstream body. */
+struct BodyStream::Impl {
+  /** @brief Upstream body framing. */
+  enum class Framing { ContentLength, Chunked, CloseDelimited };
+
+  int fd = -1; ///< Upstream descriptor.
+  std::shared_ptr<TlsChannel> tls; ///< TLS session, or empty for plain transport.
+  Reader reader; ///< Buffered upstream reader.
+  Framing framing = Framing::CloseDelimited; ///< Framing to decode.
+  std::optional<std::uint64_t> remaining; ///< Bytes left for ContentLength.
+  std::uint64_t chunk_remaining = 0; ///< Bytes left in the current chunk.
+  bool need_chunk_crlf = false; ///< Whether a chunk's trailing CRLF is pending.
+  bool done = false; ///< Whether the body reached its logical end.
+  bool cancelled = false; ///< Whether the writer cancelled the stream.
+  std::chrono::milliseconds idle_timeout{0}; ///< Per-read idle deadline.
+  int cancel_pipe[2] = {-1, -1}; ///< Self-pipe used to wake a blocked read.
+
+  /**
+   * @brief Adopts the upstream connection and creates the cancellation pipe.
+   * @param upstream_fd Connected descriptor.
+   * @param channel TLS session, or @c nullptr.
+   * @param upstream_reader Buffered reader after the response head.
+   * @param body_framing Framing to decode.
+   * @param content_length Remaining byte count for known-length bodies.
+   * @param idle Per-chunk read timeout.
+   */
+  Impl(int upstream_fd, std::shared_ptr<TlsChannel> channel,
+       Reader upstream_reader, Framing body_framing,
+       std::optional<std::uint64_t> content_length,
+       std::chrono::milliseconds idle)
+      : fd(upstream_fd),
+        tls(std::move(channel)),
+        reader(std::move(upstream_reader)),
+        framing(body_framing),
+        remaining(content_length),
+        idle_timeout(idle) {
+    if (::pipe(cancel_pipe) == 0) {
+      runtime::set_nonblocking(cancel_pipe[0]);
+      runtime::set_nonblocking(cancel_pipe[1]);
+      reader.cancel_fd = cancel_pipe[0];
+    }
+  }
+
+  ~Impl() {
+    if (cancel_pipe[0] >= 0) {
+      ::close(cancel_pipe[0]);
+    }
+    if (cancel_pipe[1] >= 0) {
+      ::close(cancel_pipe[1]);
+    }
+    if (tls == nullptr && fd >= 0) {
+      ::close(fd);
+    }
+  }
+};
+
+BodyStream::BodyStream(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
+BodyStream::~BodyStream() = default;
+
+void BodyStream::cancel() {
+  if (impl_ == nullptr || impl_->cancelled) {
+    return;
+  }
+  impl_->cancelled = true;
+  if (impl_->cancel_pipe[1] >= 0) {
+    const char byte = 1;
+    for (;;) {
+      const ssize_t written = ::write(impl_->cancel_pipe[1], &byte, 1);
+      if (written >= 0 || errno != EINTR) {
+        break;
+      }
+    }
+  }
+}
+
+runtime::Task<runtime::Expected<HttpResponse::StreamChunk, std::string>>
+BodyStream::next() {
+  using Result = runtime::Expected<HttpResponse::StreamChunk, std::string>;
+  if (impl_ == nullptr) {
+    co_return Result::fail("response stream is uninitialized");
+  }
+  Impl& state = *impl_;
+  if (state.cancelled) {
+    co_return Result::fail("response stream cancelled");
+  }
+  if (state.done) {
+    HttpResponse::StreamChunk chunk;
+    chunk.end = true;
+    co_return Result::ok(std::move(chunk));
+  }
+  state.reader.deadline = runtime::Clock::now() + state.idle_timeout;
+
+  auto fill_one = [&state]() -> runtime::Task<runtime::Expected<bool, Error>> {
+    co_return co_await state.reader.fill();
+  };
+
+  HttpResponse::StreamChunk chunk;
+  if (state.framing == Impl::Framing::ContentLength) {
+    if (!state.remaining.has_value() || *state.remaining == 0) {
+      state.done = true;
+      chunk.end = true;
+      co_return Result::ok(std::move(chunk));
+    }
+    while (state.reader.buffer.empty()) {
+      auto more = co_await fill_one();
+      if (!more.has_value()) {
+        co_return Result::fail(more.error().message());
+      }
+      if (!more.value()) {
+        co_return Result::fail(
+            "upstream closed before Content-Length completed");
+      }
+    }
+    const std::uint64_t take = std::min<std::uint64_t>(
+        {*state.remaining, state.reader.buffer.size(), kStreamChunkBytes});
+    chunk.data.insert(chunk.data.end(), state.reader.buffer.begin(),
+                      state.reader.buffer.begin() +
+                          static_cast<std::ptrdiff_t>(take));
+    state.reader.buffer.erase(0, static_cast<std::size_t>(take));
+    *state.remaining -= take;
+    if (*state.remaining == 0) {
+      state.done = true;
+      chunk.end = true;
+    }
+    co_return Result::ok(std::move(chunk));
+  }
+
+  if (state.framing == Impl::Framing::CloseDelimited) {
+    if (state.reader.buffer.empty()) {
+      auto more = co_await fill_one();
+      if (!more.has_value()) {
+        co_return Result::fail(more.error().message());
+      }
+      if (!more.value()) {
+        state.done = true;
+        chunk.end = true;
+        co_return Result::ok(std::move(chunk));
+      }
+    }
+    const std::size_t take =
+        std::min<std::size_t>(state.reader.buffer.size(), kStreamChunkBytes);
+    chunk.data.insert(chunk.data.end(), state.reader.buffer.begin(),
+                      state.reader.buffer.begin() +
+                          static_cast<std::ptrdiff_t>(take));
+    state.reader.buffer.erase(0, take);
+    co_return Result::ok(std::move(chunk));
+  }
+
+  // Chunked transfer coding.
+  if (state.need_chunk_crlf) {
+    auto crlf = co_await state.reader.read_crlf();
+    if (!crlf.has_value()) {
+      co_return Result::fail(crlf.error().message());
+    }
+    state.need_chunk_crlf = false;
+  }
+  if (state.chunk_remaining == 0) {
+    auto line = co_await state.reader.read_line(4096);
+    if (!line.has_value()) {
+      co_return Result::fail(line.error().message());
+    }
+    const std::string& raw = line.value();
+    const std::size_t semicolon = raw.find(';');
+    const std::string hex = Trim(raw.substr(0, semicolon));
+    if (hex.empty() ||
+        hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
+      co_return Result::fail("malformed upstream chunk size");
+    }
+    std::uint64_t size = 0;
+    for (char c : hex) {
+      const std::uint64_t digit =
+          (c >= '0' && c <= '9')
+              ? static_cast<std::uint64_t>(c - '0')
+              : static_cast<std::uint64_t>(ToLowerAscii(c) - 'a' + 10);
+      if (size > (std::numeric_limits<std::uint64_t>::max() - digit) / 16) {
+        co_return Result::fail("upstream chunk size overflow");
+      }
+      size = size * 16 + digit;
+    }
+    if (size == 0) {
+      std::size_t trailer_bytes = 0;
+      for (;;) {
+        auto trailer = co_await state.reader.read_line(8192);
+        if (!trailer.has_value()) {
+          co_return Result::fail(trailer.error().message());
+        }
+        trailer_bytes += trailer.value().size() + 2;
+        if (trailer_bytes > kMaxResponseHeaderBytes) {
+          co_return Result::fail("upstream chunked trailers too large");
+        }
+        if (trailer.value().empty()) {
+          break;
+        }
+      }
+      state.done = true;
+      chunk.end = true;
+      co_return Result::ok(std::move(chunk));
+    }
+    state.chunk_remaining = size;
+  }
+  while (state.reader.buffer.empty()) {
+    auto more = co_await fill_one();
+    if (!more.has_value()) {
+      co_return Result::fail(more.error().message());
+    }
+    if (!more.value()) {
+      co_return Result::fail(
+          "upstream closed before chunked body completed");
+    }
+  }
+  const std::uint64_t take = std::min<std::uint64_t>(
+      {state.chunk_remaining, state.reader.buffer.size(), kStreamChunkBytes});
+  chunk.data.insert(chunk.data.end(), state.reader.buffer.begin(),
+                    state.reader.buffer.begin() +
+                        static_cast<std::ptrdiff_t>(take));
+  state.reader.buffer.erase(0, static_cast<std::size_t>(take));
+  state.chunk_remaining -= take;
+  if (state.chunk_remaining == 0) {
+    state.need_chunk_crlf = true;
+  }
+  co_return Result::ok(std::move(chunk));
+}
+
+runtime::Task<runtime::Expected<StreamResponse, Error>> perform_stream(
+    const Url& url, const Request& request,
+    std::chrono::milliseconds idle_timeout) {
+  using Result = runtime::Expected<StreamResponse, Error>;
+  auto connected = co_await Connect(url, request.deadline);
+  if (!connected.has_value()) {
+    co_return Result::fail(connected.error());
+  }
+  const int fd = connected.value();
+  std::shared_ptr<TlsChannel> channel;
+  if (url.scheme == "https") {
+    auto opened = co_await OpenTlsChannel(fd, url, request.deadline);
+    if (!opened.has_value()) {
+      CloseDescriptor(fd, channel);
+      co_return Result::fail(opened.error());
+    }
+    channel = opened.value();
+  }
+
+  std::string head = request.method + " " + request.target + " HTTP/1.1\r\n";
+  head += "Host: " + url.host_header + "\r\n";
+  for (const auto& [name, value] : request.headers) {
+    if (EqIgnoreCase(name, "host") || EqIgnoreCase(name, "content-length") ||
+        EqIgnoreCase(name, "transfer-encoding") ||
+        EqIgnoreCase(name, "connection")) {
+      continue;
+    }
+    head += name;
+    head += ": ";
+    head += value;
+    head += "\r\n";
+  }
+  if (request.body_framed || !request.body.empty()) {
+    head += "Content-Length: " + std::to_string(request.body.size()) + "\r\n";
+  }
+  head += "Connection: close\r\n\r\n";
+  auto sent = co_await WriteAll(fd, channel, head, request.deadline);
+  if (!sent.has_value()) {
+    CloseDescriptor(fd, channel);
+    co_return Result::fail(sent.error());
+  }
+  if (!request.body.empty()) {
+    const std::string body(request.body.begin(), request.body.end());
+    auto sent_body = co_await WriteAll(fd, channel, body, request.deadline);
+    if (!sent_body.has_value()) {
+      CloseDescriptor(fd, channel);
+      co_return Result::fail(sent_body.error());
+    }
+  }
+
+  Reader reader{fd, request.deadline, "", channel, -1};
+  StreamResponse response;
+  for (;;) {
+    auto header_end = co_await reader.find_headers();
+    if (!header_end.has_value()) {
+      CloseDescriptor(fd, channel);
+      co_return Result::fail(header_end.error());
+    }
+    const std::string head_block =
+        reader.buffer.substr(0, header_end.value());
+    reader.buffer.erase(0, header_end.value() + 4);
+    auto parsed = ParseResponseHead(head_block);
+    if (!parsed.has_value()) {
+      CloseDescriptor(fd, channel);
+      co_return Result::fail(parsed.error());
+    }
+    response.status = parsed.value().status;
+    response.reason = std::move(parsed.value().reason);
+    response.headers = std::move(parsed.value().headers);
+    if (response.status >= 100 && response.status < 200 &&
+        response.status != 101) {
+      continue;
+    }
+    break;
+  }
+  if (response.status == 101) {
+    CloseDescriptor(fd, channel);
+    co_return Result::fail(MakeError(
+        Error::Kind::Protocol, "upstream protocol upgrades are not supported"));
+  }
+
+  std::optional<std::uint64_t> content_length;
+  bool transfer_encoding = false;
+  bool chunked = false;
+  for (const auto& [name, value] : response.headers) {
+    if (EqIgnoreCase(name, "transfer-encoding")) {
+      transfer_encoding = true;
+      std::size_t at = 0;
+      for (;;) {
+        const std::size_t comma = value.find(',', at);
+        const std::string coding = Trim(value.substr(
+            at, comma == std::string::npos ? std::string::npos : comma - at));
+        if (coding.empty() || !EqIgnoreCase(coding, "chunked") || chunked) {
+          CloseDescriptor(fd, channel);
+          co_return Result::fail(MakeError(
+              Error::Kind::Protocol,
+              "unsupported upstream transfer-encoding"));
+        }
+        chunked = true;
+        if (comma == std::string::npos) {
+          break;
+        }
+        at = comma + 1;
+      }
+    } else if (EqIgnoreCase(name, "content-length")) {
+      std::uint64_t parsed = 0;
+      if (!ParseU64(Trim(value), parsed)) {
+        CloseDescriptor(fd, channel);
+        co_return Result::fail(MakeError(
+            Error::Kind::Protocol, "invalid upstream Content-Length"));
+      }
+      if (content_length.has_value() && *content_length != parsed) {
+        CloseDescriptor(fd, channel);
+        co_return Result::fail(MakeError(
+            Error::Kind::Protocol, "ambiguous upstream Content-Length"));
+      }
+      content_length = parsed;
+    }
+  }
+  if (transfer_encoding && content_length.has_value()) {
+    CloseDescriptor(fd, channel);
+    co_return Result::fail(MakeError(
+        Error::Kind::Protocol,
+        "upstream response has both transfer-encoding and content-length"));
+  }
+
+  response.no_body = EqIgnoreCase(request.method, "HEAD") ||
+                     response.status == 204 || response.status == 304;
+  response.chunked = chunked;
+  response.content_length = content_length;
+  response.close_delimited =
+      !response.no_body && !chunked && !content_length.has_value();
+  if (response.no_body) {
+    CloseDescriptor(fd, channel);
+    co_return Result::ok(std::move(response));
+  }
+
+  BodyStream::Impl::Framing framing = BodyStream::Impl::Framing::CloseDelimited;
+  if (chunked) {
+    framing = BodyStream::Impl::Framing::Chunked;
+  } else if (content_length.has_value()) {
+    framing = BodyStream::Impl::Framing::ContentLength;
+  }
+  auto impl = std::make_unique<BodyStream::Impl>(
+      fd, channel, std::move(reader), framing, content_length, idle_timeout);
+  response.body = std::make_shared<BodyStream>(std::move(impl));
+  co_return Result::ok(std::move(response));
+}
+
 std::optional<Url> parse_url(const std::string& value, std::string& error) {
   for (char c : value) {
     const auto byte = static_cast<unsigned char>(c);
@@ -857,6 +1314,8 @@ std::string Error::message() const {
       return "upstream TLS failed: " + detail;
     case Kind::Io:
       return "upstream I/O failed: " + detail;
+    case Kind::Cancelled:
+      return "upstream response stream cancelled";
   }
   return "upstream request failed";
 }

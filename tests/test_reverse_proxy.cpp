@@ -7,6 +7,7 @@
 #include <netinet/in.h>
 
 #include "handler.h"
+#include "plugins/upstream.h"
 
 using namespace testutil;
 
@@ -135,6 +136,33 @@ Task<void> ServeOnce(UpstreamServer* server, std::string response,
 }
 
 /**
+ * @brief Sends two scripted response pieces separated by a short delay.
+ * @param server Listener state.
+ * @param first First response bytes, including the head.
+ * @param second Later response bytes.
+ * @param[out] finished Set after the second write.
+ * @return A task completing after the exchange.
+ */
+Task<void> ServeScripted(UpstreamServer* server, std::string first,
+                         std::string second, bool* finished) {
+  auto connection = co_await ronfire::accept_once(server->listener, std::nullopt);
+  if (!connection.has_value()) {
+    co_return;
+  }
+  server->accepted.fetch_add(1);
+  std::string captured = co_await ReadRequest(connection.value());
+  (void)captured;
+  co_await write_all(connection.value(), first.data(), first.size(),
+                     std::nullopt);
+  co_await sleep(std::chrono::milliseconds(150));
+  co_await write_all(connection.value(), second.data(), second.size(),
+                     std::nullopt);
+  *finished = true;
+  ::close(connection.value());
+  co_return;
+}
+
+/**
  * @brief Builds one reverse-proxy config document.
  * @param prefix Local prefix.
  * @param host Optional host value.
@@ -189,6 +217,55 @@ Task<std::optional<ronfire::HttpResponse>> DispatchParsed(
   auto routes = ronfire::RouteConfig::parse(config);
   ronfire::TtlCache cache;
   co_return co_await ronfire::dispatch_request(routes, request, cache);
+}
+
+/**
+ * @brief Exercises one streaming upstream framing and proves the first chunk
+ *        arrives before the upstream finishes.
+ * @param first First response bytes.
+ * @param second Later response bytes.
+ * @return A task yielding true when ordering and decoded bytes match.
+ */
+Task<bool> CheckUpstreamStream(std::string first, std::string second) {
+  UpstreamServer server;
+  bool finished = false;
+  EventLoop::current()->spawn(
+      ServeScripted(&server, std::move(first), std::move(second), &finished));
+  std::string error;
+  auto url = ronfire::upstream::parse_url(server.url(), error);
+  if (!url.has_value()) {
+    co_return false;
+  }
+  ronfire::upstream::Request request;
+  request.method = "GET";
+  request.target = "/stream";
+  request.deadline = Clock::now() + std::chrono::seconds(2);
+  request.max_response_bytes = 1024;
+  auto response = co_await ronfire::upstream::perform_stream(
+      *url, request, std::chrono::milliseconds(1000));
+  if (!response.has_value() || response.value().body == nullptr) {
+    co_return false;
+  }
+  auto first_chunk = co_await response.value().body->next();
+  if (!first_chunk.has_value() ||
+      std::string(first_chunk.value().data.begin(),
+                  first_chunk.value().data.end()) != "one\n" ||
+      finished) {
+    co_return false;
+  }
+  co_await sleep(std::chrono::milliseconds(250));
+  std::string body = "one\n";
+  for (;;) {
+    auto chunk = co_await response.value().body->next();
+    if (!chunk.has_value()) {
+      co_return false;
+    }
+    body.append(chunk.value().data.begin(), chunk.value().data.end());
+    if (chunk.value().end) {
+      break;
+    }
+  }
+  co_return finished && body == "one\ntwo\n";
 }
 
 }  // namespace
@@ -710,4 +787,24 @@ TEST(ReverseProxy, RejectsUnsupportedMethodsAndTargets) {
               (*handler)->accepts_method("DELETE");
   };
   EXPECT_TRUE(block_on(scenario()));
+}
+
+/** @brief Decodes and streams a chunked upstream body before completion. */
+TEST(ReverseProxy, StreamsChunkedUpstreamFirstChunk) {
+  EXPECT_TRUE(block_on(CheckUpstreamStream(
+      "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+      "Transfer-Encoding: chunked\r\n\r\n4\r\none\n\r\n",
+      "4\r\ntwo\n\r\n0\r\n\r\n")));
+}
+
+/** @brief Streams a known-length upstream body before completion. */
+TEST(ReverseProxy, StreamsContentLengthUpstreamFirstChunk) {
+  EXPECT_TRUE(block_on(CheckUpstreamStream(
+      "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\none\n", "two\n")));
+}
+
+/** @brief Streams a close-delimited HTTP/1.0 upstream body. */
+TEST(ReverseProxy, StreamsCloseDelimitedUpstreamFirstChunk) {
+  EXPECT_TRUE(block_on(CheckUpstreamStream(
+      "HTTP/1.0 200 OK\r\n\r\none\n", "two\n")));
 }

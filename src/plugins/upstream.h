@@ -2,13 +2,16 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "http.h"
 #include "runtime/io.h"
 #include "runtime/loop.h"
 #include "runtime/task.h"
@@ -48,7 +51,8 @@ struct Error {
     Protocol, ///< Malformed or unsupported upstream HTTP framing.
     Connect,  ///< DNS, socket, or connection failure.
     Tls,      ///< Handshake, trust, or hostname verification failure.
-    Io        ///< Read or write failure after connection setup.
+    Io,       ///< Read or write failure after connection setup.
+    Cancelled ///< The downstream writer cancelled the body stream.
   };
 
   Kind kind = Kind::Io; ///< Failure category.
@@ -85,6 +89,56 @@ struct Response {
 };
 
 /**
+ * @brief Bounded, cancellable upstream response-body producer.
+ *
+ * Reads at most a fixed chunk from the upstream per @ref next call. It owns
+ * the upstream descriptor/TLS session and closes them when destroyed or
+ * cancelled. Content-Length, chunked, and close-delimited upstream framing are
+ * decoded and validated incrementally.
+ */
+class BodyStream final : public HttpResponse::BodyProducer {
+ public:
+  /** @brief Opaque producer state defined in the implementation. */
+  struct Impl;
+
+  /**
+   * @brief Adopts initialized producer state.
+   * @param impl Opaque state owning the upstream connection.
+   */
+  explicit BodyStream(std::unique_ptr<Impl> impl);
+  ~BodyStream() override;
+  BodyStream(const BodyStream&) = delete;
+  BodyStream& operator=(const BodyStream&) = delete;
+
+  /**
+   * @brief Reads the next bounded decoded body chunk.
+   * @return A task yielding bytes or @c end, or a transport or framing error.
+   */
+  runtime::Task<runtime::Expected<HttpResponse::StreamChunk, std::string>>
+  next() override;
+
+  /** @brief Wakes a blocked read and releases the upstream connection. */
+  void cancel() override;
+
+ private:
+  std::unique_ptr<Impl> impl_;
+};
+
+/**
+ * @brief Upstream response head plus an optional streaming body.
+ */
+struct StreamResponse {
+  int status = 0; ///< Three-digit status code.
+  std::string reason; ///< Validated reason phrase, possibly empty.
+  std::vector<std::pair<std::string, std::string>> headers; ///< Wire order.
+  bool no_body = false; ///< HEAD, 204, or 304 expected no body.
+  bool chunked = false; ///< Upstream used chunked transfer coding.
+  bool close_delimited = false; ///< Body ends at upstream EOF.
+  std::optional<std::uint64_t> content_length; ///< Declared body size, if any.
+  std::shared_ptr<BodyStream> body; ///< Producer, or empty when no body follows.
+};
+
+/**
  * @brief Issues one HTTP/1.1 request without redirects, caching, or pooling.
  *
  * The transport always sends @c Connection: @c close and a fixed @c Host
@@ -99,5 +153,24 @@ struct Response {
  */
 runtime::Task<runtime::Expected<Response, Error>> perform(
     const Url& url, const Request& request);
+
+/**
+ * @brief Issues one HTTP/1.1 request and returns its head plus a body producer.
+ *
+ * The response head is available before the body completes. Body reads use a
+ * per-chunk idle deadline rather than the absolute request deadline, so SSE
+ * streams can stay open indefinitely while still detecting a stalled upstream.
+ * Streaming ignores @ref Request::max_response_bytes; downstream writers apply
+ * bounded per-chunk buffering instead of accumulating the whole body.
+ *
+ * @param url Fixed origin.
+ * @param request Filtered request fields.
+ * @param idle_timeout Maximum wait for the next upstream bytes.
+ * @return A task yielding the head and optional body producer, or an error.
+ * @note DNS resolution is synchronous and is not interrupted by the deadline.
+ */
+runtime::Task<runtime::Expected<StreamResponse, Error>> perform_stream(
+    const Url& url, const Request& request,
+    std::chrono::milliseconds idle_timeout);
 
 }  // namespace ronfire::upstream
