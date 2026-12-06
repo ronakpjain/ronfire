@@ -356,6 +356,65 @@ TEST(Http2, MultiplexedRequests) {
   fs::remove_all(base, ec);
 }
 
+/** @brief Rejects an inbound frame whose declared length exceeds the limit. */
+TEST(Http2, RejectsOversizedFrame) {
+  namespace fs = std::filesystem;
+  const fs::path base = fs::temp_directory_path() /
+                        ("ronfire-h2-bounds-" + std::to_string(::getpid()));
+  std::error_code ec;
+  fs::remove_all(base, ec);
+  fs::create_directories(base);
+  auto root_result = ronfire::DocumentRoot::make(base.string(), std::nullopt);
+  ASSERT_TRUE(root_result.has_value()) << root_result.error();
+  const auto& root = root_result.value();
+  ronfire::RouteConfig routes;
+  ronfire::TtlCache cache;
+  const ronfire::AsyncLogger logger;
+
+  SocketPair pair;
+  const int server_fd = pair.release_first();
+  const int client_fd = pair.second();
+  bool server_done = false;
+
+  auto scenario = [&]() -> Task<bool> {
+    EventLoop::current()->spawn(
+        RunServer(server_fd, &routes, &root, &cache, &logger, &server_done));
+    H2Client client(client_fd);
+    if (!co_await client.Start()) co_return false;
+    // 16385-byte declared length, HEADERS type, stream 1, no payload needed:
+    // the server rejects the length as soon as the frame header is complete.
+    const std::string oversized("\x00\x40\x01\x01\x00\x00\x00\x00\x01", 9);
+    if (!co_await client.SendBytes(oversized)) co_return false;
+    bool saw_goaway = false;
+    std::uint32_t error_code = 0;
+    for (int frames = 0; frames < 8 && !saw_goaway; ++frames) {
+      Frame frame;
+      if (!co_await client.ReadFrame(frame)) {
+        break;
+      }
+      if (frame.type == 7 && frame.payload.size() >= 8) {
+        saw_goaway = true;
+        error_code = (static_cast<std::uint32_t>(
+                          static_cast<unsigned char>(frame.payload[4]))
+                      << 24) |
+                     (static_cast<std::uint32_t>(
+                          static_cast<unsigned char>(frame.payload[5]))
+                      << 16) |
+                     (static_cast<std::uint32_t>(
+                          static_cast<unsigned char>(frame.payload[6]))
+                      << 8) |
+                     static_cast<std::uint32_t>(
+                         static_cast<unsigned char>(frame.payload[7]));
+      }
+    }
+    ::shutdown(client_fd, SHUT_WR);
+    const bool stopped = co_await WaitForServer(&server_done);
+    co_return stopped && saw_goaway && error_code == 6;  // FRAME_SIZE_ERROR
+  };
+  EXPECT_TRUE(block_on(scenario()));
+  fs::remove_all(base, ec);
+}
+
 /** @brief Streams two large responses while replenishing both flow windows. */
 TEST(Http2, FlowControlLargeBodies) {
   namespace fs = std::filesystem;
