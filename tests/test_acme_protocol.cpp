@@ -578,6 +578,32 @@ TEST(AcmeProtocol, RetriesBadNonceUsingResponseNonce) {
   EXPECT_EQ(StringMember(second->header, "nonce"), "n2");
 }
 
+TEST(AcmeProtocol, EscapesAccountPayloadStrings) {
+  auto generated = Es256Key::generate();
+  ASSERT_TRUE(generated.has_value()) << generated.error();
+  FakeTransport transport;
+  transport.replies.push_back(Reply(Response(200, DirectoryBody(),
+                                             "application/json")));
+  transport.replies.push_back(
+      Reply(Response(200, "", "", {{"Replay-Nonce", "n1"}})));
+  transport.replies.push_back(Reply(Response(
+      201, AccountBody(), "application/json",
+      {{"Location", kAccountUrl}, {"Replay-Nonce", "n2"}})));
+  Client client(ClientOptions{}, generated.value(), transport);
+  const std::string contact = "mailto:user\"quote\\slash\nline@example.test";
+  ASSERT_TRUE(block_on(client.discover(kDirectoryUrl)).has_value());
+  auto account = block_on(
+      client.new_account(NewAccountRequest{true, {contact}, false}));
+  ASSERT_TRUE(account.has_value()) << account.error().message();
+  ASSERT_EQ(transport.calls.size(), 3U);
+  auto payload = PayloadObject(transport.calls[2]);
+  ASSERT_TRUE(payload.has_value());
+  const JsonValue* contacts = payload->member("contact");
+  ASSERT_TRUE(contacts != nullptr);
+  ASSERT_EQ(contacts->size(), 1U);
+  EXPECT_EQ(contacts->element(0)->string(), contact);
+}
+
 TEST(AcmeProtocol, ExhaustsBadNonceRetries) {
   auto generated = Es256Key::generate();
   ASSERT_TRUE(generated.has_value()) << generated.error();
