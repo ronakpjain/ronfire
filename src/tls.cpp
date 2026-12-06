@@ -3,6 +3,7 @@
 #include "tls.h"
 
 #include <openssl/err.h>
+#include <openssl/x509v3.h>
 #include <poll.h>
 
 #include <algorithm>
@@ -11,7 +12,9 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace ronfire {
 namespace {
@@ -69,6 +72,34 @@ int AlpnSelect(SSL* /*ssl*/, const unsigned char** out,
 }
 
 /**
+ * @brief OpenSSL SNI callback that switches to a configured host context.
+ *
+ * Every named context carries the same ALPN list, so a context change does not
+ * alter protocol negotiation. Unknown names fall back to the default identity
+ * when one is configured; otherwise the handshake is rejected rather than
+ * presenting an unrelated certificate.
+ *
+ * @param ssl Session whose ClientHello is being processed.
+ * @param alert Receives an optional alert code when returning a fatal error.
+ * @param arg Borrowed #TlsContextStore that owns the configured contexts.
+ * @return An OpenSSL extension result.
+ */
+int SelectSni(SSL* ssl, int* /*alert*/, void* arg) {
+  const auto* store = static_cast<const TlsContextStore*>(arg);
+  const char* name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+  const TlsContext* selected =
+      name != nullptr ? store->find(name) : nullptr;
+  if (selected == nullptr) {
+    return store->has_default() ? SSL_TLSEXT_ERR_OK
+                                : SSL_TLSEXT_ERR_ALERT_FATAL;
+  }
+  if (SSL_set_SSL_CTX(ssl, selected->context()) == nullptr) {
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
+  }
+  return SSL_TLSEXT_ERR_OK;
+}
+
+/**
  * @brief Waits for the readiness direction requested by an SSL operation.
  * @param fd Descriptor associated with the session.
  * @param error Result of SSL_get_error.
@@ -83,6 +114,66 @@ runtime::Task<bool> WaitForSsl(int fd, int error,
 }
 
 }  // namespace
+
+runtime::Expected<std::string, std::string> NormalizeDnsName(
+    std::string_view name) {
+  using Result = runtime::Expected<std::string, std::string>;
+  if (name.empty()) {
+    return Result::fail("TLS hostname is empty");
+  }
+  std::string normalized;
+  normalized.reserve(name.size());
+  for (const char raw : name) {
+    const unsigned char byte = static_cast<unsigned char>(raw);
+    if (byte <= 0x20 || byte == 0x7f) {
+      return Result::fail("TLS hostname contains whitespace or a control byte");
+    }
+    normalized.push_back(raw >= 'A' && raw <= 'Z'
+                             ? static_cast<char>(raw + ('a' - 'A'))
+                             : raw);
+  }
+  if (normalized.back() == '.') {
+    normalized.pop_back();
+  }
+  if (normalized.empty()) {
+    return Result::fail("TLS hostname is empty");
+  }
+  if (normalized.size() > 253) {
+    return Result::fail("TLS hostname is longer than 253 bytes");
+  }
+  if (normalized.find('*') != std::string::npos) {
+    return Result::fail(
+        "TLS hostname must be an exact DNS name without a wildcard");
+  }
+  std::size_t label_begin = 0;
+  for (;;) {
+    const std::size_t dot = normalized.find('.', label_begin);
+    const std::size_t label_end =
+        dot == std::string::npos ? normalized.size() : dot;
+    const std::size_t length = label_end - label_begin;
+    if (length == 0 || length > 63) {
+      return Result::fail("TLS hostname has an empty or oversized label: " +
+                          normalized);
+    }
+    for (std::size_t i = label_begin; i < label_end; ++i) {
+      const char c = normalized[i];
+      const bool alnum = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+      if (!alnum && c != '-') {
+        return Result::fail("TLS hostname has an invalid character: " +
+                            normalized);
+      }
+      if (c == '-' && (i == label_begin || i + 1 == label_end)) {
+        return Result::fail("TLS hostname label starts or ends with '-': " +
+                            normalized);
+      }
+    }
+    if (dot == std::string::npos) {
+      break;
+    }
+    label_begin = dot + 1;
+  }
+  return Result::ok(std::move(normalized));
+}
 
 runtime::Expected<std::shared_ptr<TlsContext>, std::string> TlsContext::make(
     const std::string& cert_path, const std::string& key_path,
@@ -130,6 +221,82 @@ TlsContext::~TlsContext() {
   if (context_ != nullptr) {
     SSL_CTX_free(context_);
   }
+}
+
+bool TlsContext::matches_hostname(const std::string& hostname) const {
+  X509* certificate = SSL_CTX_get0_certificate(context_);
+  return certificate != nullptr &&
+         X509_check_host(certificate, hostname.c_str(), hostname.size(), 0,
+                         nullptr) == 1;
+}
+
+runtime::Expected<std::shared_ptr<TlsContextStore>, std::string>
+TlsContextStore::make(const std::vector<TlsIdentity>& identities,
+                      bool enable_http2) {
+  using Result = runtime::Expected<std::shared_ptr<TlsContextStore>, std::string>;
+  auto store = std::shared_ptr<TlsContextStore>(new TlsContextStore());
+  for (const TlsIdentity& identity : identities) {
+    const bool is_default = identity.hostname.empty();
+    std::string hostname;
+    if (!is_default) {
+      auto normalized = NormalizeDnsName(identity.hostname);
+      if (!normalized.has_value()) {
+        return Result::fail(normalized.error());
+      }
+      hostname = std::move(normalized.value());
+      if (store->named_.find(hostname) != store->named_.end()) {
+        return Result::fail("duplicate TLS hostname: " + hostname);
+      }
+    } else if (store->default_ != nullptr) {
+      return Result::fail("duplicate default TLS identity");
+    }
+
+    auto created =
+        TlsContext::make(identity.cert_path, identity.key_path, enable_http2);
+    if (!created.has_value()) {
+      return Result::fail(
+          (is_default ? std::string() : "TLS identity for " + hostname + ": ") +
+          created.error());
+    }
+    auto context = std::move(created.value());
+    if (!is_default && !context->matches_hostname(hostname)) {
+      return Result::fail("TLS certificate does not match hostname: " +
+                          hostname);
+    }
+
+    if (is_default) {
+      store->default_ = context;
+      store->initial_ = std::move(context);
+    } else {
+      if (store->initial_ == nullptr) {
+        store->initial_ = context;
+      }
+      store->named_.emplace(std::move(hostname), std::move(context));
+    }
+  }
+  if (store->initial_ == nullptr) {
+    return Result::fail("no TLS certificate configured");
+  }
+  const auto install = [&store](const TlsContext& context) {
+    SSL_CTX_set_tlsext_servername_callback(context.context(), SelectSni);
+    SSL_CTX_set_tlsext_servername_arg(context.context(), store.get());
+  };
+  if (store->default_ != nullptr) {
+    install(*store->default_);
+  }
+  for (const auto& entry : store->named_) {
+    install(*entry.second);
+  }
+  return Result::ok(std::move(store));
+}
+
+const TlsContext* TlsContextStore::find(std::string_view hostname) const {
+  auto normalized = NormalizeDnsName(hostname);
+  if (!normalized.has_value()) {
+    return nullptr;
+  }
+  const auto entry = named_.find(normalized.value());
+  return entry == named_.end() ? nullptr : entry->second.get();
 }
 
 std::string tls_selected_protocol(SSL* ssl) {

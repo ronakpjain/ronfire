@@ -4,15 +4,47 @@
 
 #include <openssl/ssl.h>
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "runtime/io.h"
 #include "runtime/loop.h"
 #include "runtime/task.h"
 
 namespace ronfire {
+
+/**
+ * @brief One PEM certificate/key pair and the exact DNS name it serves.
+ *
+ * An empty @ref hostname denotes the default identity used when a client sends
+ * no Server Name Indication (SNI) or requests an unknown name. At most one
+ * default identity may be configured.
+ */
+struct TlsIdentity {
+  std::string hostname;      ///< Exact DNS name, or empty for the default.
+  std::string cert_path;     ///< PEM certificate chain file.
+  std::string key_path;      ///< PEM private key file.
+};
+
+/**
+ * @brief Validates and normalizes an exact DNS name used for SNI selection.
+ *
+ * ASCII letters are lowercased and one trailing dot is removed. Wildcards,
+ * whitespace, empty labels, labels longer than 63 bytes, names longer than 253
+ * bytes, and characters outside letters, digits, and hyphens are rejected.
+ * This intentionally matches exact hostnames only; configure a concrete name
+ * even when the certificate itself contains a wildcard subject alternative
+ * name.
+ *
+ * @param name Hostname supplied on the command line or in a TLS ClientHello.
+ * @return The normalized name, or a diagnostic describing why it is rejected.
+ */
+runtime::Expected<std::string, std::string> NormalizeDnsName(
+    std::string_view name);
 
 /**
  * @brief Owns a server TLS configuration loaded from PEM files.
@@ -41,11 +73,67 @@ class TlsContext {
   /** @return The OpenSSL context borrowed by new server sessions. */
   SSL_CTX* context() const noexcept { return context_; }
 
+  /**
+   * @brief Checks the loaded leaf certificate against an exact DNS name.
+   * @param hostname Normalized DNS name without a trailing dot.
+   * @return Whether the certificate's subject alternative names or subject
+   *         common name match @p hostname.
+   */
+  bool matches_hostname(const std::string& hostname) const;
+
  private:
   TlsContext() = default;
 
   SSL_CTX* context_ = nullptr;
   std::string alpn_wire_; ///< Length-prefixed protocol list for OpenSSL.
+};
+
+/**
+ * @brief Owns the default and per-host TLS identities selected by SNI.
+ *
+ * Every identity gets its own @c SSL_CTX with the same TLS version, options,
+ * and ALPN offer, so switching contexts during a handshake does not change
+ * protocol negotiation. The store must outlive every @c SSL created from
+ * @ref context() because the SNI callback receives a borrowed pointer to it.
+ *
+ * A client that sends no SNI, or a name that is not configured, uses the
+ * default identity when one exists. When only named identities are configured,
+ * such handshakes fail instead of presenting an unrelated certificate.
+ */
+class TlsContextStore {
+ public:
+  /**
+   * @brief Loads every configured identity and installs the SNI selector.
+   * @param identities Default and named PEM identities. Hostnames are
+   *                   normalized; duplicate names are rejected.
+   * @param enable_http2 Whether every context advertises and accepts @c h2.
+   * @return An owning store, or a diagnostic naming the failed operation.
+   */
+  static runtime::Expected<std::shared_ptr<TlsContextStore>, std::string> make(
+      const std::vector<TlsIdentity>& identities, bool enable_http2);
+
+  TlsContextStore(const TlsContextStore&) = delete;
+  TlsContextStore& operator=(const TlsContextStore&) = delete;
+
+  /** @return The context new sessions start with, or @c nullptr when empty. */
+  const TlsContext* initial_context() const noexcept { return initial_.get(); }
+
+  /**
+   * @brief Selects the configured identity for an SNI hostname.
+   * @param hostname Raw ClientHello name; normalization is applied here.
+   * @return The matching context, or @c nullptr for an absent or unknown name.
+   */
+  const TlsContext* find(std::string_view hostname) const;
+
+  /** @return Whether a context exists for clients that send no usable SNI. */
+  bool has_default() const noexcept { return default_ != nullptr; }
+
+ private:
+  TlsContextStore() = default;
+
+  std::shared_ptr<TlsContext> initial_; ///< Context borrowed by @c SSL_new.
+  std::shared_ptr<TlsContext> default_; ///< Fallback for unknown or absent SNI.
+  std::map<std::string, std::shared_ptr<TlsContext>> named_; ///< Exact names.
 };
 
 /**

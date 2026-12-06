@@ -2,12 +2,14 @@
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "test_util.h"
 #include "tls.h"
@@ -67,6 +69,46 @@ oHWSpjApVor+qZFnCakn9ww=
 -----END PRIVATE KEY-----
 )KEY";
 
+constexpr char kAlphaCertificate[] = R"CERT(-----BEGIN CERTIFICATE-----
+MIIBjTCCATOgAwIBAgIUL631S7dyzQBYpF+tMLX3mDd8KBcwCgYIKoZIzj0EAwIw
+HTEbMBkGA1UEAwwSYWxwaGEuZXhhbXBsZS50ZXN0MB4XDTI2MTIwNjAwMzkzOVoX
+DTM2MTIwMzAwMzkzOVowHTEbMBkGA1UEAwwSYWxwaGEuZXhhbXBsZS50ZXN0MFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaqHGpMZjLGC60Fz1gG8ywTWkxeq5x6tJ
+48heuZgYH9DiFNsfP79zesy+rs6HrIomBgXmHJ9i1a8aGtn+I+gCj6NRME8wHQYD
+VR0OBBYEFFSp2SRhmiXl8/9jI/G1XyNYYcpQMA8GA1UdEwEB/wQFMAMBAf8wHQYD
+VR0RBBYwFIISYWxwaGEuZXhhbXBsZS50ZXN0MAoGCCqGSM49BAMCA0gAMEUCIQDP
+ERM7DYFlhuZc8F58WbSPhlygtRh6biEuWIZD9ngnNwIgGnXe9a8OXxyda6XwWco4
+HZ4gPXHaWKOAKtWpphZZ1Q4=
+-----END CERTIFICATE-----
+)CERT";
+
+constexpr char kAlphaPrivateKey[] = R"KEY(-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQggcFJLhdioKXj5bXz
+aRj45qlWFh2HrupaSolmvyJ+V/GhRANCAARqocakxmMsYLrQXPWAbzLBNaTF6rnH
+q0njyF65mBgf0OIU2x8/v3N6zL6uzoesiiYGBeYcn2LVrxoa2f4j6AKP
+-----END PRIVATE KEY-----
+)KEY";
+
+constexpr char kBetaCertificate[] = R"CERT(-----BEGIN CERTIFICATE-----
+MIIBijCCATCgAwIBAgIULMi4wjR6NCl7TIA/7VsGv7jjcqAwCgYIKoZIzj0EAwIw
+HDEaMBgGA1UEAwwRYmV0YS5leGFtcGxlLnRlc3QwHhcNMjYxMjA2MDAzOTM5WhcN
+MzYxMjAzMDAzOTM5WjAcMRowGAYDVQQDDBFiZXRhLmV4YW1wbGUudGVzdDBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABNdkWIcG6EANDQ2cI2JaKPau61NQs1f2zvsm
+CcT6vRZpjFz8VLCWM7pe0HHnP6q00qwBfxyO1OlpsWcqj/sLVGKjUDBOMB0GA1Ud
+DgQWBBRhFZ99bOAIBBI72c7WBPWcnazUnDAPBgNVHRMBAf8EBTADAQH/MBwGA1Ud
+EQQVMBOCEWJldGEuZXhhbXBsZS50ZXN0MAoGCCqGSM49BAMCA0gAMEUCIQClm43X
+6fzVznjSDhr/F5ScdnpehF/aQP7MPrX2bV5FhAIgBn6D+D3G0saqewE0P2vYOQn2
++jq50JrnsaCoUEgpVkE=
+-----END CERTIFICATE-----
+)CERT";
+
+constexpr char kBetaPrivateKey[] = R"KEY(-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgC8pEDsvgDyhhIo4Q
+ULuCv/qjmaez/kw6Fim5toE53amhRANCAATXZFiHBuhADQ0NnCNiWij2rutTULNX
+9s77JgnE+r0WaYxc/FSwljO6XtBx5z+qtNKsAX8cjtTpabFnKo/7C1Ri
+-----END PRIVATE KEY-----
+)KEY";
+
 /** @brief Temporary PEM files shared by one test. */
 struct PemFiles {
   explicit PemFiles(const std::string& name) {
@@ -83,6 +125,18 @@ struct PemFiles {
   ~PemFiles() {
     std::error_code ec;
     std::filesystem::remove_all(cert.parent_path(), ec);
+  }
+  /**
+   * @brief Writes an additional PEM fixture next to the default certificate.
+   * @param name File name below the temporary directory.
+   * @param contents Complete PEM text.
+   * @return Path of the written file.
+   */
+  std::filesystem::path Add(const std::string& name,
+                            const char* contents) const {
+    const std::filesystem::path path = cert.parent_path() / name;
+    std::ofstream(path) << contents;
+    return path;
   }
   std::filesystem::path cert;
   std::filesystem::path key;
@@ -180,6 +234,90 @@ Task<void> ServeTlsRequest(std::shared_ptr<TlsScenarioState> state, int fd) {
 
 }  // namespace
 
+/** @brief Normalizes exact hostnames and rejects wildcard or malformed names. */
+TEST(Tls, HostnameNormalization) {
+  const auto normalized = ronfire::NormalizeDnsName("Alpha.Example.");
+  ASSERT_TRUE(normalized.has_value()) << normalized.error();
+  EXPECT_EQ(normalized.value(), "alpha.example.test");
+  const auto localhost = ronfire::NormalizeDnsName("localhost");
+  ASSERT_TRUE(localhost.has_value()) << localhost.error();
+  EXPECT_EQ(localhost.value(), "localhost");
+
+  const char* rejected[] = {"",       ".",          "example..test",
+                            "*.example.test", " example.test", "example.test ",
+                            "a_b.example.test", "a/example.test",
+                            "-a.example.test", "a-.example.test"};
+  for (const char* name : rejected) {
+    EXPECT_FALSE(ronfire::NormalizeDnsName(name).has_value()) << name;
+  }
+}
+
+/** @brief Loads default and named identities and resolves exact SNI names. */
+TEST(Tls, ContextStoreSelection) {
+  PemFiles files("tls-store");
+  const std::string alpha_cert = files.Add("alpha.crt", kAlphaCertificate).string();
+  const std::string alpha_key = files.Add("alpha.key", kAlphaPrivateKey).string();
+  const std::string beta_cert = files.Add("beta.crt", kBetaCertificate).string();
+  const std::string beta_key = files.Add("beta.key", kBetaPrivateKey).string();
+
+  const std::vector<ronfire::TlsIdentity> identities = {
+      {"", files.cert.string(), files.key.string()},
+      {"Alpha.Example.", alpha_cert, alpha_key},
+      {"beta.example.test", beta_cert, beta_key},
+  };
+  auto store = ronfire::TlsContextStore::make(identities, /*enable_http2=*/true);
+  ASSERT_TRUE(store.has_value()) << store.error();
+  EXPECT_TRUE(store.value()->has_default());
+  EXPECT_NE(store.value()->initial_context(), nullptr);
+  ASSERT_NE(store.value()->find("alpha.example.test"), nullptr);
+  ASSERT_NE(store.value()->find("ALPHA.EXAMPLE."), nullptr);
+  ASSERT_NE(store.value()->find("beta.example.test"), nullptr);
+  EXPECT_EQ(store.value()->find("unknown.example"), nullptr);
+  EXPECT_EQ(store.value()->find(""), nullptr);
+
+  auto named_only = ronfire::TlsContextStore::make(
+      {{"alpha.example.test", alpha_cert, alpha_key}}, /*enable_http2=*/false);
+  ASSERT_TRUE(named_only.has_value()) << named_only.error();
+  EXPECT_FALSE(named_only.value()->has_default());
+  EXPECT_NE(named_only.value()->initial_context(), nullptr);
+}
+
+/** @brief Rejects duplicate, malformed, and certificate-mismatched identities. */
+TEST(Tls, ContextStoreRejections) {
+  PemFiles files("tls-store-reject");
+  const std::string alpha_cert = files.Add("alpha.crt", kAlphaCertificate);
+  const std::string alpha_key = files.Add("alpha.key", kAlphaPrivateKey);
+
+  const auto duplicate = ronfire::TlsContextStore::make(
+      {{"alpha.example.test", alpha_cert, alpha_key},
+       {"ALPHA.EXAMPLE.", alpha_cert, alpha_key}},
+      false);
+  ASSERT_FALSE(duplicate.has_value());
+  EXPECT_NE(duplicate.error().find("duplicate TLS hostname"), std::string::npos);
+
+  const auto mismatch = ronfire::TlsContextStore::make(
+      {{"beta.example.test", alpha_cert, alpha_key}}, false);
+  ASSERT_FALSE(mismatch.has_value());
+  EXPECT_NE(mismatch.error().find("does not match hostname"),
+            std::string::npos);
+
+  const auto wildcard = ronfire::TlsContextStore::make(
+      {{"*.example.test", alpha_cert, alpha_key}}, false);
+  ASSERT_FALSE(wildcard.has_value());
+  EXPECT_NE(wildcard.error().find("wildcard"), std::string::npos);
+
+  const auto two_defaults = ronfire::TlsContextStore::make(
+      {{"", files.cert.string(), files.key.string()},
+       {"", files.cert.string(), files.key.string()}},
+      false);
+  ASSERT_FALSE(two_defaults.has_value());
+  EXPECT_NE(two_defaults.error().find("duplicate default"),
+            std::string::npos);
+
+  EXPECT_FALSE(
+      ronfire::TlsContextStore::make({}, false).has_value());
+}
+
 /** @brief Loads PEM files and rejects a mismatched or missing key. */
 TEST(Tls, ContextValidation) {
   PemFiles files("tls-context");
@@ -249,6 +387,89 @@ TEST(Tls, AlpnHttp11Request) {
     EXPECT_NE(response.find("HTTP/1.1 200 OK"), std::string::npos);
     EXPECT_NE(response.find("hello"), std::string::npos);
     co_return connected && wrote && state->server_done;
+  };
+  EXPECT_TRUE(block_on(scenario()));
+  EXPECT_TRUE(state->handshake_ok);
+  EXPECT_TRUE(state->request_ok);
+  EXPECT_TRUE(state->response_ok);
+}
+
+/**
+ * @brief Selects a host certificate by SNI while preserving the h2 ALPN offer.
+ */
+TEST(Tls, SniSelectsCertificateAndAlpn) {
+  PemFiles files("tls-sni");
+  const std::string alpha_cert = files.Add("alpha.crt", kAlphaCertificate).string();
+  const std::string alpha_key = files.Add("alpha.key", kAlphaPrivateKey).string();
+  auto store = ronfire::TlsContextStore::make(
+      {{"", files.cert.string(), files.key.string()},
+       {"alpha.example.test", alpha_cert, alpha_key}},
+      /*enable_http2=*/true);
+  ASSERT_TRUE(store.has_value()) << store.error();
+
+  SocketPair pair;
+  auto state = std::make_shared<TlsScenarioState>();
+  state->server_ssl = SSL_new(store.value()->initial_context()->context());
+  ASSERT_NE(state->server_ssl, nullptr);
+  SSL_set_fd(state->server_ssl, pair.first());
+  SSL_set_accept_state(state->server_ssl);
+  const int server_fd = pair.first();
+  const int client_fd = pair.second();
+
+  auto scenario = [&, state]() -> Task<bool> {
+    EventLoop::current()->spawn(ServeTlsRequest(state, server_fd));
+
+    SSL_CTX* client_context = SSL_CTX_new(TLS_client_method());
+    if (client_context == nullptr) co_return false;
+    SSL_CTX_set_verify(client_context, SSL_VERIFY_NONE, nullptr);
+    SSL* client = SSL_new(client_context);
+    if (client == nullptr) {
+      SSL_CTX_free(client_context);
+      co_return false;
+    }
+    SSL_set_fd(client, client_fd);
+    const bool named =
+        SSL_set_tlsext_host_name(client, "alpha.example.test") == 1;
+    const unsigned char protocols[] = {
+        2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+    const bool offered =
+        SSL_set_alpn_protos(client, protocols, sizeof(protocols)) == 0;
+    const bool connected =
+        named && offered && co_await ClientHandshake(client, client_fd);
+    const std::string selected =
+        connected ? ronfire::tls_selected_protocol(client) : std::string();
+    bool certificate_ok = false;
+    if (connected) {
+      X509* peer = SSL_get1_peer_certificate(client);
+      certificate_ok =
+          peer != nullptr &&
+          X509_check_host(peer, "alpha.example.test", 0, 0, nullptr) == 1;
+      X509_free(peer);
+    }
+    const std::string request = "GET /secure HTTP/1.1\r\nHost: alpha.example.test\r\n"
+                                "Connection: close\r\n\r\n";
+    bool wrote = false;
+    if (connected) {
+      auto sent = co_await ronfire::tls_write_all(
+          client, client_fd, request.data(), request.size(),
+          Clock::now() + std::chrono::seconds(2));
+      wrote = sent.has_value();
+    }
+    std::string response;
+    if (wrote) {
+      response = co_await ClientRead(client, client_fd);
+    }
+    SSL_free(client);
+    SSL_CTX_free(client_context);
+    for (int spins = 0; spins < 100 && !state->server_done; ++spins) {
+      co_await sleep(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(selected, "h2");
+    EXPECT_TRUE(certificate_ok);
+    EXPECT_NE(response.find("HTTP/1.1 200 OK"), std::string::npos);
+    EXPECT_NE(response.find("hello"), std::string::npos);
+    co_return connected && wrote && certificate_ok &&
+              state->server_done;
   };
   EXPECT_TRUE(block_on(scenario()));
   EXPECT_TRUE(state->handshake_ok);
