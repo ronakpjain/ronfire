@@ -2,6 +2,9 @@
 
 #include <unistd.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -109,6 +112,31 @@ class H2Client {
   }
 
   /**
+   * @brief Sends one DATA frame, optionally padded.
+   * @param stream Client stream identifier.
+   * @param data Application data bytes.
+   * @param end_stream Whether to set END_STREAM.
+   * @param padding Number of trailing padding bytes; zero omits PADDED.
+   * @return A task yielding true on success.
+   */
+  Task<bool> SendData(std::uint32_t stream, std::string_view data,
+                      bool end_stream, std::size_t padding = 0) {
+    std::string payload;
+    std::uint8_t flags = static_cast<std::uint8_t>(end_stream ? 1 : 0);
+    if (padding > 0) {
+      flags = static_cast<std::uint8_t>(flags | 8);
+      payload.push_back(static_cast<char>(padding));
+      payload.append(data.data(), data.size());
+      payload.append(padding, '\0');
+    } else {
+      payload.assign(data.data(), data.size());
+    }
+    std::string frame;
+    AppendFrame(frame, 0, flags, stream, payload);
+    co_return co_await Write(frame);
+  }
+
+  /**
    * @brief Sends a WINDOW_UPDATE frame.
    * @param stream Zero for the connection or a stream identifier.
    * @param increment Positive increment.
@@ -188,6 +216,121 @@ class H2Client {
   int fd_;
   std::string buffer_;
 };
+
+/** @brief Owns a loopback TCP listener that echoes reverse-proxy request bodies. */
+struct ProxyUpstream {
+  int listener = -1; ///< Owned listener.
+  int port = 0;      ///< Ephemeral port.
+  int accepted = 0;  ///< Number of accepted connections.
+
+  ProxyUpstream() {
+    listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_GE(listener, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(0x7F000001u);
+    address.sin_port = 0;
+    EXPECT_TRUE(::bind(listener, reinterpret_cast<const sockaddr*>(&address),
+                       sizeof(address)) == 0);
+    EXPECT_TRUE(::listen(listener, 8) == 0);
+    socklen_t length = sizeof(address);
+    EXPECT_TRUE(::getsockname(listener, reinterpret_cast<sockaddr*>(&address),
+                              &length) == 0);
+    port = ntohs(address.sin_port);
+    set_nonblocking(listener);
+  }
+  ~ProxyUpstream() {
+    if (listener >= 0) {
+      ::close(listener);
+    }
+  }
+  ProxyUpstream(const ProxyUpstream&) = delete;
+  ProxyUpstream& operator=(const ProxyUpstream&) = delete;
+
+  /** @return A fixed origin URL for this listener. */
+  std::string url() const {
+    return "http://127.0.0.1:" + std::to_string(port);
+  }
+};
+
+/**
+ * @brief Accepts one reverse-proxy request and replies with its body.
+ * @param upstream Listener state.
+ * @param[out] captured_body Request body bytes.
+ * @return A task completing after one exchange.
+ */
+Task<void> ServeEcho(ProxyUpstream* upstream, std::string* captured_body) {
+  auto connection =
+      co_await ronfire::accept_once(upstream->listener, std::nullopt);
+  if (!connection.has_value()) {
+    co_return;
+  }
+  ++upstream->accepted;
+  std::string request;
+  auto deadline = Clock::now() + std::chrono::seconds(5);
+  while (request.find("\r\n\r\n") == std::string::npos) {
+    char chunk[4096];
+    auto got = co_await read_once(connection.value(), chunk, sizeof(chunk),
+                                  deadline);
+    if (!got.has_value() || got.value() == 0) {
+      ::close(connection.value());
+      co_return;
+    }
+    request.append(chunk, static_cast<std::size_t>(got.value()));
+  }
+  const std::size_t head_end = request.find("\r\n\r\n") + 4;
+  std::uint64_t length = 0;
+  std::size_t at = 0;
+  while (at < head_end) {
+    const std::size_t next = request.find("\r\n", at);
+    if (next == std::string::npos || next >= head_end) {
+      break;
+    }
+    const std::string line = request.substr(at, next - at);
+    const std::size_t colon = line.find(':');
+    if (colon != std::string::npos) {
+      std::string name = line.substr(0, colon);
+      for (char& c : name) {
+        if (c >= 'A' && c <= 'Z') {
+          c = static_cast<char>(c + ('a' - 'A'));
+        }
+      }
+      if (name == "content-length") {
+        std::string value = line.substr(colon + 1);
+        value.erase(0, value.find_first_not_of(" \t"));
+        length = static_cast<std::uint64_t>(std::stoull(value));
+      }
+    }
+    at = next + 2;
+  }
+  while (request.size() - head_end < length) {
+    char chunk[4096];
+    auto got = co_await read_once(connection.value(), chunk, sizeof(chunk),
+                                  deadline);
+    if (!got.has_value() || got.value() == 0) {
+      break;
+    }
+    request.append(chunk, static_cast<std::size_t>(got.value()));
+  }
+  *captured_body = request.substr(head_end);
+  const std::string response =
+      "HTTP/1.1 200 OK\r\nContent-Length: " +
+      std::to_string(captured_body->size()) + "\r\n\r\n" + *captured_body;
+  co_await write_all(connection.value(), response.data(), response.size(),
+                     deadline);
+  ::close(connection.value());
+}
+
+/**
+ * @param upstream Listener.
+ * @return A reverse-proxy config routing every host/path to @p upstream.
+ */
+std::string ProxyConfig(const ProxyUpstream& upstream) {
+  return "[plugin.reverse_proxy.api]\nprefix = /\nhost = localhost\n"
+         "url = " + upstream.url() +
+         "\ntimeout_seconds = 2\nmax_request_body_bytes = 1048576\n"
+         "max_response_bytes = 1048576\n";
+}
 
 /** @brief One stream's decoded response while a test reads frames. */
 struct ResponseState {
@@ -495,6 +638,225 @@ TEST(Http2, RejectsOversizedFrame) {
   };
   EXPECT_TRUE(block_on(scenario()));
   fs::remove_all(base, ec);
+}
+
+/** @brief Buffers concurrent reverse-proxy bodies, including padded DATA. */
+TEST(Http2, ReverseProxyConcurrentRequestBodies) {
+  ProxyUpstream upstream;
+  auto routes_result = ronfire::RouteConfig::parse(ProxyConfig(upstream));
+  ronfire::DocumentRoot root =
+      ronfire::DocumentRoot::make(".", std::nullopt).value();
+  ronfire::TtlCache cache;
+  const ronfire::AsyncLogger logger;
+  std::string first_body;
+  std::string second_body;
+
+  SocketPair pair;
+  const int server_fd = pair.release_first();
+  const int client_fd = pair.second();
+  bool server_done = false;
+
+  auto scenario = [&]() -> Task<bool> {
+    EventLoop::current()->spawn(
+        RunServer(server_fd, &routes_result, &root, &cache, &logger,
+                  &server_done));
+    EventLoop::current()->spawn(ServeEcho(&upstream, &first_body));
+    EventLoop::current()->spawn(ServeEcho(&upstream, &second_body));
+    H2Client client(client_fd);
+    if (!co_await client.Start()) co_return false;
+    const ronfire::HpackHeaders one = {
+        {":method", "POST"}, {":scheme", "https"},
+        {":authority", "localhost"}, {":path", "/one"},
+        {"content-length", "5"}, {"content-type", "text/plain"}};
+    const ronfire::HpackHeaders two = {
+        {":method", "POST"}, {":scheme", "https"},
+        {":authority", "localhost"}, {":path", "/two"},
+        {"content-length", "7"}};
+    if (!co_await client.SendRequest(1, one, false) ||
+        !co_await client.SendRequest(3, two, false) ||
+        !co_await client.SendData(1, "hello", true, 3) ||
+        !co_await client.SendData(3, "world!!", true)) {
+      co_return false;
+    }
+    ronfire::HpackDecoder decoder;
+    std::unordered_map<std::uint32_t, ResponseState> responses;
+    bool decode_error = false;
+    int ended = 0;
+    while (ended < 2) {
+      Frame frame;
+      if (!co_await client.ReadFrame(frame)) {
+        break;
+      }
+      if (frame.type != 0 && frame.type != 1 && frame.type != 9) {
+        continue;
+      }
+      ResponseState& state = responses[frame.stream];
+      const bool was_ended = state.ended;
+      ApplyFrame(state, frame, decoder, decode_error);
+      if (!was_ended && state.ended) {
+        ++ended;
+      }
+    }
+    ::shutdown(client_fd, SHUT_WR);
+    const bool stopped = co_await WaitForServer(&server_done);
+    const bool bodies_ok =
+        (first_body == "hello" && second_body == "world!!") ||
+        (first_body == "world!!" && second_body == "hello");
+    co_return !decode_error && ended == 2 && stopped && bodies_ok &&
+              responses[1].body == "hello" &&
+              responses[3].body == "world!!" &&
+              HeaderValue(responses[1].headers, ":status") == "200" &&
+              HeaderValue(responses[3].headers, ":status") == "200" &&
+              upstream.accepted == 2;
+  };
+  EXPECT_TRUE(block_on(scenario()));
+}
+
+/** @brief Keeps legacy body rejection local to one stream. */
+TEST(Http2, LegacyRouteBodyRejectionIsPerStream) {
+  namespace fs = std::filesystem;
+  const fs::path base = fs::temp_directory_path() /
+                        ("ronfire-h2-legacy-body-" + std::to_string(::getpid()));
+  std::error_code ec;
+  fs::remove_all(base, ec);
+  fs::create_directories(base);
+  WriteFile(base / "index.html", "<h1>legacy</h1>");
+  auto root_result = ronfire::DocumentRoot::make(base.string(), std::nullopt);
+  ASSERT_TRUE(root_result.has_value()) << root_result.error();
+  const auto& root = root_result.value();
+  ronfire::RouteConfig routes;
+  ronfire::TtlCache cache;
+  const ronfire::AsyncLogger logger;
+
+  SocketPair pair;
+  const int server_fd = pair.release_first();
+  const int client_fd = pair.second();
+  bool server_done = false;
+
+  auto scenario = [&]() -> Task<bool> {
+    EventLoop::current()->spawn(
+        RunServer(server_fd, &routes, &root, &cache, &logger, &server_done));
+    H2Client client(client_fd);
+    if (!co_await client.Start()) co_return false;
+    const ronfire::HpackHeaders request = {
+        {":method", "GET"}, {":scheme", "https"},
+        {":authority", "localhost"}, {":path", "/"}};
+    if (!co_await client.SendRequest(1, request, false) ||
+        !co_await client.SendData(1, "unexpected", true) ||
+        !co_await client.SendRequest(3, request, true)) {
+      co_return false;
+    }
+    ronfire::HpackDecoder decoder;
+    std::unordered_map<std::uint32_t, ResponseState> responses;
+    bool decode_error = false;
+    int ended = 0;
+    while (ended < 2) {
+      Frame frame;
+      if (!co_await client.ReadFrame(frame)) {
+        break;
+      }
+      if (frame.type != 0 && frame.type != 1 && frame.type != 9) {
+        continue;
+      }
+      ResponseState& state = responses[frame.stream];
+      const bool was_ended = state.ended;
+      ApplyFrame(state, frame, decoder, decode_error);
+      if (!was_ended && state.ended) {
+        ++ended;
+      }
+    }
+    ::shutdown(client_fd, SHUT_WR);
+    const bool stopped = co_await WaitForServer(&server_done);
+    co_return !decode_error && ended == 2 && stopped &&
+              HeaderValue(responses[1].headers, ":status") == "400" &&
+              HeaderValue(responses[3].headers, ":status") == "200" &&
+              responses[3].body == "<h1>legacy</h1>";
+  };
+  EXPECT_TRUE(block_on(scenario()));
+  fs::remove_all(base, ec);
+}
+
+/** @brief Rejects a body whose DATA does not match Content-Length. */
+TEST(Http2, ReverseProxyBodyLengthMismatch) {
+  const std::string config =
+      "[plugin.reverse_proxy.api]\nprefix = /\nhost = localhost\n"
+      "url = http://127.0.0.1:1\ntimeout_seconds = 1\n"
+      "max_request_body_bytes = 1048576\nmax_response_bytes = 1048576\n";
+  auto routes = ronfire::RouteConfig::parse(config);
+  ronfire::DocumentRoot root =
+      ronfire::DocumentRoot::make(".", std::nullopt).value();
+  ronfire::TtlCache cache;
+  const ronfire::AsyncLogger logger;
+
+  SocketPair pair;
+  const int server_fd = pair.release_first();
+  const int client_fd = pair.second();
+  bool server_done = false;
+
+  auto scenario = [&]() -> Task<bool> {
+    EventLoop::current()->spawn(
+        RunServer(server_fd, &routes, &root, &cache, &logger, &server_done));
+    H2Client client(client_fd);
+    if (!co_await client.Start()) co_return false;
+    const ronfire::HpackHeaders request = {
+        {":method", "POST"}, {":scheme", "https"},
+        {":authority", "localhost"}, {":path", "/x"},
+        {"content-length", "5"}};
+    if (!co_await client.SendRequest(1, request, false) ||
+        !co_await client.SendData(1, "hi", true)) {
+      co_return false;
+    }
+    ronfire::HpackDecoder decoder;
+    ResponseState state;
+    if (!co_await ReadResponse(client, 1, decoder, state)) {
+      co_return false;
+    }
+    ::shutdown(client_fd, SHUT_WR);
+    const bool stopped = co_await WaitForServer(&server_done);
+    co_return stopped && HeaderValue(state.headers, ":status") == "400";
+  };
+  EXPECT_TRUE(block_on(scenario()));
+}
+
+/** @brief Rejects an advertised body over the configured route limit. */
+TEST(Http2, ReverseProxyBodyLimit) {
+  const std::string config =
+      "[plugin.reverse_proxy.api]\nprefix = /\nhost = localhost\n"
+      "url = http://127.0.0.1:1\ntimeout_seconds = 1\n"
+      "max_request_body_bytes = 3\nmax_response_bytes = 1048576\n";
+  auto routes = ronfire::RouteConfig::parse(config);
+  ronfire::DocumentRoot root =
+      ronfire::DocumentRoot::make(".", std::nullopt).value();
+  ronfire::TtlCache cache;
+  const ronfire::AsyncLogger logger;
+
+  SocketPair pair;
+  const int server_fd = pair.release_first();
+  const int client_fd = pair.second();
+  bool server_done = false;
+
+  auto scenario = [&]() -> Task<bool> {
+    EventLoop::current()->spawn(
+        RunServer(server_fd, &routes, &root, &cache, &logger, &server_done));
+    H2Client client(client_fd);
+    if (!co_await client.Start()) co_return false;
+    const ronfire::HpackHeaders request = {
+        {":method", "POST"}, {":scheme", "https"},
+        {":authority", "localhost"}, {":path", "/x"},
+        {"content-length", "5"}};
+    if (!co_await client.SendRequest(1, request, false)) {
+      co_return false;
+    }
+    ronfire::HpackDecoder decoder;
+    ResponseState state;
+    if (!co_await ReadResponse(client, 1, decoder, state)) {
+      co_return false;
+    }
+    ::shutdown(client_fd, SHUT_WR);
+    const bool stopped = co_await WaitForServer(&server_done);
+    co_return stopped && HeaderValue(state.headers, ":status") == "413";
+  };
+  EXPECT_TRUE(block_on(scenario()));
 }
 
 /** @brief Streams two large responses while replenishing both flow windows. */

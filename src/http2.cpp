@@ -211,13 +211,23 @@ HttpResponse SimpleResponse(const std::string& status, const std::string& body) 
   return response;
 }
 
-/** @brief One request stream's response and send-window state. */
+/** @brief One request stream's request-body and response send state. */
 struct Stream {
   std::uint32_t id = 0;           ///< Client stream identifier.
   bool headers_sent = false;      ///< Response HEADERS have been queued.
   std::vector<std::uint8_t> body; ///< Remaining response body being sent.
   std::size_t offset = 0;         ///< Bytes of @c body already queued.
   std::int64_t send_window = 65535; ///< Peer receive window for this stream.
+
+  // Opt-in request-body state. Reverse-proxy routes buffer a bounded body
+  // until END_STREAM; legacy routes discard it after sending an error.
+  std::optional<HttpRequest> pending_request; ///< Request awaiting its body.
+  std::vector<std::uint8_t> request_body; ///< Decoded DATA bytes so far.
+  bool awaiting_request_body = false; ///< HEADERS arrived without END_STREAM.
+  bool discard_request_body = false; ///< Consume and ignore until END_STREAM.
+  std::optional<std::uint64_t> request_content_length; ///< Declared body size.
+  std::size_t request_max_bytes = 0; ///< Handler limit for this request.
+  std::optional<runtime::TimePoint> request_deadline; ///< Body completion deadline.
 };
 
 /** @brief Response produced by a detached handler task. */
@@ -383,11 +393,13 @@ class Http2Connection {
       }
       runtime::ReadyAnyAwaitable wait;
       wait.watches = {{fd_, POLLIN}, {notify_fd_, POLLIN}};
-      wait.deadline = header_deadline_;
+      wait.deadline = NextDeadline();
       co_await wait;
       if (wait.state->timed_out) {
         if (continuation_active_) {
           FailConnection(kEnhanceYourCalm, "header block timed out");
+        } else {
+          ExpireRequestBodies();
         }
         continue;
       }
@@ -525,6 +537,50 @@ class Http2Connection {
       it->second.send_window = peer_initial_window_;
     }
     return it->second;
+  }
+
+  /**
+   * @return The earliest active header or request-body deadline, if any.
+   */
+  std::optional<runtime::TimePoint> NextDeadline() const {
+    std::optional<runtime::TimePoint> deadline = header_deadline_;
+    for (const auto& [ignored, stream] : streams_) {
+      (void)ignored;
+      if (!stream.awaiting_request_body ||
+          !stream.request_deadline.has_value()) {
+        continue;
+      }
+      if (!deadline.has_value() || *stream.request_deadline < *deadline) {
+        deadline = stream.request_deadline;
+      }
+    }
+    return deadline;
+  }
+
+  /**
+   * @brief Responds 408 to request bodies that missed their completion deadline.
+   *
+   * Remaining DATA for each timed-out stream is discarded but still consumed
+   * for flow control, so one slow upload cannot stall other streams.
+   */
+  void ExpireRequestBodies() {
+    const auto now = runtime::Clock::now();
+    for (auto& [ignored, stream] : streams_) {
+      (void)ignored;
+      if (!stream.awaiting_request_body ||
+          !stream.request_deadline.has_value() ||
+          now < *stream.request_deadline) {
+        continue;
+      }
+      stream.awaiting_request_body = false;
+      stream.discard_request_body = true;
+      stream.request_deadline.reset();
+      stream.pending_request.reset();
+      stream.request_body.clear();
+      SubmitResponse(stream.id,
+                     SimpleResponse("HTTP/1.1 408 Request Timeout\r\n",
+                                    "<h1>408 Request Timeout</h1>"));
+    }
   }
 
   /** @brief Parses and dispatches all complete frames currently buffered. */
@@ -699,7 +755,8 @@ class Http2Connection {
       return false;
     }
     std::size_t padding = 0;
-    if ((flags & kFlagPadded) != 0) {
+    const bool padded = (flags & kFlagPadded) != 0;
+    if (padded) {
       if (payload.empty()) {
         FailConnection(kProtocolError, "padded DATA without pad length");
         return false;
@@ -710,17 +767,84 @@ class Http2Connection {
         return false;
       }
     }
-    // Consume the whole flow-controlled payload, including padding.
+    // The entire payload, including the pad-length byte and trailing padding,
+    // consumes flow-control credit. Replenish both windows even when the body
+    // is being discarded or the stream is already closed.
     SendWindowUpdate(0, static_cast<std::uint32_t>(payload.size()));
     const auto it = streams_.find(stream_id);
     if (it == streams_.end()) {
       SendRstStream(stream_id, kStreamClosed);
       return true;
     }
-    // HEADERS without END_STREAM already produced a 400 response. Discard any
-    // body bytes and keep the stream's receive window open; do not reset a
-    // stream whose queued response is still being sent.
     SendWindowUpdate(stream_id, static_cast<std::uint32_t>(payload.size()));
+
+    const std::size_t data_begin = padded ? 1 : 0;
+    const std::size_t data_end = payload.size() - padding;
+    const std::size_t data_size = data_end - data_begin;
+    const bool end_stream = (flags & kFlagEndStream) != 0;
+    Stream& stream = it->second;
+
+    if (stream.awaiting_request_body) {
+      if (!stream.discard_request_body &&
+          data_size > stream.request_max_bytes - stream.request_body.size()) {
+        stream.awaiting_request_body = false;
+        stream.discard_request_body = true;
+        stream.request_body.clear();
+        stream.request_deadline.reset();
+        stream.pending_request.reset();
+        SubmitResponse(stream_id,
+                       SimpleResponse("HTTP/1.1 413 Content Too Large\r\n",
+                                      "<h1>413 Content Too Large</h1>"));
+        if (!end_stream) {
+          return true;
+        }
+      } else if (!stream.discard_request_body) {
+        stream.request_body.insert(
+            stream.request_body.end(),
+            payload.begin() + static_cast<std::ptrdiff_t>(data_begin),
+            payload.begin() + static_cast<std::ptrdiff_t>(data_end));
+      }
+      if (!end_stream) {
+        return true;
+      }
+      stream.request_deadline.reset();
+      if (stream.discard_request_body) {
+        stream.awaiting_request_body = false;
+        stream.discard_request_body = false;
+        stream.pending_request.reset();
+        return true;
+      }
+      if (stream.pending_request.has_value()) {
+        if (stream.request_content_length.has_value() &&
+            stream.request_body.size() != *stream.request_content_length) {
+          stream.awaiting_request_body = false;
+          stream.request_body.clear();
+          stream.pending_request.reset();
+          SubmitResponse(stream_id,
+                         SimpleResponse("HTTP/1.1 400 Bad Request\r\n",
+                                        "<h1>400 Bad Request</h1>"));
+          return true;
+        }
+        HttpRequest request = std::move(*stream.pending_request);
+        request.body = std::move(stream.request_body);
+        stream.awaiting_request_body = false;
+        stream.pending_request.reset();
+        runtime::EventLoop::current()->spawn(DispatchRequest(
+            completions_, stream_id, std::move(request), routes_,
+            document_root_, cache_));
+      }
+      return true;
+    }
+
+    if (stream.discard_request_body) {
+      if (end_stream) {
+        stream.discard_request_body = false;
+      }
+      return true;
+    }
+
+    // DATA after the request ended is a stream error, not a connection error.
+    SendRstStream(stream_id, kStreamClosed);
     return true;
   }
 
@@ -831,21 +955,87 @@ class Http2Connection {
                                                "<h1>400 Bad Request</h1>"));
       return true;
     }
-    if (!end_stream) {
-      SubmitResponse(stream_id,
-                     SimpleResponse("HTTP/1.1 400 Bad Request\r\n",
-                                    "<h1>Request bodies are not supported</h1>"));
-      return true;
-    }
-    auto request = parse_http_request(wire);
+    auto request = parse_http_request(wire, RequestBodyPolicy::Allow);
     if (!request.has_value()) {
       SubmitResponse(stream_id, SimpleResponse("HTTP/1.1 400 Bad Request\r\n",
                                                "<h1>400 Bad Request</h1>"));
       return true;
     }
-    runtime::EventLoop::current()->spawn(DispatchRequest(
-        completions_, stream_id, std::move(request.value()), routes_,
-        document_root_, cache_));
+    const auto handler =
+        routes_->match_for(request.value().path, request.value().authority);
+    const bool method_allowed =
+        handler.has_value()
+            ? (*handler)->accepts_method(request.value().method)
+            : (request.value().method == "GET" ||
+               request.value().method == "HEAD");
+    const bool body_capable =
+        handler.has_value() && (*handler)->accepts_request_body();
+    const auto it = streams_.find(stream_id);
+    if (it == streams_.end()) {
+      return true;
+    }
+    Stream& stream = it->second;
+
+    if (end_stream) {
+      if (!method_allowed) {
+        SubmitResponse(stream_id,
+                       SimpleResponse("HTTP/1.1 405 Method Not Allowed\r\n",
+                                      "<h1>405 Method Not Allowed</h1>"));
+        return true;
+      }
+      if (request.value().framing.chunked ||
+          request.value().framing.content_length.value_or(0) > 0) {
+        SubmitResponse(stream_id,
+                       SimpleResponse("HTTP/1.1 400 Bad Request\r\n",
+                                      "<h1>Incomplete request body</h1>"));
+        return true;
+      }
+      runtime::EventLoop::current()->spawn(DispatchRequest(
+          completions_, stream_id, std::move(request.value()), routes_,
+          document_root_, cache_));
+      return true;
+    }
+
+    if (!method_allowed) {
+      stream.discard_request_body = true;
+      SubmitResponse(stream_id,
+                     SimpleResponse("HTTP/1.1 405 Method Not Allowed\r\n",
+                                    "<h1>405 Method Not Allowed</h1>"));
+      return true;
+    }
+    if (!body_capable || request.value().framing.chunked) {
+      stream.discard_request_body = true;
+      SubmitResponse(stream_id,
+                     SimpleResponse("HTTP/1.1 400 Bad Request\r\n",
+                                    "<h1>Request bodies are not supported</h1>"));
+      return true;
+    }
+    if (request.value().framing.unsupported_expectation) {
+      stream.discard_request_body = true;
+      SubmitResponse(stream_id,
+                     SimpleResponse("HTTP/1.1 417 Expectation Failed\r\n",
+                                    "<h1>417 Expectation Failed</h1>"));
+      return true;
+    }
+    const std::size_t max_bytes = (*handler)->max_request_body_bytes();
+    if (max_bytes == 0 ||
+        (request.value().framing.content_length.has_value() &&
+         *request.value().framing.content_length >
+             static_cast<std::uint64_t>(max_bytes))) {
+      stream.discard_request_body = true;
+      SubmitResponse(stream_id,
+                     SimpleResponse("HTTP/1.1 413 Content Too Large\r\n",
+                                    "<h1>413 Content Too Large</h1>"));
+      return true;
+    }
+    stream.awaiting_request_body = true;
+    stream.discard_request_body = false;
+    stream.request_content_length = request.value().framing.content_length;
+    stream.request_max_bytes = max_bytes;
+    stream.request_body.clear();
+    stream.pending_request = std::move(request.value());
+    stream.request_deadline =
+        runtime::Clock::now() + kRequestIdleTimeout;
     return true;
   }
 
@@ -904,12 +1094,6 @@ class Http2Connection {
       }
       if (lower == "te" && LowerAscii(value) != "trailers") {
         return false;
-      }
-      if (lower == "content-length") {
-        if (value != "0") {
-          return false;  // Request bodies are unsupported.
-        }
-        continue;
       }
       regular.emplace_back(name, value);
     }
