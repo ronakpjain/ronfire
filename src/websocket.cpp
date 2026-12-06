@@ -585,4 +585,122 @@ RequestValidation ValidateRequest(const HttpRequest& request) {
   return result;
 }
 
+ResponseValidation ValidateResponse(
+    const UpgradeOffer& offer, int status,
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    bool body_present) {
+  if (status != 101) {
+    return ResponseValidation{};
+  }
+
+  const auto malformed = [](ResponseError error) {
+    ResponseValidation result;
+    result.kind = ResponseKind::Malformed;
+    result.error = error;
+    return result;
+  };
+  const auto unsupported = [](ResponseError error) {
+    ResponseValidation result;
+    result.kind = ResponseKind::Unsupported;
+    result.error = error;
+    return result;
+  };
+
+  if (body_present) {
+    return malformed(ResponseError::BodyPresent);
+  }
+
+  std::vector<std::string> connection_tokens;
+  if (!CollectTokens(headers, "connection", connection_tokens) ||
+      std::none_of(connection_tokens.begin(), connection_tokens.end(),
+                   [](const std::string& token) {
+                     return EqIgnoreCase(token, "upgrade");
+                   })) {
+    return malformed(ResponseError::IncompleteUpgrade);
+  }
+
+  std::vector<std::string> upgrade_tokens;
+  if (!CollectTokens(headers, "upgrade", upgrade_tokens) ||
+      upgrade_tokens.empty()) {
+    return malformed(ResponseError::IncompleteUpgrade);
+  }
+  const bool has_websocket =
+      std::any_of(upgrade_tokens.begin(), upgrade_tokens.end(),
+                  [](const std::string& token) {
+                    return EqIgnoreCase(token, "websocket");
+                  });
+  if (!has_websocket) {
+    return unsupported(ResponseError::UnsupportedUpgradeProtocol);
+  }
+  if (upgrade_tokens.size() != 1) {
+    return malformed(ResponseError::InvalidUpgrade);
+  }
+
+  const auto accepts = HeaderValues(headers, "sec-websocket-accept");
+  if (accepts.empty()) {
+    return malformed(ResponseError::MissingAccept);
+  }
+  if (accepts.size() != 1) {
+    return malformed(ResponseError::DuplicateAccept);
+  }
+  const std::string expected = ComputeAccept(offer.key);
+  if (expected.empty() || accepts.front() != expected) {
+    return malformed(ResponseError::InvalidAccept);
+  }
+
+  std::optional<std::string> subprotocol;
+  const auto protocols = HeaderValues(headers, "sec-websocket-protocol");
+  if (!protocols.empty()) {
+    if (protocols.size() != 1) {
+      return malformed(ResponseError::DuplicateSubprotocol);
+    }
+    std::vector<std::string> selected;
+    if (!SplitTokenList(protocols.front(), selected) || selected.size() != 1) {
+      return malformed(ResponseError::InvalidSubprotocol);
+    }
+    if (std::find(offer.subprotocols.begin(), offer.subprotocols.end(),
+                  selected.front()) == offer.subprotocols.end()) {
+      return unsupported(ResponseError::SubprotocolNotOffered);
+    }
+    subprotocol = selected.front();
+  }
+
+  std::optional<std::string> extensions;
+  const auto extension_values =
+      HeaderValues(headers, "sec-websocket-extensions");
+  if (!extension_values.empty()) {
+    std::string selected_text;
+    for (const std::string& value : extension_values) {
+      if (value.empty()) {
+        return malformed(ResponseError::InvalidExtensions);
+      }
+      if (!selected_text.empty()) {
+        selected_text += ", ";
+      }
+      selected_text += value;
+    }
+    std::vector<std::string> selected_names;
+    if (!ExtensionListParser(selected_text).Parse(selected_names)) {
+      return malformed(ResponseError::InvalidExtensions);
+    }
+    for (const std::string& name : selected_names) {
+      const bool offered = std::any_of(
+          offer.extension_names.begin(), offer.extension_names.end(),
+          [&name](const std::string& candidate) {
+            return EqIgnoreCase(candidate, name);
+          });
+      if (!offered) {
+        return unsupported(ResponseError::ExtensionNotOffered);
+      }
+    }
+    extensions = std::move(selected_text);
+  }
+
+  ResponseValidation result;
+  result.kind = ResponseKind::Accepted;
+  result.accepted = UpgradeResponse{expected, std::move(subprotocol),
+                                    std::move(extensions)};
+  return result;
+}
+
 }  // namespace ronfire::websocket

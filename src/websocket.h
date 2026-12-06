@@ -75,7 +75,8 @@ struct RequestValidation {
  *
  * A request is ordinary unless it carries an @c Upgrade header, a
  * @c Connection: @c Upgrade token, or a WebSocket-specific field. An upgrade
- * attempt must be an HTTP/1.1 @c GET with no body, a single
+ * attempt must be an HTTP/1.1 @c GET with no body (a declared
+ * @c Content-Length: @c 0 is tolerated), a single
  * @c Connection: @c Upgrade token set and exactly one @c websocket Upgrade
  * token, exactly one decimal @c Sec-WebSocket-Version: @c 13, and exactly one
  * canonical base64 16-byte @c Sec-WebSocket-Key. Offered subprotocols must be
@@ -98,5 +99,74 @@ RequestValidation ValidateRequest(const HttpRequest& request);
  *         string if the digest operation fails.
  */
 std::string ComputeAccept(std::string_view key);
+
+/** @brief Classification of a configured backend's response to a handshake. */
+enum class ResponseKind {
+  NotSwitchingProtocols, ///< Status was not 101; relay the ordinary response.
+  Accepted,              ///< Valid 101 handshake ready for a byte relay.
+  Malformed,             ///< 101 response omitted or corrupted required fields.
+  Unsupported            ///< 101 selected an unoffered protocol, subprotocol, or extension.
+};
+
+/** @brief Safe diagnostic category for a rejected 101 response. */
+enum class ResponseError {
+  None,                       ///< No error.
+  BodyPresent,                ///< A 101 response carried a body.
+  IncompleteUpgrade,          ///< Connection/Upgrade signaling is missing.
+  InvalidUpgrade,             ///< The Upgrade token list is empty, duplicated, or mixed.
+  UnsupportedUpgradeProtocol, ///< The Upgrade protocol is not @c websocket.
+  MissingAccept,              ///< Sec-WebSocket-Accept is absent.
+  DuplicateAccept,            ///< Sec-WebSocket-Accept is repeated.
+  InvalidAccept,              ///< Sec-WebSocket-Accept does not match the client key.
+  DuplicateSubprotocol,       ///< Sec-WebSocket-Protocol was sent more than once.
+  InvalidSubprotocol,         ///< The selected subprotocol is not a single token.
+  SubprotocolNotOffered,      ///< The selected subprotocol was not offered.
+  InvalidExtensions,          ///< The selected extension list is malformed.
+  ExtensionNotOffered         ///< The backend selected an extension not offered.
+};
+
+/**
+ * @brief Validated handshake values to return downstream after a 101.
+ *
+ * @c accept is the canonical Sec-WebSocket-Accept value computed from the
+ * client key. @c subprotocol and @c extensions are exactly the selections the
+ * backend made after validation; @c extensions remains opaque text for a
+ * byte-preserving relay.
+ */
+struct UpgradeResponse {
+  std::string accept;                    ///< Verified Accept header value.
+  std::optional<std::string> subprotocol; ///< Selected subprotocol, if any.
+  std::optional<std::string> extensions;  ///< Selected extension list, if any.
+};
+
+/** @brief Result of validating a backend response to a handshake offer. */
+struct ResponseValidation {
+  ResponseKind kind = ResponseKind::NotSwitchingProtocols; ///< Classification.
+  ResponseError error = ResponseError::None; ///< Safe failure category.
+  std::optional<UpgradeResponse> accepted; ///< Present only for a valid 101.
+};
+
+/**
+ * @brief Validates a backend response against a client upgrade offer.
+ *
+ * A status other than @c 101 is reported as @ref ResponseKind::NotSwitchingProtocols
+ * so the caller can relay the ordinary response unchanged. A @c 101 must carry
+ * exactly one @c websocket Upgrade token with @c Connection: @c Upgrade, a
+ * single Sec-WebSocket-Accept equal to the value computed from the offer, and
+ * no body. A selected subprotocol must be one of the offered tokens and is
+ * case-sensitive. An extension selection is accepted only when every selected
+ * top-level extension name was offered; the selected text is returned
+ * unmodified because this layer does not negotiate extension parameters.
+ *
+ * @param offer Offer produced by @ref ValidateRequest.
+ * @param status Upstream status code.
+ * @param headers Upstream response headers in wire order.
+ * @param body_present Whether the upstream response carries body bytes.
+ * @return The validated selection, or a safe error classification.
+ */
+ResponseValidation ValidateResponse(
+    const UpgradeOffer& offer, int status,
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    bool body_present = false);
 
 }  // namespace ronfire::websocket

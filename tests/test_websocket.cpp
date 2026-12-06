@@ -17,6 +17,12 @@ using ronfire::RequestBodyPolicy;
 using ronfire::websocket::RequestError;
 using ronfire::websocket::RequestKind;
 using ronfire::websocket::RequestValidation;
+using ronfire::websocket::ResponseError;
+using ronfire::websocket::ResponseKind;
+using ronfire::websocket::ResponseValidation;
+using ronfire::websocket::UpgradeOffer;
+
+using Header = std::pair<std::string, std::string>;
 
 /// RFC 6455 section 1.3 sample key.
 constexpr const char* kRfcKey = "dGhlIHNhbXBsZSBub25jZQ==";
@@ -64,13 +70,46 @@ std::string Request(const std::string& method, const std::string& version,
 /**
  * @param kind Expected classification.
  * @param error Expected diagnostic.
- * @param wire Complete request block.
+ * @param result Validation result.
  */
 void ExpectRequest(const RequestValidation& result, RequestKind kind,
                    RequestError error) {
   EXPECT_EQ(result.kind, kind);
   EXPECT_EQ(result.error, error);
   EXPECT_FALSE(result.offer.has_value());
+}
+
+/**
+ * @param extra Additional handshake header lines.
+ * @return A valid offer parsed from a handshake request.
+ */
+UpgradeOffer Offer(const std::string& extra = std::string()) {
+  const auto result = ronfire::websocket::ValidateRequest(Parse(Handshake(extra)));
+  EXPECT_EQ(result.kind, RequestKind::WebSocketUpgrade);
+  EXPECT_TRUE(result.offer.has_value());
+  return result.offer.has_value() ? *result.offer : UpgradeOffer{};
+}
+
+/**
+ * @param accept Sec-WebSocket-Accept value.
+ * @return Minimal valid 101 response headers.
+ */
+std::vector<Header> ResponseHeaders(const std::string& accept = kRfcAccept) {
+  return {{"Upgrade", "websocket"},
+          {"Connection", "Upgrade"},
+          {"Sec-WebSocket-Accept", accept}};
+}
+
+/**
+ * @param kind Expected classification.
+ * @param error Expected diagnostic.
+ * @param result Validation result.
+ */
+void ExpectResponse(const ResponseValidation& result, ResponseKind kind,
+                    ResponseError error) {
+  EXPECT_EQ(result.kind, kind);
+  EXPECT_EQ(result.error, error);
+  EXPECT_FALSE(result.accepted.has_value());
 }
 
 }  // namespace
@@ -286,7 +325,7 @@ TEST(WebSocket, RejectsMalformedUpgradeFields) {
     if (name == "urlsafe-key") {
       return Request("GET", "HTTP/1.1",
                      "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                     "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ-_==\r\n"
+                     "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZ-==\r\n"
                      "Sec-WebSocket-Version: 13\r\n");
     }
     if (name == "bad-protocol") {
@@ -352,4 +391,163 @@ TEST(WebSocket, RejectsMalformedExtensionOffers) {
     ExpectRequest(result, RequestKind::MalformedUpgrade,
                   RequestError::InvalidExtensions);
   }
+}
+
+/** @brief Accepts a matching 101 and returns only offered selections. */
+TEST(WebSocket, AcceptsBackend101AndPreservesSelections) {
+  const auto offer = Offer(
+      "Sec-WebSocket-Protocol: chat, superchat\r\n"
+      "Sec-WebSocket-Extensions: permessage-deflate; "
+      "client_max_window_bits, foo; bar=\"a,b\"\r\n");
+  const std::vector<Header> headers = {
+      {"Upgrade", "WebSocket"},
+      {"Connection", "keep-alive, Upgrade"},
+      {"Sec-WebSocket-Accept", kRfcAccept},
+      {"Sec-WebSocket-Protocol", "superchat"},
+      {"Sec-WebSocket-Extensions",
+       "permessage-deflate; server_max_window_bits=10, foo; bar=\"c,d\""},
+  };
+  const auto result = ronfire::websocket::ValidateResponse(offer, 101, headers);
+  ASSERT_EQ(result.kind, ResponseKind::Accepted);
+  ASSERT_EQ(result.error, ResponseError::None);
+  ASSERT_TRUE(result.accepted.has_value());
+  EXPECT_EQ(result.accepted->accept, kRfcAccept);
+  EXPECT_EQ(result.accepted->subprotocol,
+            std::optional<std::string>("superchat"));
+  EXPECT_EQ(result.accepted->extensions,
+            std::optional<std::string>(
+                "permessage-deflate; server_max_window_bits=10, "
+                "foo; bar=\"c,d\""));
+
+  // Extension-name matching is ASCII-case-insensitive; relay text is unchanged.
+  auto cased = headers;
+  cased.back().second = "PerMessage-Deflate";
+  const auto cased_result =
+      ronfire::websocket::ValidateResponse(offer, 101, cased);
+  ASSERT_EQ(cased_result.kind, ResponseKind::Accepted);
+  ASSERT_TRUE(cased_result.accepted.has_value());
+  EXPECT_EQ(cased_result.accepted->extensions,
+            std::optional<std::string>("PerMessage-Deflate"));
+
+  // No optional selections are required.
+  const auto minimal =
+      ronfire::websocket::ValidateResponse(Offer(), 101, ResponseHeaders());
+  ASSERT_EQ(minimal.kind, ResponseKind::Accepted);
+  ASSERT_TRUE(minimal.accepted.has_value());
+  EXPECT_FALSE(minimal.accepted->subprotocol.has_value());
+  EXPECT_FALSE(minimal.accepted->extensions.has_value());
+}
+
+/** @brief Leaves non-101 responses on the ordinary response path. */
+TEST(WebSocket, NonSwitchingStatusesRemainOrdinary) {
+  for (int status : {200, 204, 400, 426}) {
+    const auto result = ronfire::websocket::ValidateResponse(
+        Offer(), status, {{"Content-Length", "0"}}, true);
+    ExpectResponse(result, ResponseKind::NotSwitchingProtocols,
+                   ResponseError::None);
+  }
+}
+
+/** @brief Rejects malformed or unoffered fields on an upstream 101. */
+TEST(WebSocket, RejectsMalformedBackend101) {
+  const auto offer = Offer(
+      "Sec-WebSocket-Protocol: chat\r\n"
+      "Sec-WebSocket-Extensions: permessage-deflate\r\n");
+
+  ExpectResponse(
+      ronfire::websocket::ValidateResponse(offer, 101, ResponseHeaders(), true),
+      ResponseKind::Malformed, ResponseError::BodyPresent);
+
+  auto missing_accept = ResponseHeaders();
+  missing_accept.pop_back();
+  ExpectResponse(ronfire::websocket::ValidateResponse(offer, 101, missing_accept),
+                 ResponseKind::Malformed, ResponseError::MissingAccept);
+
+  auto duplicate_accept = ResponseHeaders();
+  duplicate_accept.push_back({"Sec-WebSocket-Accept", kRfcAccept});
+  ExpectResponse(
+      ronfire::websocket::ValidateResponse(offer, 101, duplicate_accept),
+      ResponseKind::Malformed, ResponseError::DuplicateAccept);
+
+  auto wrong_accept = ResponseHeaders("AAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+  ExpectResponse(ronfire::websocket::ValidateResponse(offer, 101, wrong_accept),
+                 ResponseKind::Malformed, ResponseError::InvalidAccept);
+
+  ExpectResponse(ronfire::websocket::ValidateResponse(
+                     offer, 101,
+                     {{"Upgrade", "websocket"},
+                      {"Sec-WebSocket-Accept", kRfcAccept}}),
+                 ResponseKind::Malformed, ResponseError::IncompleteUpgrade);
+
+  ExpectResponse(ronfire::websocket::ValidateResponse(
+                     offer, 101,
+                     {{"Connection", "Upgrade"},
+                      {"Sec-WebSocket-Accept", kRfcAccept}}),
+                 ResponseKind::Malformed, ResponseError::IncompleteUpgrade);
+
+  ExpectResponse(ronfire::websocket::ValidateResponse(
+                     offer, 101,
+                     {{"Upgrade", "h2c"},
+                      {"Connection", "Upgrade"},
+                      {"Sec-WebSocket-Accept", kRfcAccept}}),
+                 ResponseKind::Unsupported,
+                 ResponseError::UnsupportedUpgradeProtocol);
+
+  ExpectResponse(ronfire::websocket::ValidateResponse(
+                     offer, 101,
+                     {{"Upgrade", "websocket, h2c"},
+                      {"Connection", "Upgrade"},
+                      {"Sec-WebSocket-Accept", kRfcAccept}}),
+                 ResponseKind::Malformed, ResponseError::InvalidUpgrade);
+
+  auto duplicate_protocol = ResponseHeaders();
+  duplicate_protocol.push_back({"Sec-WebSocket-Protocol", "chat"});
+  duplicate_protocol.push_back({"Sec-WebSocket-Protocol", "chat"});
+  ExpectResponse(
+      ronfire::websocket::ValidateResponse(offer, 101, duplicate_protocol),
+      ResponseKind::Malformed, ResponseError::DuplicateSubprotocol);
+
+  auto list_protocol = ResponseHeaders();
+  list_protocol.push_back({"Sec-WebSocket-Protocol", "chat, superchat"});
+  ExpectResponse(ronfire::websocket::ValidateResponse(offer, 101, list_protocol),
+                 ResponseKind::Malformed, ResponseError::InvalidSubprotocol);
+
+  auto unoffered_protocol = ResponseHeaders();
+  unoffered_protocol.push_back({"Sec-WebSocket-Protocol", "superchat"});
+  ExpectResponse(
+      ronfire::websocket::ValidateResponse(offer, 101, unoffered_protocol),
+      ResponseKind::Unsupported, ResponseError::SubprotocolNotOffered);
+
+  auto case_mismatch = ResponseHeaders();
+  case_mismatch.push_back({"Sec-WebSocket-Protocol", "Chat"});
+  ExpectResponse(
+      ronfire::websocket::ValidateResponse(offer, 101, case_mismatch),
+      ResponseKind::Unsupported, ResponseError::SubprotocolNotOffered);
+
+  auto invalid_extensions = ResponseHeaders();
+  invalid_extensions.push_back(
+      {"Sec-WebSocket-Extensions", "permessage-deflate;"});
+  ExpectResponse(
+      ronfire::websocket::ValidateResponse(offer, 101, invalid_extensions),
+      ResponseKind::Malformed, ResponseError::InvalidExtensions);
+
+  auto unoffered_extensions = ResponseHeaders();
+  unoffered_extensions.push_back({"Sec-WebSocket-Extensions", "foo"});
+  ExpectResponse(
+      ronfire::websocket::ValidateResponse(offer, 101, unoffered_extensions),
+      ResponseKind::Unsupported, ResponseError::ExtensionNotOffered);
+
+  auto no_offer = ResponseHeaders();
+  no_offer.push_back({"Sec-WebSocket-Protocol", "chat"});
+  ExpectResponse(
+      ronfire::websocket::ValidateResponse(Offer(), 101, no_offer),
+      ResponseKind::Unsupported, ResponseError::SubprotocolNotOffered);
+
+  auto no_extension_offer = ResponseHeaders();
+  no_extension_offer.push_back(
+      {"Sec-WebSocket-Extensions", "permessage-deflate"});
+  ExpectResponse(ronfire::websocket::ValidateResponse(Offer(), 101,
+                                                       no_extension_offer),
+                 ResponseKind::Unsupported,
+                 ResponseError::ExtensionNotOffered);
 }
