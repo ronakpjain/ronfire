@@ -1117,9 +1117,11 @@ class Http2Connection {
       return true;
     }
     Stream& stream = it->second;
-    stream.method = request.value().method;
-    stream.path = request.value().path;
-    stream.authority = request.value().authority;
+    if (routes_->observer_count() != 0) {
+      stream.method = request.value().method;
+      stream.path = request.value().path;
+      stream.authority = request.value().authority;
+    }
 
     if (end_stream) {
       if (!method_allowed) {
@@ -1329,20 +1331,14 @@ class Http2Connection {
     } while (offset < encoded.size());
   }
 
-  /**
-   * @brief Reports a stream's first final response decision exactly once.
-   * @param stream Stream that owns the retained request facts.
-   * @param status Numeric final response status.
-   * @param upgrade Whether the decision accepted a protocol upgrade.
-   */
-  void ObserveStream(Stream& stream, int status, bool upgrade = false) {
-    if (stream.observed) {
+  void ObserveStream(Stream& stream, int status) {
+    if (stream.observed || routes_->observer_count() == 0) {
       return;
     }
     stream.observed = true;
     routes_->observe(make_request_observation(
         stream.method, stream.path, stream.authority, "HTTP/2", status,
-        stream.started, upgrade));
+        stream.started, false));
   }
 
   /**

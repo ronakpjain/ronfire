@@ -79,18 +79,12 @@ runtime::Task<bool> SendContinue(int fd, SSL* ssl) {
   co_return sent.has_value();
 }
 
-/**
- * @brief Reports one final response decision to every configured observer.
- * @param routes Route table owning the observers.
- * @param request Parsed request, or @c nullptr when parsing failed.
- * @param protocol Wire protocol label for this connection.
- * @param status Numeric final response status.
- * @param started Monotonic time at which request handling began.
- * @param upgrade Whether the response accepts a protocol upgrade.
- */
 void ObserveResponse(RouteConfig& routes, const HttpRequest* request,
                      const std::string& protocol, int status,
                      runtime::TimePoint started, bool upgrade = false) {
+  if (routes.observer_count() == 0) {
+    return;
+  }
   if (request != nullptr) {
     routes.observe(make_request_observation(*request, protocol, status, started,
                                             upgrade));
