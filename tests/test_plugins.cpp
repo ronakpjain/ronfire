@@ -201,7 +201,10 @@ TEST(Plugins, TtlCacheFreshAndStale) {
   EXPECT_FALSE(cache.stale("/r").has_value());
   cache.put("/r", {1, 2}, std::chrono::seconds(60));
   EXPECT_TRUE(cache.fresh("/r").has_value());
+  auto previous = cache.lookup("/r");
   cache.put("/r", {3}, std::chrono::seconds(0));
+  // A late failure must not evict a concurrent refresh.
+  EXPECT_EQ(cache.replace("/r", previous, nullptr)->body.front(), 3);
   EXPECT_FALSE(cache.fresh("/r").has_value());
   EXPECT_TRUE(cache.stale("/r").has_value());
 }

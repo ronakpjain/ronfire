@@ -94,6 +94,20 @@ struct PluginDispatchResult {
  */
 class TtlCache {
  public:
+  struct Entry {
+    std::vector<std::uint8_t> body;
+    runtime::TimePoint expires_at;
+    std::string source_url;
+    std::string etag;
+    std::string last_modified;
+  };
+  using Snapshot = std::shared_ptr<const Entry>;
+
+  /** @brief Hold an immutable body and its validators across upstream I/O. */
+  Snapshot lookup(const std::string& key) const;
+  /** @brief Replace or evict only if the initiating snapshot is still current. */
+  Snapshot replace(const std::string& key, const Snapshot& expected,
+                   Snapshot updated);
   /**
    * @brief Looks up an unexpired cache entry.
    * @param key Cache key, typically the local route.
@@ -116,12 +130,8 @@ class TtlCache {
            std::chrono::seconds ttl);
 
  private:
-  struct Entry {
-    std::vector<std::uint8_t> body;
-    runtime::TimePoint expires_at;
-  };
   mutable std::mutex mutex_;
-  std::map<std::string, Entry> entries_;
+  std::map<std::string, Snapshot> entries_;
 };
 
 /**

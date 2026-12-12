@@ -126,31 +126,51 @@ bool HostMatches(const std::optional<std::string>& configured,
 
 // --- cache -------------------------------------------------------------------
 
-std::optional<std::vector<std::uint8_t>> TtlCache::fresh(
-    const std::string& key) const {
+TtlCache::Snapshot TtlCache::lookup(const std::string& key) const {
   std::lock_guard<std::mutex> guard(mutex_);
   const auto it = entries_.find(key);
-  if (it == entries_.end() || runtime::Clock::now() >= it->second.expires_at) {
+  return it == entries_.end() ? nullptr : it->second;
+}
+
+TtlCache::Snapshot TtlCache::replace(const std::string& key,
+                                     const Snapshot& expected, Snapshot updated) {
+  std::lock_guard<std::mutex> guard(mutex_);
+  const auto it = entries_.find(key);
+  const Snapshot current = it == entries_.end() ? nullptr : it->second;
+  if (current != expected) return current;
+  if (updated) {
+    entries_[key] = updated;
+  } else {
+    entries_.erase(key);
+  }
+  return updated;
+}
+
+std::optional<std::vector<std::uint8_t>> TtlCache::fresh(
+    const std::string& key) const {
+  auto entry = lookup(key);
+  if (!entry || runtime::Clock::now() >= entry->expires_at) {
     return std::nullopt;
   }
-  return it->second.body;
+  return entry->body;
 }
 
 std::optional<std::vector<std::uint8_t>> TtlCache::stale(
     const std::string& key) const {
-  std::lock_guard<std::mutex> guard(mutex_);
-  const auto it = entries_.find(key);
-  if (it == entries_.end()) {
+  auto entry = lookup(key);
+  if (!entry) {
     return std::nullopt;
   }
-  return it->second.body;
+  return entry->body;
 }
 
 void TtlCache::put(std::string key, std::vector<std::uint8_t> body,
                    std::chrono::seconds ttl) {
+  auto entry = std::make_shared<Entry>();
+  entry->body = std::move(body);
+  entry->expires_at = runtime::Clock::now() + ttl;
   std::lock_guard<std::mutex> guard(mutex_);
-  entries_[std::move(key)] =
-      Entry{std::move(body), runtime::Clock::now() + ttl};
+  entries_[std::move(key)] = std::move(entry);
 }
 
 // --- registry ----------------------------------------------------------------
