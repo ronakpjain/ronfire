@@ -409,10 +409,8 @@ timeout semantics.
 
 ## Add a compiled-in plugin
 
-Plugins are compiled in but can live outside the ronfire tree. List their
-directories in `RONFIRE_PLUGIN_DIRS`; no fork is needed. Registration is an
-explicit function call from `PluginRegistry::with_builtins()`, not a dynamic
-load or a static initializer.
+Keep your plugin in its own repository and pass its directory to
+`RONFIRE_PLUGIN_DIRS`. Rebuild ronfire when the plugin changes.
 
 Each plugin directory needs a `CMakeLists.txt` using the `ronfire_plugin()`
 helper:
@@ -427,8 +425,16 @@ ronfire_plugin(ronfire_hello_plugin
 identifier, target names must be unique, and `LIBRARIES` optionally adds link
 targets. The helper links `ronfire_routes` for the plugin API.
 
-Implement `PluginFactory` and `PluginHandler` from
-[`src/plugins.h`](../src/plugins.h), then define the registration function:
+Implement `PluginFactory` from [`src/plugins.h`](../src/plugins.h):
+
+- For a route, return a `PluginHandler` from `build()`.
+- To observe requests without owning a route, return `true` from
+  `observer_only()` and a `RequestObserver` from `build_observer()`.
+  `observe()` runs on the serving thread when ronfire chooses a final
+  response, including redirects and errors. Keep it fast. The event excludes
+  query strings, headers and bodies. It does not confirm delivery.
+
+Register the factory under the name used in `[plugin.NAME.INSTANCE]`:
 
 ```cpp
 extern "C" void ronfire_plugin_register_hello(
