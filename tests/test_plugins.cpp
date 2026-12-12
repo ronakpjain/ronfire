@@ -468,11 +468,11 @@ TEST(Plugins, ObserverConfigurationAndFields) {
   EXPECT_EQ(seen.protocol, "HTTP/1.1");
   EXPECT_EQ(seen.status, 200);
   EXPECT_FALSE(seen.upgrade);
-  EXPECT_EQ(seen.peer_ip, "192.0.2.9");
-  EXPECT_EQ(seen.user_agent, "TestAgent/1.0");
-  EXPECT_EQ(seen.referrer_host, "example.org");
-  EXPECT_EQ(seen.cf_connecting_ip, "203.0.113.7");
-  EXPECT_EQ(seen.cf_ipcountry, "US");
+  EXPECT_EQ(seen.source.peer_ip, "192.0.2.9");
+  EXPECT_EQ(seen.source.user_agent, "TestAgent/1.0");
+  EXPECT_EQ(seen.source.referrer_host, "example.org");
+  EXPECT_EQ(seen.source.cf_connecting_ip, "203.0.113.7");
+  EXPECT_EQ(seen.source.cf_ipcountry, "US");
   EXPECT_GE(seen.elapsed, std::chrono::milliseconds(2));
   EXPECT_GT(seen.timestamp.time_since_epoch().count(), 0);
 }
@@ -530,11 +530,11 @@ TEST(Plugins, ObservationFallbacksAndStatusParsing) {
   EXPECT_EQ(unparsed.host, "");
   EXPECT_EQ(unparsed.protocol, "-");
   EXPECT_EQ(unparsed.status, 400);
-  EXPECT_EQ(unparsed.peer_ip, "203.0.113.9");
-  EXPECT_EQ(unparsed.user_agent, "");
-  EXPECT_EQ(unparsed.referrer_host, "");
-  EXPECT_EQ(unparsed.cf_connecting_ip, "");
-  EXPECT_EQ(unparsed.cf_ipcountry, "");
+  EXPECT_EQ(unparsed.source.peer_ip, "203.0.113.9");
+  EXPECT_EQ(unparsed.source.user_agent, "");
+  EXPECT_EQ(unparsed.source.referrer_host, "");
+  EXPECT_EQ(unparsed.source.cf_connecting_ip, "");
+  EXPECT_EQ(unparsed.source.cf_ipcountry, "");
 
   EXPECT_EQ(ronfire::response_status_code("HTTP/1.1 200 OK\r\n"), 200);
   EXPECT_EQ(ronfire::response_status_code("HTTP/1.0 101 Switching Protocols"),
@@ -641,11 +641,11 @@ TEST(Plugins, ObservesHttp1StaticResponse) {
   EXPECT_EQ(seen.protocol, "HTTP/1.1");
   EXPECT_EQ(seen.status, 200);
   EXPECT_FALSE(seen.upgrade);
-  EXPECT_EQ(seen.peer_ip, "");  // Unix socket peers have no IP address.
-  EXPECT_EQ(seen.user_agent, "HttpOne/1.0");
-  EXPECT_EQ(seen.referrer_host, "ref.example");
-  EXPECT_EQ(seen.cf_connecting_ip, "198.51.100.4");
-  EXPECT_EQ(seen.cf_ipcountry, "DE");
+  EXPECT_EQ(seen.source.peer_ip, "");  // Unix socket peers have no IP address.
+  EXPECT_EQ(seen.source.user_agent, "HttpOne/1.0");
+  EXPECT_EQ(seen.source.referrer_host, "ref.example");
+  EXPECT_EQ(seen.source.cf_connecting_ip, "198.51.100.4");
+  EXPECT_EQ(seen.source.cf_ipcountry, "DE");
 }
 
 /** @brief Records an early method rejection before handler dispatch. */
@@ -736,10 +736,10 @@ TEST(Plugins, ObservesHttp1Redirect) {
   EXPECT_EQ(observer->observations.front().path, "/old");
   EXPECT_EQ(observer->observations.front().host, "example.test");
   EXPECT_EQ(observer->observations.front().status, 308);
-  EXPECT_EQ(observer->observations.front().user_agent, "RedirectAgent/2.0");
-  EXPECT_EQ(observer->observations.front().referrer_host, "from.example");
-  EXPECT_EQ(observer->observations.front().cf_connecting_ip, "198.51.100.9");
-  EXPECT_EQ(observer->observations.front().cf_ipcountry, "NL");
+  EXPECT_EQ(observer->observations.front().source.user_agent, "RedirectAgent/2.0");
+  EXPECT_EQ(observer->observations.front().source.referrer_host, "from.example");
+  EXPECT_EQ(observer->observations.front().source.cf_connecting_ip, "198.51.100.9");
+  EXPECT_EQ(observer->observations.front().source.cf_ipcountry, "NL");
 }
 
 /** @brief Records a malformed request that never produced a parsed request. */
@@ -833,11 +833,11 @@ TEST(Plugins, ObservesHttp2StaticResponse) {
   EXPECT_EQ(seen.protocol, "HTTP/2");
   EXPECT_EQ(seen.status, 404);
   EXPECT_FALSE(seen.upgrade);
-  EXPECT_EQ(seen.peer_ip, "");  // Unix socket peers have no IP address.
-  EXPECT_EQ(seen.user_agent, "HttpTwo/3.0");
-  EXPECT_EQ(seen.referrer_host, "ref.h2");
-  EXPECT_EQ(seen.cf_connecting_ip, "192.0.2.44");
-  EXPECT_EQ(seen.cf_ipcountry, "JP");
+  EXPECT_EQ(seen.source.peer_ip, "");  // Unix socket peers have no IP address.
+  EXPECT_EQ(seen.source.user_agent, "HttpTwo/3.0");
+  EXPECT_EQ(seen.source.referrer_host, "ref.h2");
+  EXPECT_EQ(seen.source.cf_connecting_ip, "192.0.2.44");
+  EXPECT_EQ(seen.source.cf_ipcountry, "JP");
 }
 
 /** @brief Checks that a missing config is allowed only when requested. */

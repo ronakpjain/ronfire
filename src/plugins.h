@@ -43,9 +43,10 @@ class ConfigError : public std::exception {
  * @brief Sanitized client-source facts attached to one observation.
  *
  * Values come from the connected TCP peer and an allowlist of request
- * headers. @ref cf_connecting_ip and @ref cf_ipcountry are unvalidated,
- * client-supplied hints; never use them for authorization, routing, or rate
- * limiting. No other headers are retained.
+ * headers. The @c cf_ fields are unvalidated, client-supplied hints; never use
+ * them for authorization, routing, or rate limiting, and trust them only when
+ * @ref peer_ip belongs to the proxy that sets them. No other headers are
+ * retained.
  */
 struct RequestSource {
   std::string peer_ip;          ///< Numeric TCP peer address, or empty for Unix sockets.
@@ -74,11 +75,7 @@ struct RequestObservation {
   int status = 0;            ///< Numeric final response status, or 0 if unknown.
   std::chrono::nanoseconds elapsed{0}; ///< Elapsed request handling time.
   bool upgrade = false;      ///< Whether the final decision is a protocol upgrade.
-  std::string peer_ip;          ///< Numeric TCP peer address, or empty.
-  std::string user_agent;       ///< First User-Agent value, or empty.
-  std::string referrer_host;    ///< Normalized http(s) Referer host, or empty.
-  std::string cf_connecting_ip; ///< Untrusted CF-Connecting-IP hint, or empty.
-  std::string cf_ipcountry;     ///< Untrusted CF-IPCountry hint, or empty.
+  RequestSource source;      ///< Sanitized peer and request-header hints.
 };
 
 /**
@@ -465,7 +462,8 @@ int response_status_code(const std::string& status);
  *
  * Only @c User-Agent, the host of an @c http/@c https @c Referer, and the
  * @c CF-Connecting-IP and @c CF-IPCountry hints are retained. Duplicate
- * Cloudflare hints are dropped rather than choosing one. The Referer value
+ * Cloudflare hints are dropped rather than choosing one.
+ * The Referer value
  * contributes only its lowercase host: user information, port, query, and path
  * are discarded, and other schemes or malformed values yield an empty host.
  *

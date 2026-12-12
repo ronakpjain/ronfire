@@ -254,32 +254,41 @@ RequestSource make_request_source(const HttpRequest& request,
                                   std::string peer_ip) {
   RequestSource source;
   source.peer_ip = std::move(peer_ip);
+  struct Hint {
+    const char* name;
+    std::string RequestSource::*field;
+    bool seen = false;
+  };
+  Hint hints[] = {
+      {"cf-connecting-ip", &RequestSource::cf_connecting_ip},
+      {"cf-ipcountry", &RequestSource::cf_ipcountry},
+  };
   bool have_user_agent = false;
   bool have_referer = false;
-  bool have_cf_connecting_ip = false;
-  bool have_cf_ipcountry = false;
   for (const auto& [name, value] : request.headers) {
     if (!have_user_agent && EqIgnoreCase(name, "user-agent")) {
       source.user_agent = value;
       have_user_agent = true;
-    } else if (!have_referer && EqIgnoreCase(name, "referer")) {
+      continue;
+    }
+    if (!have_referer && EqIgnoreCase(name, "referer")) {
       source.referrer_host = ReferrerHost(value);
       have_referer = true;
-    } else if (EqIgnoreCase(name, "cf-connecting-ip")) {
+      continue;
+    }
+    for (Hint& hint : hints) {
+      if (!EqIgnoreCase(name, hint.name)) {
+        continue;
+      }
       // Conflicting hints are worse than no hint, so drop duplicates entirely.
-      if (have_cf_connecting_ip) {
-        source.cf_connecting_ip.clear();
+      std::string& slot = source.*(hint.field);
+      if (hint.seen) {
+        slot.clear();
       } else {
-        source.cf_connecting_ip = value;
-        have_cf_connecting_ip = true;
+        slot = value;
+        hint.seen = true;
       }
-    } else if (EqIgnoreCase(name, "cf-ipcountry")) {
-      if (have_cf_ipcountry) {
-        source.cf_ipcountry.clear();
-      } else {
-        source.cf_ipcountry = value;
-        have_cf_ipcountry = true;
-      }
+      break;
     }
   }
   return source;
@@ -307,11 +316,7 @@ RequestObservation make_request_observation(
         std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed);
   }
   observation.upgrade = upgrade;
-  observation.peer_ip = source.peer_ip;
-  observation.user_agent = source.user_agent;
-  observation.referrer_host = source.referrer_host;
-  observation.cf_connecting_ip = source.cf_connecting_ip;
-  observation.cf_ipcountry = source.cf_ipcountry;
+  observation.source = source;
   return observation;
 }
 
