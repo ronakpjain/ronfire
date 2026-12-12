@@ -431,8 +431,14 @@ Implement `PluginFactory` from [`src/plugins.h`](../src/plugins.h):
 - To observe requests without owning a route, return `true` from
   `observer_only()` and a `RequestObserver` from `build_observer()`.
   `observe()` runs on the serving thread when ronfire chooses a final
-  response, including redirects and errors. Keep it fast. The event excludes
-  query strings, headers and bodies. It does not confirm delivery.
+  response, including redirects and errors. Keep it fast. Each event includes
+  the numeric TCP peer, `User-Agent`, the normalized host of an `http` or
+  `https` `Referer`, and the raw `CF-Connecting-IP` and `CF-IPCountry` hints.
+  The peer is empty for Unix sockets, and duplicate Cloudflare fields are
+  dropped. Those two Cloudflare values are client-controlled: never use them
+  for access control, routing, or rate limiting. The event excludes query
+  strings, bodies, credentials, and all other headers. Nothing is collected
+  when no observer is configured, and an event does not confirm delivery.
 
 Register the factory under the name used in `[plugin.NAME.INSTANCE]`:
 
