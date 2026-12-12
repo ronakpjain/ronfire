@@ -484,3 +484,23 @@ Shared dispatch applies range and `HEAD` to ordinary responses. Override
 [`src/plugins/proxy.cpp`](../src/plugins/proxy.cpp) shows a full built-in
 plugin; [`tests/test_plugins.cpp`](../tests/test_plugins.cpp) shows registry
 and config tests.
+
+## Build a container image with plugins
+
+[`docker/plugins.Dockerfile`](../docker/plugins.Dockerfile) compiles plugins
+into the runtime image. Pass the plugin checkout as a named build context:
+
+```sh
+docker build -f docker/plugins.Dockerfile \
+  --build-context plugins=/path/to/plugin-repo \
+  --build-arg RONFIRE_PLUGIN_DIRS=/src/plugins \
+  --build-arg RONFIRE_VERSION="$(git describe --tags)" \
+  --build-arg RONFIRE_REVISION="$(git rev-parse HEAD)" \
+  -t ronfire:with-plugins .
+```
+
+Paths are relative to the context root: `/src/plugins` is the context directory
+itself, `/src/plugins/name` selects one directory inside it. The build fails
+when `RONFIRE_PLUGIN_DIRS` is empty. `RONFIRE_VERSION`, `RONFIRE_REVISION`,
+`PLUGIN_VERSION`, and `PLUGIN_REVISION` are optional labels that record what
+went into the image.
