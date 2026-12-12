@@ -449,11 +449,15 @@ TEST(Plugins, ObserverConfigurationAndFields) {
   const auto request = parse_http_request(
       "GET /file?token=secret HTTP/1.1\r\n"
       "Host: Example.COM:8443\r\n"
+      "User-Agent: TestAgent/1.0\r\n"
+      "Referer: https://Example.ORG:8443/private?q=1#frag\r\n"
+      "CF-Connecting-IP: 203.0.113.7\r\n"
+      "CF-IPCountry: US\r\n"
       "Authorization: Bearer secret\r\n\r\n");
   ASSERT_TRUE(request.has_value());
   const auto started = Clock::now() - std::chrono::milliseconds(2);
   const auto observation = ronfire::make_request_observation(
-      request.value(), request.value().version, 200, started);
+      request.value(), request.value().version, 200, started, "192.0.2.9");
   routes.observe(observation);
 
   ASSERT_EQ(observer->observations.size(), 1u);
@@ -464,19 +468,73 @@ TEST(Plugins, ObserverConfigurationAndFields) {
   EXPECT_EQ(seen.protocol, "HTTP/1.1");
   EXPECT_EQ(seen.status, 200);
   EXPECT_FALSE(seen.upgrade);
+  EXPECT_EQ(seen.peer_ip, "192.0.2.9");
+  EXPECT_EQ(seen.user_agent, "TestAgent/1.0");
+  EXPECT_EQ(seen.referrer_host, "example.org");
+  EXPECT_EQ(seen.cf_connecting_ip, "203.0.113.7");
+  EXPECT_EQ(seen.cf_ipcountry, "US");
   EXPECT_GE(seen.elapsed, std::chrono::milliseconds(2));
   EXPECT_GT(seen.timestamp.time_since_epoch().count(), 0);
 }
 
+/** @brief Checks source-hint sanitization and duplicate rejection. */
+TEST(Plugins, RequestSourceSanitization) {
+  const auto request = parse_http_request(
+      "GET / HTTP/1.1\r\n"
+      "User-Agent: first\r\n"
+      "User-Agent: second\r\n"
+      "Referer: http://User@Example.NET:8080/a?b=1\r\n"
+      "CF-Connecting-IP: 203.0.113.7\r\n"
+      "CF-Connecting-IP: 203.0.113.8\r\n"
+      "CF-IPCountry: US\r\n"
+      "CF-IPCountry: CA\r\n\r\n");
+  ASSERT_TRUE(request.has_value());
+  const auto source =
+      ronfire::make_request_source(request.value(), "2001:db8::1");
+  EXPECT_EQ(source.peer_ip, "2001:db8::1");
+  EXPECT_EQ(source.user_agent, "first");
+  EXPECT_EQ(source.referrer_host, "");  // User information is rejected.
+  EXPECT_EQ(source.cf_connecting_ip, "");
+  EXPECT_EQ(source.cf_ipcountry, "");
+
+  const auto plain = parse_http_request(
+      "GET / HTTP/1.1\r\n"
+      "Referer: HTTPS://Example.ORG:8443/private?q=1\r\n\r\n");
+  ASSERT_TRUE(plain.has_value());
+  const auto plain_source = ronfire::make_request_source(plain.value(), "");
+  EXPECT_EQ(plain_source.referrer_host, "example.org");
+
+  for (const std::string referer :
+       {"ftp://example.org/file", "example.org/path", "https:///path",
+        "https://example.org"}) {
+    const auto parsed = parse_http_request(
+        "GET / HTTP/1.1\r\nReferer: " + referer + "\r\n\r\n");
+    ASSERT_TRUE(parsed.has_value()) << referer;
+    const auto value = ronfire::make_request_source(parsed.value(), "");
+    if (referer == "https://example.org") {
+      EXPECT_EQ(value.referrer_host, "example.org");
+    } else {
+      EXPECT_EQ(value.referrer_host, "") << referer;
+    }
+  }
+}
+
 /** @brief Checks unparsed-request placeholders and status-line parsing. */
 TEST(Plugins, ObservationFallbacksAndStatusParsing) {
+  ronfire::RequestSource source;
+  source.peer_ip = "203.0.113.9";
   const auto unparsed = ronfire::make_request_observation(
-      "", "", "", "", 400, Clock::now());
+      "", "", "", "", 400, Clock::now(), source);
   EXPECT_EQ(unparsed.method, "-");
   EXPECT_EQ(unparsed.path, "-");
   EXPECT_EQ(unparsed.host, "");
   EXPECT_EQ(unparsed.protocol, "-");
   EXPECT_EQ(unparsed.status, 400);
+  EXPECT_EQ(unparsed.peer_ip, "203.0.113.9");
+  EXPECT_EQ(unparsed.user_agent, "");
+  EXPECT_EQ(unparsed.referrer_host, "");
+  EXPECT_EQ(unparsed.cf_connecting_ip, "");
+  EXPECT_EQ(unparsed.cf_ipcountry, "");
 
   EXPECT_EQ(ronfire::response_status_code("HTTP/1.1 200 OK\r\n"), 200);
   EXPECT_EQ(ronfire::response_status_code("HTTP/1.0 101 Switching Protocols"),
@@ -530,7 +588,7 @@ TEST(Plugins, ObserverValidationAndFailureContainment) {
       "[plugin.throwing.main]\n[plugin.observer.main]\n", registry);
   EXPECT_EQ(routes.observer_count(), 2);
   EXPECT_NO_THROW(routes.observe(ronfire::make_request_observation(
-      "GET", "/", "", "HTTP/1.1", 200, Clock::now())));
+      "GET", "/", "", "HTTP/1.1", 200, Clock::now(), ronfire::RequestSource{})));
   ASSERT_EQ(recording->observations.size(), 1u);
   EXPECT_EQ(recording->observations.front().status, 200);
 }
@@ -565,6 +623,10 @@ TEST(Plugins, ObservesHttp1StaticResponse) {
     response = co_await ExchangeHttp1(
         client_fd,
         "GET /hello.txt?secret=1 HTTP/1.1\r\nHost: EXAMPLE.com:8443\r\n"
+        "User-Agent: HttpOne/1.0\r\n"
+        "Referer: https://ref.example/from?q=1\r\n"
+        "CF-Connecting-IP: 198.51.100.4\r\n"
+        "CF-IPCountry: DE\r\n"
         "Authorization: Bearer secret\r\nConnection: close\r\n\r\n");
     co_await WaitUntil(&server_done);
   };
@@ -579,6 +641,11 @@ TEST(Plugins, ObservesHttp1StaticResponse) {
   EXPECT_EQ(seen.protocol, "HTTP/1.1");
   EXPECT_EQ(seen.status, 200);
   EXPECT_FALSE(seen.upgrade);
+  EXPECT_EQ(seen.peer_ip, "");  // Unix socket peers have no IP address.
+  EXPECT_EQ(seen.user_agent, "HttpOne/1.0");
+  EXPECT_EQ(seen.referrer_host, "ref.example");
+  EXPECT_EQ(seen.cf_connecting_ip, "198.51.100.4");
+  EXPECT_EQ(seen.cf_ipcountry, "DE");
 }
 
 /** @brief Records an early method rejection before handler dispatch. */
@@ -655,6 +722,10 @@ TEST(Plugins, ObservesHttp1Redirect) {
     response = co_await ExchangeHttp1(
         client_fd,
         "GET /old?x=1 HTTP/1.1\r\nHost: example.test\r\n"
+        "User-Agent: RedirectAgent/2.0\r\n"
+        "Referer: http://From.Example/path\r\n"
+        "CF-Connecting-IP: 198.51.100.9\r\n"
+        "CF-IPCountry: NL\r\n"
         "Connection: close\r\n\r\n");
     co_await WaitUntil(&server_done);
   };
@@ -665,6 +736,10 @@ TEST(Plugins, ObservesHttp1Redirect) {
   EXPECT_EQ(observer->observations.front().path, "/old");
   EXPECT_EQ(observer->observations.front().host, "example.test");
   EXPECT_EQ(observer->observations.front().status, 308);
+  EXPECT_EQ(observer->observations.front().user_agent, "RedirectAgent/2.0");
+  EXPECT_EQ(observer->observations.front().referrer_host, "from.example");
+  EXPECT_EQ(observer->observations.front().cf_connecting_ip, "198.51.100.9");
+  EXPECT_EQ(observer->observations.front().cf_ipcountry, "NL");
 }
 
 /** @brief Records a malformed request that never produced a parsed request. */
@@ -738,7 +813,11 @@ TEST(Plugins, ObservesHttp2StaticResponse) {
         {":method", "GET"},
         {":scheme", "https"},
         {":authority", "H2.Example"},
-        {":path", "/missing?secret=1"}};
+        {":path", "/missing?secret=1"},
+        {"user-agent", "HttpTwo/3.0"},
+        {"referer", "https://ref.h2/from?q=1"},
+        {"cf-connecting-ip", "192.0.2.44"},
+        {"cf-ipcountry", "JP"}};
     result = co_await ExchangeHttp2(client_fd, fields);
     ::shutdown(client_fd, SHUT_RDWR);
     co_await WaitUntil(&server_done);
@@ -754,6 +833,11 @@ TEST(Plugins, ObservesHttp2StaticResponse) {
   EXPECT_EQ(seen.protocol, "HTTP/2");
   EXPECT_EQ(seen.status, 404);
   EXPECT_FALSE(seen.upgrade);
+  EXPECT_EQ(seen.peer_ip, "");  // Unix socket peers have no IP address.
+  EXPECT_EQ(seen.user_agent, "HttpTwo/3.0");
+  EXPECT_EQ(seen.referrer_host, "ref.h2");
+  EXPECT_EQ(seen.cf_connecting_ip, "192.0.2.44");
+  EXPECT_EQ(seen.cf_ipcountry, "JP");
 }
 
 /** @brief Checks that a missing config is allowed only when requested. */

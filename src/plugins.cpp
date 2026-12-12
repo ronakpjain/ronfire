@@ -48,6 +48,36 @@ std::string TrimAscii(std::string s) {
 }
 
 /**
+ * @param referer Raw Referer field value.
+ * @return Lowercase host for an @c http or @c https URL, ignoring user
+ *         information, port, path, and query; empty for any other value.
+ */
+std::string ReferrerHost(const std::string& referer) {
+  const std::string value = TrimAscii(referer);
+  const std::size_t scheme_end = value.find("://");
+  if (scheme_end == std::string::npos) {
+    return {};
+  }
+  std::string scheme = value.substr(0, scheme_end);
+  for (char& c : scheme) {
+    if (c >= 'A' && c <= 'Z') {
+      c = static_cast<char>(c + ('a' - 'A'));
+    }
+  }
+  if (scheme != "http" && scheme != "https") {
+    return {};
+  }
+  const std::size_t authority_start = scheme_end + 3;
+  const std::size_t authority_end =
+      value.find_first_of("/?#", authority_start);
+  const std::string authority =
+      value.substr(authority_start, authority_end == std::string::npos
+                                        ? std::string::npos
+                                        : authority_end - authority_start);
+  return normalize_authority_host(authority).value_or(std::string());
+}
+
+/**
  * @brief Reports a configuration error with its source line.
  * @param line One-based line number in the input.
  * @param message Explanation of the error.
@@ -220,10 +250,45 @@ int response_status_code(const std::string& status) {
   return code;
 }
 
+RequestSource make_request_source(const HttpRequest& request,
+                                  std::string peer_ip) {
+  RequestSource source;
+  source.peer_ip = std::move(peer_ip);
+  bool have_user_agent = false;
+  bool have_referer = false;
+  bool have_cf_connecting_ip = false;
+  bool have_cf_ipcountry = false;
+  for (const auto& [name, value] : request.headers) {
+    if (!have_user_agent && EqIgnoreCase(name, "user-agent")) {
+      source.user_agent = value;
+      have_user_agent = true;
+    } else if (!have_referer && EqIgnoreCase(name, "referer")) {
+      source.referrer_host = ReferrerHost(value);
+      have_referer = true;
+    } else if (EqIgnoreCase(name, "cf-connecting-ip")) {
+      // Conflicting hints are worse than no hint, so drop duplicates entirely.
+      if (have_cf_connecting_ip) {
+        source.cf_connecting_ip.clear();
+      } else {
+        source.cf_connecting_ip = value;
+        have_cf_connecting_ip = true;
+      }
+    } else if (EqIgnoreCase(name, "cf-ipcountry")) {
+      if (have_cf_ipcountry) {
+        source.cf_ipcountry.clear();
+      } else {
+        source.cf_ipcountry = value;
+        have_cf_ipcountry = true;
+      }
+    }
+  }
+  return source;
+}
+
 RequestObservation make_request_observation(
     const std::string& method, const std::string& path,
     const std::string& authority, std::string protocol, int status,
-    runtime::TimePoint started, bool upgrade) {
+    runtime::TimePoint started, const RequestSource& source, bool upgrade) {
   RequestObservation observation;
   observation.timestamp = std::chrono::system_clock::now();
   observation.method = method.empty() ? "-" : method;
@@ -242,15 +307,21 @@ RequestObservation make_request_observation(
         std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed);
   }
   observation.upgrade = upgrade;
+  observation.peer_ip = source.peer_ip;
+  observation.user_agent = source.user_agent;
+  observation.referrer_host = source.referrer_host;
+  observation.cf_connecting_ip = source.cf_connecting_ip;
+  observation.cf_ipcountry = source.cf_ipcountry;
   return observation;
 }
 
 RequestObservation make_request_observation(
     const HttpRequest& request, std::string protocol, int status,
-    runtime::TimePoint started, bool upgrade) {
-  return make_request_observation(request.method, request.path,
-                                  request.authority, std::move(protocol),
-                                  status, started, upgrade);
+    runtime::TimePoint started, std::string peer_ip, bool upgrade) {
+  return make_request_observation(
+      request.method, request.path, request.authority, std::move(protocol),
+      status, started, make_request_source(request, std::move(peer_ip)),
+      upgrade);
 }
 
 void RouteConfig::observe(const RequestObservation& observation) const {

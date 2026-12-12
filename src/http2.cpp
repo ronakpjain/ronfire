@@ -240,6 +240,7 @@ struct Stream {
   std::string method = "-";     ///< Parsed method, or a placeholder.
   std::string path = "-";       ///< Query-free parsed path, or a placeholder.
   std::string authority;        ///< Raw authority for host normalization.
+  RequestSource source;         ///< Peer and allowlisted header hints.
   bool observed = false;        ///< Whether the final decision was reported.
 
   // Opt-in request-body state. Reverse-proxy routes buffer a bounded body
@@ -464,6 +465,10 @@ class Http2Connection {
     routes_ = &routes;
     document_root_ = &document_root;
     cache_ = &cache;
+    if (routes.observer_count() != 0) {
+      // Observers are optional; derive the peer once per connection only then.
+      peer_ip_ = peer_ip_address(fd_);
+    }
     if (!co_await ReadPreface()) {
       co_return;
     }
@@ -677,6 +682,10 @@ class Http2Connection {
       it->second.id = stream_id;
       it->second.send_window = peer_initial_window_;
       it->second.started = runtime::Clock::now();
+      if (routes_ != nullptr && routes_->observer_count() != 0) {
+        // Keep the peer known even if HEADERS fail before a full capture.
+        it->second.source.peer_ip = peer_ip_;
+      }
     }
     return it->second;
   }
@@ -1121,6 +1130,8 @@ class Http2Connection {
       stream.method = request.value().method;
       stream.path = request.value().path;
       stream.authority = request.value().authority;
+      // Capture hints now: the request is moved into the handler below.
+      stream.source = make_request_source(request.value(), peer_ip_);
     }
 
     if (end_stream) {
@@ -1338,7 +1349,7 @@ class Http2Connection {
     stream.observed = true;
     routes_->observe(make_request_observation(
         stream.method, stream.path, stream.authority, "HTTP/2", status,
-        stream.started, false));
+        stream.started, stream.source, false));
   }
 
   /**
@@ -1522,6 +1533,7 @@ class Http2Connection {
   const DocumentRoot* document_root_ = nullptr;
   TtlCache* cache_ = nullptr;
   int notify_fd_ = -1;
+  std::string peer_ip_; ///< Numeric peer address, or empty without observers.
 
   HpackDecoder decoder_;
   std::string in_;

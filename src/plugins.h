@@ -40,10 +40,27 @@ class ConfigError : public std::exception {
 };
 
 /**
+ * @brief Sanitized client-source facts attached to one observation.
+ *
+ * Values come from the connected TCP peer and an allowlist of request
+ * headers. @ref cf_connecting_ip and @ref cf_ipcountry are unvalidated,
+ * client-supplied hints; never use them for authorization, routing, or rate
+ * limiting. No other headers are retained.
+ */
+struct RequestSource {
+  std::string peer_ip;          ///< Numeric TCP peer address, or empty for Unix sockets.
+  std::string user_agent;       ///< First User-Agent value, or empty.
+  std::string referrer_host;    ///< Normalized http(s) Referer host, or empty.
+  std::string cf_connecting_ip; ///< First CF-Connecting-IP hint; empty on duplicates.
+  std::string cf_ipcountry;     ///< First CF-IPCountry hint; empty on duplicates.
+};
+
+/**
  * @brief Sanitized facts reported once for a finalized request.
  *
- * The structure deliberately omits the query string, request headers, request
- * bodies, credentials, and upstream URLs. @ref host is passed through
+ * The structure deliberately omits the query string, request bodies,
+ * credentials, upstream URLs, and all headers except the allowlisted source
+ * hints in @ref RequestSource. @ref host is passed through
  * @ref normalize_authority_host, so it is a lowercase hostname without a port;
  * unparsed requests leave it empty. @ref method and @ref path use @c "-" when
  * the request could not be parsed.
@@ -57,6 +74,11 @@ struct RequestObservation {
   int status = 0;            ///< Numeric final response status, or 0 if unknown.
   std::chrono::nanoseconds elapsed{0}; ///< Elapsed request handling time.
   bool upgrade = false;      ///< Whether the final decision is a protocol upgrade.
+  std::string peer_ip;          ///< Numeric TCP peer address, or empty.
+  std::string user_agent;       ///< First User-Agent value, or empty.
+  std::string referrer_host;    ///< Normalized http(s) Referer host, or empty.
+  std::string cf_connecting_ip; ///< Untrusted CF-Connecting-IP hint, or empty.
+  std::string cf_ipcountry;     ///< Untrusted CF-IPCountry hint, or empty.
 };
 
 /**
@@ -439,6 +461,22 @@ class RouteConfig {
 int response_status_code(const std::string& status);
 
 /**
+ * @brief Extracts sanitized source hints from an already parsed request.
+ *
+ * Only @c User-Agent, the host of an @c http/@c https @c Referer, and the
+ * @c CF-Connecting-IP and @c CF-IPCountry hints are retained. Duplicate
+ * Cloudflare hints are dropped rather than choosing one. The Referer value
+ * contributes only its lowercase host: user information, port, query, and path
+ * are discarded, and other schemes or malformed values yield an empty host.
+ *
+ * @param request Parsed request whose headers are still available.
+ * @param peer_ip Numeric TCP peer address from @ref peer_ip_address.
+ * @return Sanitized source facts; missing or invalid values stay empty.
+ */
+RequestSource make_request_source(const HttpRequest& request,
+                                  std::string peer_ip = {});
+
+/**
  * @brief Builds one sanitized observation from low-level request fields.
  *
  * @param method Request method, or @c "-" for an unparsed request.
@@ -447,26 +485,32 @@ int response_status_code(const std::string& status);
  * @param protocol Wire protocol label.
  * @param status Numeric final response status, or 0 if unavailable.
  * @param started Monotonic time at which request handling began.
+ * @param source Sanitized peer and request-header hints.
  * @param upgrade Whether the final decision accepted a protocol upgrade.
  * @return Observation with an immutable timestamp and non-negative elapsed time.
  */
 RequestObservation make_request_observation(
     const std::string& method, const std::string& path,
     const std::string& authority, std::string protocol, int status,
-    runtime::TimePoint started, bool upgrade = false);
+    runtime::TimePoint started, const RequestSource& source,
+    bool upgrade = false);
 
 /**
  * @brief Builds one sanitized observation from a parsed request.
+ *
+ * Extracts the source hints from @p request before the caller can move it.
+ *
  * @param request Parsed request. Its @ref HttpRequest::path excludes the query.
  * @param protocol Wire protocol label, e.g. @c HTTP/2 for translated requests.
  * @param status Numeric final response status.
  * @param started Monotonic time at which request handling began.
+ * @param peer_ip Numeric TCP peer address from @ref peer_ip_address.
  * @param upgrade Whether the final decision accepted a protocol upgrade.
  * @return Observation with an immutable timestamp and non-negative elapsed time.
  */
 RequestObservation make_request_observation(
     const HttpRequest& request, std::string protocol, int status,
-    runtime::TimePoint started, bool upgrade = false);
+    runtime::TimePoint started, std::string peer_ip, bool upgrade = false);
 
 /**
  * @brief Validates a route as a slash-prefixed path without query or fragment.

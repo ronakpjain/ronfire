@@ -81,16 +81,19 @@ runtime::Task<bool> SendContinue(int fd, SSL* ssl) {
 
 void ObserveResponse(RouteConfig& routes, const HttpRequest* request,
                      const std::string& protocol, int status,
-                     runtime::TimePoint started, bool upgrade = false) {
+                     runtime::TimePoint started, const std::string& peer_ip,
+                     bool upgrade = false) {
   if (routes.observer_count() == 0) {
     return;
   }
   if (request != nullptr) {
-    routes.observe(make_request_observation(*request, protocol, status, started,
-                                            upgrade));
+    routes.observe(make_request_observation(*request, protocol, status,
+                                            started, peer_ip, upgrade));
   } else {
+    RequestSource source;
+    source.peer_ip = peer_ip;
     routes.observe(make_request_observation("-", "-", "", protocol, status,
-                                            started, upgrade));
+                                            started, source, upgrade));
   }
 }
 
@@ -111,6 +114,9 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
                                      const RedirectPolicy* redirect,
                                      const AsyncLogger& logger) {
   BufferedReader reader(fd, ssl);
+  // Observers are optional; derive the peer once per connection only then.
+  const std::string peer_ip =
+      routes.observer_count() == 0 ? std::string() : peer_ip_address(fd);
   for (;;) {
     auto deadline = runtime::Clock::now() + kRequestIdleTimeout;
     const auto read_started = runtime::Clock::now();
@@ -119,14 +125,14 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
     if (!request.has_value()) {
       switch (request.error().kind) {
         case RequestReadError::Kind::HeaderTooLarge: {
-          ObserveResponse(routes, nullptr, "HTTP/1.1", 431, read_started);
+          ObserveResponse(routes, nullptr, "HTTP/1.1", 431, read_started, peer_ip);
           co_await SendSimple(fd, ssl,
                               "HTTP/1.1 431 Request Header Fields Too Large\r\n",
                               "<h1>431 Request Header Fields Too Large</h1>");
           break;
         }
         case RequestReadError::Kind::Malformed: {
-          ObserveResponse(routes, nullptr, "HTTP/1.1", 400, read_started);
+          ObserveResponse(routes, nullptr, "HTTP/1.1", 400, read_started, peer_ip);
           logger.log("Malformed request: " + request.error().message);
           co_await SendSimple(fd, ssl, "HTTP/1.1 400 Bad Request\r\n",
                               "<h1>400 Bad Request</h1>");
@@ -138,7 +144,7 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
           break;
         }
         case RequestReadError::Kind::TimedOut: {
-          ObserveResponse(routes, nullptr, "HTTP/1.1", 408, read_started);
+          ObserveResponse(routes, nullptr, "HTTP/1.1", 408, read_started, peer_ip);
           co_await SendSimple(fd, ssl, "HTTP/1.1 408 Request Timeout\r\n",
                               "<h1>408 Request Timeout</h1>");
           break;
@@ -165,7 +171,7 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
       PrependConnection(redirected.response, keep_alive);
       ObserveResponse(routes, &parsed, parsed.version,
                       response_status_code(redirected.response.status),
-                      request_started);
+                      request_started, peer_ip);
       co_await send_response(fd, ssl, redirected.response, &logger);
       if (!keep_alive) {
         break;
@@ -182,7 +188,8 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
             : (parsed.method == "GET" || parsed.method == "HEAD");
 
     if (parsed.framing.unsupported_expectation) {
-      ObserveResponse(routes, &parsed, parsed.version, 417, request_started);
+      ObserveResponse(routes, &parsed, parsed.version, 417, request_started,
+                      peer_ip);
       co_await SendSimple(fd, ssl, "HTTP/1.1 417 Expectation Failed\r\n",
                           "<h1>417 Expectation Failed</h1>");
       break;
@@ -195,7 +202,8 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
       response.status = "HTTP/1.1 405 Method Not Allowed\r\n";
       response.headers = "Allow: GET, HEAD\r\nContent-Length: 0\r\n\r\n";
       PrependConnection(response, keep_alive);
-      ObserveResponse(routes, &parsed, parsed.version, 405, request_started);
+      ObserveResponse(routes, &parsed, parsed.version, 405, request_started,
+                      peer_ip);
       auto sent = co_await send_response(fd, ssl, response, &logger);
       if (!sent.has_value() || !sent.value()) {
         break;
@@ -214,7 +222,7 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
              *parsed.framing.content_length >
                  static_cast<std::uint64_t>(max_bytes))) {
           ObserveResponse(routes, &parsed, parsed.version, 413,
-                          request_started);
+                          request_started, peer_ip);
           co_await SendSimple(fd, ssl, "HTTP/1.1 413 Content Too Large\r\n",
                               "<h1>413 Content Too Large</h1>");
           break;
@@ -230,19 +238,19 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
           switch (body.error().kind) {
             case RequestBodyReadError::Kind::TooLarge:
               ObserveResponse(routes, &parsed, parsed.version, 413,
-                              request_started);
+                              request_started, peer_ip);
               co_await SendSimple(fd, ssl, "HTTP/1.1 413 Content Too Large\r\n",
                                   "<h1>413 Content Too Large</h1>");
               break;
             case RequestBodyReadError::Kind::TimedOut:
               ObserveResponse(routes, &parsed, parsed.version, 408,
-                              request_started);
+                              request_started, peer_ip);
               co_await SendSimple(fd, ssl, "HTTP/1.1 408 Request Timeout\r\n",
                                   "<h1>408 Request Timeout</h1>");
               break;
             case RequestBodyReadError::Kind::Malformed:
               ObserveResponse(routes, &parsed, parsed.version, 400,
-                              request_started);
+                              request_started, peer_ip);
               logger.log("Malformed request body: " + body.error().message);
               co_await SendSimple(fd, ssl, "HTTP/1.1 400 Bad Request\r\n",
                                   "<h1>400 Bad Request</h1>");
@@ -256,20 +264,23 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
         }
         parsed.body = std::move(body.value());
       } else if (parsed.framing.expects_continue) {
-        ObserveResponse(routes, &parsed, parsed.version, 417, request_started);
+        ObserveResponse(routes, &parsed, parsed.version, 417, request_started,
+                        peer_ip);
         co_await SendSimple(fd, ssl, "HTTP/1.1 417 Expectation Failed\r\n",
                             "<h1>417 Expectation Failed</h1>");
         break;
       }
     } else {
       if (parsed.framing.present) {
-        ObserveResponse(routes, &parsed, parsed.version, 400, request_started);
+        ObserveResponse(routes, &parsed, parsed.version, 400, request_started,
+                        peer_ip);
         co_await SendSimple(fd, ssl, "HTTP/1.1 400 Bad Request\r\n",
                             "<h1>400 Bad Request</h1>");
         break;
       }
       if (parsed.framing.expects_continue) {
-        ObserveResponse(routes, &parsed, parsed.version, 417, request_started);
+        ObserveResponse(routes, &parsed, parsed.version, 417, request_started,
+                        peer_ip);
         co_await SendSimple(fd, ssl, "HTTP/1.1 417 Expectation Failed\r\n",
                             "<h1>417 Expectation Failed</h1>");
         break;
@@ -282,7 +293,7 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
       UpgradeHandoff& handoff = *result.upgrade;
       ObserveResponse(routes, &parsed, parsed.version,
                       response_status_code(handoff.response_head),
-                      request_started, true);
+                      request_started, peer_ip, true);
       // Bytes buffered after the request head may already be WebSocket frames.
       if (!reader.buffered().empty()) {
         handoff.client_initial_bytes =
@@ -321,7 +332,8 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
     }
     PrependConnection(response, keep_alive);
     ObserveResponse(routes, &parsed, parsed.version,
-                    response_status_code(response.status), request_started);
+                    response_status_code(response.status), request_started,
+                    peer_ip);
     auto sent = co_await send_response(fd, ssl, response, &logger);
     if (!sent.has_value() || !sent.value()) {
       break;
