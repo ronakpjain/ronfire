@@ -361,11 +361,13 @@ upstream::Request BuildUpstreamRequest(const ReverseProxyConfig& config,
 
 /**
  * @brief Builds the final downstream response from an upstream response.
+ * @param config Validated backend settings, including cache header overrides.
  * @param request Original local request.
  * @param upstream_response Buffered upstream response.
  * @return Response preserving status and end-to-end fields, with local framing.
  */
-HttpResponse BuildDownstreamResponse(const PluginRequest& request,
+HttpResponse BuildDownstreamResponse(const ReverseProxyConfig& config,
+                                     const PluginRequest& request,
                                      const upstream::Response& upstream_response) {
   const std::string method = ToLower(request.method);
   const bool head = method == "head";
@@ -383,13 +385,21 @@ HttpResponse BuildDownstreamResponse(const PluginRequest& request,
   for (const auto& [name, value] : upstream_response.headers) {
     const std::string lower = ToLower(name);
     if (IsHopByHop(lower) || nominated.contains(lower) ||
-        lower == "content-length") {
+        lower == "content-length" ||
+        (config.cache_control.has_value() && lower == "cache-control") ||
+        (config.vary.has_value() && lower == "vary")) {
       continue;
     }
     headers += name;
     headers += ": ";
     headers += value;
     headers += "\r\n";
+  }
+  if (config.cache_control.has_value()) {
+    headers += "Cache-Control: " + *config.cache_control + "\r\n";
+  }
+  if (config.vary.has_value()) {
+    headers += "Vary: " + *config.vary + "\r\n";
   }
   if (head || upstream_response.status == 304) {
     // Preserve the representation length while sending no body.
@@ -411,12 +421,13 @@ HttpResponse BuildDownstreamResponse(const PluginRequest& request,
 
 /**
  * @brief Builds response headers for an upstream body that will be streamed.
+ * @param config Validated backend settings, including cache header overrides.
  * @param request Original local request.
  * @param upstream_response Upstream head and body producer.
  * @return Response with early headers and framing metadata.
  */
 HttpResponse BuildDownstreamStreamResponse(
-    const PluginRequest& request,
+    const ReverseProxyConfig& config, const PluginRequest& request,
     const upstream::StreamResponse& upstream_response) {
   const std::string method = ToLower(request.method);
   const bool head = method == "head";
@@ -432,13 +443,21 @@ HttpResponse BuildDownstreamStreamResponse(
   for (const auto& [name, value] : upstream_response.headers) {
     const std::string lower = ToLower(name);
     if (IsHopByHop(lower) || nominated.contains(lower) ||
-        lower == "content-length") {
+        lower == "content-length" ||
+        (config.cache_control.has_value() && lower == "cache-control") ||
+        (config.vary.has_value() && lower == "vary")) {
       continue;
     }
     headers += name;
     headers += ": ";
     headers += value;
     headers += "\r\n";
+  }
+  if (config.cache_control.has_value()) {
+    headers += "Cache-Control: " + *config.cache_control + "\r\n";
+  }
+  if (config.vary.has_value()) {
+    headers += "Vary: " + *config.vary + "\r\n";
   }
 
   if (upstream_response.no_body) {
@@ -704,13 +723,13 @@ class ReverseProxyHandler final : public PluginHandler {
       if (!result.has_value()) {
         co_return GatewayError(result.error(), head);
       }
-      co_return BuildDownstreamStreamResponse(request, result.value());
+      co_return BuildDownstreamStreamResponse(config_, request, result.value());
     }
     auto result = co_await upstream::perform(origin_, upstream_request);
     if (!result.has_value()) {
       co_return GatewayError(result.error(), head);
     }
-    co_return BuildDownstreamResponse(request, result.value());
+    co_return BuildDownstreamResponse(config_, request, result.value());
   }
 
   /**
@@ -775,7 +794,7 @@ class ReverseProxyHandler final : public PluginHandler {
         result.response = GatewayError(response.error(), head);
         co_return result;
       }
-      result.response = BuildDownstreamResponse(request, response.value());
+      result.response = BuildDownstreamResponse(config_, request, response.value());
       co_return result;
     }
     result.response = ErrorResponse(
@@ -795,7 +814,8 @@ std::shared_ptr<PluginHandler> ReverseProxyFactory::build(
     const std::map<std::string, std::string>& fields) {
   static const std::set<std::string> kAllowed = {
       "prefix", "host", "url", "timeout_seconds", "max_request_body_bytes",
-      "max_response_bytes", "streaming", "auth_sha256", "auth_realm"};
+      "max_response_bytes", "streaming", "auth_sha256", "auth_realm",
+      "cache_control", "vary"};
   for (const auto& [field, value] : fields) {
     (void)value;
     if (!kAllowed.contains(field)) {
@@ -848,6 +868,20 @@ std::shared_ptr<PluginHandler> ReverseProxyFactory::build(
     } else {
       throw ConfigError("reverse_proxy streaming must be true or false");
     }
+  }
+  if (const auto it = fields.find("cache_control"); it != fields.end()) {
+    if (it->second.empty()) {
+      throw ConfigError("reverse_proxy cache_control must not be empty");
+    }
+    validate_header_value(it->second);
+    config.cache_control = it->second;
+  }
+  if (const auto it = fields.find("vary"); it != fields.end()) {
+    if (it->second.empty()) {
+      throw ConfigError("reverse_proxy vary must not be empty");
+    }
+    validate_header_value(it->second);
+    config.vary = it->second;
   }
   config.auth = auth::ParseBasicAuthFields(fields, "reverse_proxy");
   return std::make_shared<ReverseProxyHandler>(std::move(config),

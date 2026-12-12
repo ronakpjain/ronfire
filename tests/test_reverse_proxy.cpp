@@ -446,7 +446,8 @@ TEST(ReverseProxy, ConfigValidation) {
       "[plugin.reverse_proxy.api]\nprefix = /\nhost = Example.COM\n"
       "url = https://example.com/base?origin=1\ntimeout_seconds = 1\n"
       "max_request_body_bytes = 1\nmax_response_bytes = 1\n"
-      "streaming = true\n"));
+      "streaming = true\ncache_control = public, max-age=60\n"
+      "vary = Accept-Encoding\n"));
   const auto bad = [](const std::string& text) {
     try {
       ronfire::RouteConfig::parse(text);
@@ -481,6 +482,14 @@ TEST(ReverseProxy, ConfigValidation) {
   EXPECT_TRUE(bad("[plugin.reverse_proxy.api]\nprefix = /api\n"
                   "url = http://127.0.0.1/\ntimeout_seconds = 0\n"
                   "max_request_body_bytes = 1\nmax_response_bytes = 1\n"));
+  EXPECT_TRUE(bad("[plugin.reverse_proxy.api]\nprefix = /api\n"
+                  "url = http://127.0.0.1/\ntimeout_seconds = 1\n"
+                  "max_request_body_bytes = 1\nmax_response_bytes = 1\n"
+                  "cache_control =\n"));
+  EXPECT_TRUE(bad("[plugin.reverse_proxy.api]\nprefix = /api\n"
+                  "url = http://127.0.0.1/\ntimeout_seconds = 1\n"
+                  "max_request_body_bytes = 1\nmax_response_bytes = 1\n"
+                  "vary =\n"));
 }
 
 /** @brief Validates auth verifier, realm, and opt-in field combinations. */
@@ -730,6 +739,64 @@ TEST(ReverseProxy, ForwardsRequestAndResponse) {
   EXPECT_EQ(captured.find("X-Forwarded-For"), std::string::npos);
   EXPECT_NE(captured.find("payload"), std::string::npos);
   EXPECT_EQ(server.accepted.load(), 1);
+}
+
+/** @brief Replaces upstream cache headers with configured values. */
+TEST(ReverseProxy, CacheHeadersOverrideUpstream) {
+  UpstreamServer server;
+  std::string captured;
+  const std::string response =
+      "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+      "Cache-Control: private, max-age=1\r\nVary: Origin\r\n\r\nok";
+  auto scenario = [&]() -> Task<std::string> {
+    EventLoop::current()->spawn(ServeOnce(&server, response, &captured));
+    auto result = co_await Dispatch(
+        ConfigText("/", "", server.url()) +
+            "cache_control = public, max-age=600\n"
+            "vary = Accept-Encoding\n",
+        "GET /asset HTTP/1.1\r\nHost: local\r\n\r\n");
+    if (!result.has_value()) {
+      co_return std::string();
+    }
+    co_return result->headers;
+  };
+  const std::string headers = block_on(scenario());
+  EXPECT_NE(headers.find("Cache-Control: public, max-age=600\r\n"),
+            std::string::npos);
+  EXPECT_NE(headers.find("Vary: Accept-Encoding\r\n"), std::string::npos);
+  EXPECT_EQ(headers.find("private, max-age=1"), std::string::npos);
+  EXPECT_EQ(headers.find("Vary: Origin"), std::string::npos);
+}
+
+/** @brief Replaces cache headers while streaming an upstream body. */
+TEST(ReverseProxy, StreamingCacheHeadersOverrideUpstream) {
+  UpstreamServer server;
+  std::string captured;
+  const std::string response =
+      "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+      "Cache-Control: private\r\nVary: Origin\r\n\r\nok";
+  auto scenario = [&]() -> Task<bool> {
+    EventLoop::current()->spawn(ServeOnce(&server, response, &captured));
+    auto result = co_await Dispatch(
+        ConfigText("/", "", server.url(), "1048576", true) +
+            "cache_control = no-store\nvary = Accept-Encoding\n",
+        "GET /asset HTTP/1.1\r\nHost: local\r\n\r\n");
+    if (!result.has_value() || result->stream == nullptr ||
+        result->headers.find("Cache-Control: no-store\r\n") ==
+            std::string::npos ||
+        result->headers.find("Vary: Accept-Encoding\r\n") == std::string::npos ||
+        result->headers.find("private") != std::string::npos ||
+        result->headers.find("Vary: Origin") != std::string::npos) {
+      co_return false;
+    }
+    for (;;) {
+      auto chunk = co_await result->stream->next();
+      if (!chunk.has_value()) co_return false;
+      if (chunk.value().end) break;
+    }
+    co_return true;
+  };
+  EXPECT_TRUE(block_on(scenario()));
 }
 
 /** @brief Preserves configured origin query parameters when the client sends none. */

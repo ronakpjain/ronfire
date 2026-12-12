@@ -24,6 +24,8 @@ struct ReverseProxyConfig {
   std::size_t max_request_body_bytes = 0; ///< Maximum buffered request body.
   std::size_t max_response_bytes = 0; ///< Maximum buffered upstream body; ignored when streaming.
   bool streaming = false; ///< Whether to stream response bodies instead of buffering.
+  std::optional<std::string> cache_control; ///< Downstream Cache-Control override.
+  std::optional<std::string> vary;          ///< Downstream Vary override.
   std::optional<auth::BasicConfig> auth; ///< Optional HTTP Basic protection.
 };
 
