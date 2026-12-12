@@ -40,6 +40,45 @@ class ConfigError : public std::exception {
 };
 
 /**
+ * @brief Sanitized facts reported once for a finalized request.
+ *
+ * The structure deliberately omits the query string, request headers, request
+ * bodies, credentials, and upstream URLs. @ref host is passed through
+ * @ref normalize_authority_host, so it is a lowercase hostname without a port;
+ * unparsed requests leave it empty. @ref method and @ref path use @c "-" when
+ * the request could not be parsed.
+ */
+struct RequestObservation {
+  std::chrono::system_clock::time_point timestamp; ///< Wall-clock decision time.
+  std::string method;        ///< Request method, or @c "-" when unparsed.
+  std::string path;          ///< Query-free request path, or @c "-" when unparsed.
+  std::string host;          ///< Normalized hostname, or empty when unavailable.
+  std::string protocol;      ///< @c HTTP/1.0, @c HTTP/1.1, or @c HTTP/2.
+  int status = 0;            ///< Numeric final response status, or 0 if unknown.
+  std::chrono::nanoseconds elapsed{0}; ///< Elapsed request handling time.
+  bool upgrade = false;      ///< Whether the final decision is a protocol upgrade.
+};
+
+/**
+ * @brief Receives one sanitized observation per final response decision.
+ *
+ * Server code invokes observers after choosing the response (including local
+ * errors, static files, proxy results, and accepted upgrades), before sending
+ * it. Implementations must not throw and must be safe to call from every
+ * serving thread. A process may run several listeners, and observers are
+ * shared by all of them.
+ */
+class RequestObserver {
+ public:
+  virtual ~RequestObserver() = default;
+  /**
+   * @brief Consumes one final request observation.
+   * @param observation Sanitized request and response facts.
+   */
+  virtual void observe(const RequestObservation& observation) = 0;
+};
+
+/**
  * @brief Parsed request data passed to a compiled handler.
  */
 struct PluginRequest {
@@ -211,10 +250,39 @@ class PluginFactory {
    * @param fields Parsed key/value pairs for this instance.
    * @return A non-null handler for the configured route.
    * @throws ConfigError If the fields cannot configure a handler.
+   * @note Observer-only factories never have this method called.
    */
   virtual std::shared_ptr<PluginHandler> build(
       const std::string& instance,
-      const std::map<std::string, std::string>& fields) = 0;
+      const std::map<std::string, std::string>& fields) {
+    (void)instance;
+    (void)fields;
+    throw ConfigError("plugin does not build route handlers");
+  }
+  /**
+   * @return Whether this factory creates observers instead of route handlers.
+   *
+   * An observer-only section opts a process-wide observer into request
+   * reporting. It owns no route, so it cannot conflict with route paths.
+   */
+  virtual bool observer_only() const { return false; }
+  /**
+   * @brief Builds one observer from an instance name and its fields.
+   *
+   * This is called only when @ref observer_only returns true.
+   *
+   * @param instance Instance identifier from the section header.
+   * @param fields Parsed key/value pairs for this instance.
+   * @return A non-null observer retained for the process lifetime.
+   * @throws ConfigError If the fields cannot configure an observer.
+   */
+  virtual std::shared_ptr<RequestObserver> build_observer(
+      const std::string& instance,
+      const std::map<std::string, std::string>& fields) {
+    (void)instance;
+    (void)fields;
+    return nullptr;
+  }
 };
 
 /**
@@ -340,6 +408,15 @@ class RouteConfig {
   std::size_t route_count() const {
     return exact_routes_.size() + prefix_routes_.size();
   }
+  /** @return Number of configured request observers. */
+  std::size_t observer_count() const { return observers_.size(); }
+  /**
+   * @brief Reports one final request decision to every configured observer.
+   *
+   * Observer failures are contained and never affect request serving.
+   * @param observation Sanitized request and response facts.
+   */
+  void observe(const RequestObservation& observation) const;
 
  private:
   struct RegisteredRoute {
@@ -349,9 +426,47 @@ class RouteConfig {
   };
   std::vector<RegisteredRoute> exact_routes_;
   std::vector<RegisteredRoute> prefix_routes_;
+  std::vector<std::shared_ptr<RequestObserver>> observers_;
   friend runtime::Task<std::optional<HttpResponse>> dispatch_request(
       RouteConfig&, const HttpRequest&, TtlCache&);
 };
+
+/**
+ * @brief Extracts the numeric status from an HTTP/1-style status line.
+ * @param status Complete status line, optionally followed by more headers.
+ * @return The three-digit status code, or 0 when no code is present.
+ */
+int response_status_code(const std::string& status);
+
+/**
+ * @brief Builds one sanitized observation from low-level request fields.
+ *
+ * @param method Request method, or @c "-" for an unparsed request.
+ * @param path Query-free request path, or @c "-" for an unparsed request.
+ * @param authority Raw Host or @c :authority value; normalized for the result.
+ * @param protocol Wire protocol label.
+ * @param status Numeric final response status, or 0 if unavailable.
+ * @param started Monotonic time at which request handling began.
+ * @param upgrade Whether the final decision accepted a protocol upgrade.
+ * @return Observation with an immutable timestamp and non-negative elapsed time.
+ */
+RequestObservation make_request_observation(
+    const std::string& method, const std::string& path,
+    const std::string& authority, std::string protocol, int status,
+    runtime::TimePoint started, bool upgrade = false);
+
+/**
+ * @brief Builds one sanitized observation from a parsed request.
+ * @param request Parsed request. Its @ref HttpRequest::path excludes the query.
+ * @param protocol Wire protocol label, e.g. @c HTTP/2 for translated requests.
+ * @param status Numeric final response status.
+ * @param started Monotonic time at which request handling began.
+ * @param upgrade Whether the final decision accepted a protocol upgrade.
+ * @return Observation with an immutable timestamp and non-negative elapsed time.
+ */
+RequestObservation make_request_observation(
+    const HttpRequest& request, std::string protocol, int status,
+    runtime::TimePoint started, bool upgrade = false);
 
 /**
  * @brief Validates a route as a slash-prefixed path without query or fragment.

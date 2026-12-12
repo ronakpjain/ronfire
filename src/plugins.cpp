@@ -194,6 +194,75 @@ std::optional<std::shared_ptr<PluginFactory>> PluginRegistry::factory(
   return it->second;
 }
 
+// --- observations ------------------------------------------------------------
+
+int response_status_code(const std::string& status) {
+  const std::size_t space = status.find(' ');
+  if (space == std::string::npos) {
+    return 0;
+  }
+  const std::size_t at = space + 1;
+  if (at + 3 > status.size()) {
+    return 0;
+  }
+  int code = 0;
+  for (std::size_t i = 0; i < 3; ++i) {
+    const char c = status[at + i];
+    if (c < '0' || c > '9') {
+      return 0;
+    }
+    code = code * 10 + (c - '0');
+  }
+  if (at + 3 < status.size() && status[at + 3] >= '0' &&
+      status[at + 3] <= '9') {
+    return 0;
+  }
+  return code;
+}
+
+RequestObservation make_request_observation(
+    const std::string& method, const std::string& path,
+    const std::string& authority, std::string protocol, int status,
+    runtime::TimePoint started, bool upgrade) {
+  RequestObservation observation;
+  observation.timestamp = std::chrono::system_clock::now();
+  observation.method = method.empty() ? "-" : method;
+  observation.path = path.empty() ? "-" : path;
+  if (!authority.empty()) {
+    if (const auto host = normalize_authority_host(authority);
+        host.has_value()) {
+      observation.host = *host;
+    }
+  }
+  observation.protocol = protocol.empty() ? "-" : std::move(protocol);
+  observation.status = status;
+  const auto elapsed = runtime::Clock::now() - started;
+  if (elapsed > decltype(elapsed)::zero()) {
+    observation.elapsed =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed);
+  }
+  observation.upgrade = upgrade;
+  return observation;
+}
+
+RequestObservation make_request_observation(
+    const HttpRequest& request, std::string protocol, int status,
+    runtime::TimePoint started, bool upgrade) {
+  return make_request_observation(request.method, request.path,
+                                  request.authority, std::move(protocol),
+                                  status, started, upgrade);
+}
+
+void RouteConfig::observe(const RequestObservation& observation) const {
+  for (const auto& observer : observers_) {
+    try {
+      observer->observe(observation);
+    } catch (...) {
+      // Observers must not affect serving; a failing logger is contained here.
+    }
+  }
+}
+
 // --- validators --------------------------------------------------------------
 
 void validate_route_path(const std::string& path) {
@@ -328,6 +397,19 @@ RouteConfig RouteConfig::parse_with_registry(
     auto factory = registry.factory(section.plugin);
     if (!factory.has_value()) {
       ThrowLine(section.line, "unknown plugin: " + section.plugin);
+    }
+    if ((*factory)->observer_only()) {
+      std::shared_ptr<RequestObserver> observer;
+      try {
+        observer = (*factory)->build_observer(section.instance, section.fields);
+      } catch (const ConfigError& error) {
+        ThrowLine(section.line, error.what());
+      }
+      if (observer == nullptr) {
+        ThrowLine(section.line, "observer factory returned no observer");
+      }
+      result.observers_.push_back(std::move(observer));
+      continue;
     }
     std::shared_ptr<PluginHandler> handler;
     try {
