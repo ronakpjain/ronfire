@@ -1,8 +1,4 @@
-# Example out-of-tree ronfire plugin.
-#
-# Build it into ronfire from the ronfire source tree:
-#   cmake -S . -B build-plugins -DRONFIRE_PLUGIN_DIRS=examples/hello_plugin
-#   cmake --build build-plugins --parallel
+# Configure ronfire with -DRONFIRE_PLUGIN_DIRS=examples/hello_plugin.
 
 if(NOT COMMAND ronfire_plugin)
   message(FATAL_ERROR

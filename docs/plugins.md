@@ -409,16 +409,13 @@ timeout semantics.
 
 ## Add a compiled-in plugin
 
-Plugins are compiled into the server, but they do not have to live in the
-ronfire source tree and the project does not need to be forked. Point
-`RONFIRE_PLUGIN_DIRS` at one or more plugin directories. Each directory is
-added to the build, and its explicit registration function is called while
-`PluginRegistry::with_builtins()` assembles the registry. There is no dynamic
-loading and no static initializer.
+Plugins are compiled in but can live outside the ronfire tree. List their
+directories in `RONFIRE_PLUGIN_DIRS`; no fork is needed. Registration is an
+explicit function call from `PluginRegistry::with_builtins()`, not a dynamic
+load or a static initializer.
 
-A plugin directory can be a checkout of its own repository. It contains its
-sources and a `CMakeLists.txt` that calls the `ronfire_plugin()` helper
-provided by the ronfire build:
+Each plugin directory needs a `CMakeLists.txt` using the `ronfire_plugin()`
+helper:
 
 ```cmake
 ronfire_plugin(ronfire_hello_plugin
@@ -426,17 +423,12 @@ ronfire_plugin(ronfire_hello_plugin
   REGISTER ronfire_plugin_register_hello)
 ```
 
-`SOURCES` and `REGISTER` are required. `REGISTER` names the function that adds
-factories to the registry; it must be a C identifier and must be unique across
-plugins. The target name must also be unique. Add optional extra link targets
-with `LIBRARIES`. The helper links `ronfire_routes`, which supplies the public
-plugin headers and their dependencies.
+`SOURCES` and `REGISTER` are required. `REGISTER` must be a unique C
+identifier, target names must be unique, and `LIBRARIES` optionally adds link
+targets. The helper links `ronfire_routes` for the plugin API.
 
 Implement `PluginFactory` and `PluginHandler` from
-[`src/plugins.h`](../src/plugins.h). The factory validates one instance's
-fields and returns a handler. The handler exposes its route and returns a
-buffered `HttpResponse` from its `dispatch()` coroutine. Then define the
-registration function with C linkage:
+[`src/plugins.h`](../src/plugins.h), then define the registration function:
 
 ```cpp
 extern "C" void ronfire_plugin_register_hello(
@@ -445,21 +437,12 @@ extern "C" void ronfire_plugin_register_hello(
 }
 ```
 
-CMake generates a header and source that declare every `REGISTER` function and
-call all of them from `RegisterExternalPlugins()`. `with_builtins()` invokes
-that function after registering the built-in `proxy` and `reverse_proxy`
-factories and before the configuration file is parsed. Registration therefore
-runs once at startup in a fixed order and never depends on global
-constructors. Keep plugin state in factory and handler objects; do not
-register factories from static initializers.
+CMake generates the declarations and calls every registration function in list
+order. [`examples/hello_plugin`](../examples/hello_plugin) is a working
+`/hello` example.
 
-[`examples/hello_plugin`](../examples/hello_plugin) is a complete, working
-example with a `/hello` route.
-
-### Build and run
-
-From the ronfire source tree, list plugin directories relative to the tree or
-with absolute paths. Separate multiple directories with semicolons:
+Build from the ronfire tree. Paths may be relative or absolute and are
+semicolon-separated:
 
 ```sh
 cmake -S . -B build-plugins \
@@ -468,12 +451,8 @@ cmake -S . -B build-plugins \
 cmake --build build-plugins --parallel
 ```
 
-Every listed directory must contain a `CMakeLists.txt`; configuration fails
-otherwise. Changing `RONFIRE_PLUGIN_DIRS` or a plugin's CMake files triggers a
-reconfigure, so no ronfire source file needs editing. Keep a plugin build tree
-separate from a normal `build/` directory when switching plugin sets.
-
-Configure the example plugin with `[plugin.hello.INSTANCE]`:
+Every entry must contain a `CMakeLists.txt`; configuration fails otherwise.
+Use a separate build tree per plugin set.
 
 ```ini
 # ronfire-hello.conf
@@ -487,17 +466,9 @@ message = Hello from the example plugin!
 curl --fail --unix-socket /tmp/ronfire.sock http://localhost/hello
 ```
 
-```text
-Hello from the example plugin!
-```
-
-The shared dispatch code applies range and `HEAD` handling to ordinary plugin
-responses. Override `response_is_final()` on a handler that produces complete
-responses of its own, or `host()` and `is_prefix_route()` when the route needs
-host matching or prefix semantics. Unknown plugin names, fields, instances,
-target names, registration functions, and duplicate routes remain
-configuration errors.
+Shared dispatch applies range and `HEAD` to ordinary responses. Override
+`response_is_final()`, `host()`, or `is_prefix_route()` when needed.
 
 [`src/plugins/proxy.cpp`](../src/plugins/proxy.cpp) shows a full built-in
-factory and handler. [`tests/test_plugins.cpp`](../tests/test_plugins.cpp)
-shows how to exercise a factory through the registry and route configuration.
+plugin; [`tests/test_plugins.cpp`](../tests/test_plugins.cpp) shows registry
+and config tests.

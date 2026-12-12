@@ -1,10 +1,6 @@
 # Out-of-tree plugin builds for ronfire.
-#
-# A plugin directory listed in RONFIRE_PLUGIN_DIRS builds one static library
-# through ronfire_plugin(). Registration is an explicit function call: the
-# generated registrar declares each REGISTER function and calls it from
-# RegisterExternalPlugins(), which with_builtins() invokes during startup.
-# Nothing runs at static-initialization time.
+# A listed directory builds one static library; its REGISTER function is
+# called explicitly from RegisterExternalPlugins() during startup.
 
 include_guard(GLOBAL)
 
@@ -27,19 +23,10 @@ function(_ronfire_write_if_different path content)
   file(WRITE "${path}" "${content}")
 endfunction()
 
-# ronfire_plugin(<target>
-#   SOURCES <file>...
-#   REGISTER <function>
+# ronfire_plugin(<target> SOURCES <file>... REGISTER <function>
 #   [LIBRARIES <target>...])
-#
-# Declares one plugin static library from an external plugin's CMakeLists.txt.
-# <function> must be defined by the plugin with C linkage and this signature:
-#
+# <function> must use C linkage:
 #   extern "C" void <function>(ronfire::PluginRegistry& registry);
-#
-# The function is called once while the built-in registry is assembled. The
-# helper links ronfire_routes for the public plugin headers and any optional
-# <LIBRARIES>.
 function(ronfire_plugin name)
   cmake_parse_arguments(PARSE_ARGV 1 ARG "" "REGISTER" "SOURCES;LIBRARIES")
   if(ARG_UNPARSED_ARGUMENTS)
@@ -75,9 +62,8 @@ function(ronfire_plugin name)
   set_property(GLOBAL APPEND PROPERTY RONFIRE_PLUGIN_REGISTRATIONS ${ARG_REGISTER})
 endfunction()
 
-# Generates the registrar and attaches the external libraries to
-# ronfire_reverse_proxy. Call once, after every plugin directory and every
-# ronfire target it links has been defined.
+# Generates the registrar and links the plugin libraries into
+# ronfire_reverse_proxy.
 function(ronfire_generate_plugin_registry)
   get_property(targets GLOBAL PROPERTY RONFIRE_PLUGIN_TARGETS)
   get_property(registrations GLOBAL PROPERTY RONFIRE_PLUGIN_REGISTRATIONS)
