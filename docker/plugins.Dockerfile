@@ -1,20 +1,20 @@
 # syntax=docker/dockerfile:1.7
-# Container image with out-of-tree plugins compiled in. Build from the ronfire
-# source root and pass each plugin checkout as a named build context:
+# Container image with out-of-tree plugins compiled in.
 #
-#   docker build -f docker/plugins.Dockerfile \
-#     --build-context plugins=/path/to/plugin-repo \
+# The build context must contain both checkouts:
+#   context/ronfire/   ronfire source root
+#   context/plugins/   one directory per plugin, each with a CMakeLists.txt
+#
+#   docker build -f context/ronfire/docker/plugins.Dockerfile \
 #     --build-arg RONFIRE_PLUGIN_DIRS=/src/plugins \
-#     -t ronfire:with-plugins .
-#
-# RONFIRE_PLUGIN_DIRS paths are relative to the plugin context root.
+#     -t ronfire:with-plugins context
 
 FROM alpine:3.22 AS builder
 
 RUN apk add --no-cache build-base cmake openssl-dev
 
-COPY . /src/ronfire
-COPY --from=plugins / /src/plugins
+COPY ronfire /src/ronfire
+COPY plugins /src/plugins
 
 ARG RONFIRE_PLUGIN_DIRS=""
 RUN test -n "$RONFIRE_PLUGIN_DIRS"
