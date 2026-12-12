@@ -1,5 +1,3 @@
-/** @file hello_plugin.cpp @brief Minimal out-of-tree ronfire plugin example. */
-
 #include <map>
 #include <memory>
 #include <string>
@@ -13,13 +11,8 @@ constexpr const char* kDefaultRoute = "/hello";
 constexpr const char* kDefaultMessage = "hello from an external plugin\n";
 constexpr const char* kContentType = "text/plain; charset=utf-8";
 
-/** @brief Returns a fixed plain-text body on one exact route. */
 class HelloHandler final : public ronfire::PluginHandler {
  public:
-  /**
-   * @param route Exact request path owned by this handler.
-   * @param message Body text returned for GET and HEAD requests.
-   */
   HelloHandler(std::string route, std::string message)
       : route_(std::move(route)), message_(std::move(message)) {}
 
@@ -41,7 +34,6 @@ class HelloHandler final : public ronfire::PluginHandler {
   std::string message_;
 };
 
-/** @brief Validates one `[plugin.hello.INSTANCE]` section. */
 class HelloFactory final : public ronfire::PluginFactory {
  public:
   std::shared_ptr<ronfire::PluginHandler> build(
@@ -71,7 +63,6 @@ class HelloFactory final : public ronfire::PluginFactory {
 
 }  // namespace
 
-// Called by the generated registrar from PluginRegistry::with_builtins().
 extern "C" void ronfire_plugin_register_hello(
     ronfire::PluginRegistry& registry) {
   registry.register_plugin("hello", std::make_shared<HelloFactory>());
