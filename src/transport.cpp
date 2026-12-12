@@ -2,6 +2,7 @@
 
 #include "transport.h"
 
+#include <arpa/inet.h>
 #include <netinet/in.h>
 
 #include <poll.h>
@@ -33,8 +34,38 @@ void AsyncLogger::log(const std::string& message) const {
   std::fflush(stderr);
 }
 
-runtime::Expected<int> create_socket(const std::string& socket_path) {
-  ::unlink(socket_path.c_str());
+std::string peer_ip_address(int fd) {
+  sockaddr_storage address{};
+  socklen_t length = sizeof(address);
+  if (::getpeername(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
+    return {};
+  }
+  char text[INET6_ADDRSTRLEN] = {};
+  if (address.ss_family == AF_INET) {
+    const auto* ipv4 = reinterpret_cast<const sockaddr_in*>(&address);
+    if (::inet_ntop(AF_INET, &ipv4->sin_addr, text, sizeof(text)) == nullptr) {
+      return {};
+    }
+    return text;
+  }
+  if (address.ss_family != AF_INET6) {
+    return {};
+  }
+  const auto* ipv6 = reinterpret_cast<const sockaddr_in6*>(&address);
+  const void* bytes = &ipv6->sin6_addr;
+  int family = AF_INET6;
+  // A dual-stack IPv6 listener reports IPv4 clients as mapped addresses.
+  if (IN6_IS_ADDR_V4MAPPED(&ipv6->sin6_addr)) {
+    bytes = &ipv6->sin6_addr.s6_addr[12];
+    family = AF_INET;
+  }
+  if (::inet_ntop(family, bytes, text, sizeof(text)) == nullptr) {
+    return {};
+  }
+  return text;
+}
+
+runtime::Expected<int> create_socket(const std::string& socket_path) {  ::unlink(socket_path.c_str());
   const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0) {
     return runtime::Expected<int>::fail(runtime::IoError{errno, false});

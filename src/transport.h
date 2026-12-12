@@ -54,6 +54,18 @@ runtime::Expected<int> create_socket(const std::string& socket_path);
 runtime::Expected<int> create_tcp_socket(int port);
 
 /**
+ * @brief Reports the numeric IP address of a connected socket's peer.
+ *
+ * Uses @c getpeername(2) and formats the address without a port, brackets, or
+ * zone identifier. IPv4-mapped IPv6 peers are reported as IPv4. Unix-domain
+ * sockets, unconnected descriptors, and failures all yield an empty string.
+ *
+ * @param fd Borrowed connected descriptor.
+ * @return The numeric peer address, or empty when unavailable.
+ */
+std::string peer_ip_address(int fd);
+
+/**
  * @brief Accepts one connection, waiting for readiness if needed.
  * @param listener_fd Borrowed non-blocking listener.
  * @param deadline Absolute readiness deadline, or @c nullopt to wait indefinitely.

@@ -166,6 +166,46 @@ TEST(Transport, BindSendReceive) {
   ::unlink(path.c_str());
 }
 
+/** @brief Resolves numeric IPv4/IPv6 peer addresses and empty Unix peers. */
+TEST(Transport, PeerIpAddress) {
+  SocketPair pair;
+  EXPECT_EQ(ronfire::peer_ip_address(pair.first()), "");
+
+  auto listener = ronfire::create_tcp_socket(0);
+  ASSERT_TRUE(listener.has_value()) << std::strerror(listener.error().err);
+  sockaddr_storage bound{};
+  socklen_t bound_length = sizeof(bound);
+  ASSERT_EQ(::getsockname(listener.value(),
+                          reinterpret_cast<sockaddr*>(&bound), &bound_length),
+            0);
+  const int client = ::socket(bound.ss_family, SOCK_STREAM, 0);
+  ASSERT_GE(client, 0);
+  if (bound.ss_family == AF_INET6) {
+    auto address = reinterpret_cast<sockaddr_in6&>(bound);
+    address.sin6_addr = in6addr_loopback;
+    ASSERT_EQ(::connect(client, reinterpret_cast<sockaddr*>(&address),
+                        sizeof(address)), 0);
+  } else {
+    auto address = reinterpret_cast<sockaddr_in&>(bound);
+    address.sin_addr.s_addr = htonl(0x7f000001u);
+    ASSERT_EQ(::connect(client, reinterpret_cast<sockaddr*>(&address),
+                        sizeof(address)), 0);
+  }
+  const int accepted = block_on([&]() -> Task<int> {
+    auto result = co_await ronfire::accept_once(listener.value(),
+                                                std::nullopt);
+    co_return result.has_value() ? result.value() : -1;
+  }());
+  ASSERT_GE(accepted, 0);
+  EXPECT_EQ(ronfire::peer_ip_address(accepted),
+            bound.ss_family == AF_INET6 ? "::1" : "127.0.0.1");
+  ::close(accepted);
+  ::close(client);
+  ::close(listener.value());
+
+  EXPECT_EQ(ronfire::peer_ip_address(-1), "");
+}
+
 /** @brief Binds a TCP listener on an ephemeral port and serves one response. */
 TEST(Transport, TcpBindSendReceive) {
   auto listener = ronfire::create_tcp_socket(0);
