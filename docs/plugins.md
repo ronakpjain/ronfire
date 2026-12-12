@@ -39,7 +39,7 @@ curl --unix-socket /tmp/ronfire.sock http://localhost/example
 | `url` | Yes | Fixed `http://` or `https://` upstream URL with a host and no user credentials. Include any upstream query in this value. |
 | `content_type` | Yes | `Content-Type` of the successful local response. |
 | `cache_seconds` | Yes | How long a successful body stays fresh in memory. Set to `0` to disable caching. |
-| `revalidate` | No | `true` checks upstream on every request, including fresh cache hits. Requires positive `cache_seconds`. Default: `false`. |
+| `revalidate` | No | `true` enables conditional GETs after expiry. Requires positive `cache_seconds`. Default: `false`. |
 | `timeout_seconds` | Yes | Positive number of seconds for the upstream fetch, including redirects. DNS resolution is synchronous. |
 | `max_bytes` | Yes | Positive maximum number of bytes accepted in the upstream body. |
 | `content_disposition` | No | Optional `Content-Disposition`, such as `attachment; filename=example.html`. |
@@ -61,12 +61,13 @@ back on, timeouts return `504 Gateway Timeout`; other upstream failures,
 including rejected redirects and oversized responses, return
 `502 Bad Gateway`.
 
-For a file that can change between releases, set `revalidate = true`. The
-next local GET or HEAD follows the redirect chain again, without a background
-poller. For a fresh entry, ronfire sends `If-None-Match` (or
+For a file that can change between releases, set `revalidate = true` and
+`cache_seconds = 15`. Fresh hits stay local. The first GET or HEAD after
+15 seconds follows the redirect chain again, without a background poller.
+Ronfire sends `If-None-Match` (or
 `If-Modified-Since` when only `Last-Modified` is available) **only to the
-exact URL that supplied the cached body**. A `304` reuses the body. A changed
-URL, missing validator, or expired entry requires a full GET. A successful
+exact URL that supplied the cached body**. A `304` renews the cached body
+for another 15 seconds. A changed URL or missing validator requires a full GET. A successful
 download replaces the old body and validators together. `404` and `410` evict
 the entry instead of serving a removed file. Other failures retain the stale
 fallback. Local responses include `Cache-Control: no-cache` so clients check

@@ -918,32 +918,33 @@ class ProxyPlugin final : public PluginHandler {
     }
     auto cached = cache.lookup(config_.route);
     const bool fresh = cached && runtime::Clock::now() < cached->expires_at;
-    if (config_.cache_seconds && fresh && !config_.revalidate) {
+    if (config_.cache_seconds && fresh) {
       co_return ProxyResponse(config_, cached->body);
     }
     auto deadline = runtime::Clock::now() +
                     std::chrono::seconds(config_.timeout_seconds);
     auto fetched = co_await FetchResource(config_.url, config_.redirect_hosts,
                                          config_.max_bytes, deadline,
-                                         config_.revalidate && fresh ? cached.get() : nullptr);
+                                         config_.revalidate ? cached.get() : nullptr);
     if (fetched.has_value()) {
       auto& result = fetched.value();
       if (!config_.cache_seconds) {
         co_return ProxyResponse(config_, result.body);
       }
-      TtlCache::Snapshot current;
+      auto entry = std::make_shared<TtlCache::Entry>();
       if (result.status == 304) {
-        current = cache.lookup(config_.route);
+        *entry = *cached;
+        if (!result.etag.empty()) entry->etag = std::move(result.etag);
+        if (!result.last_modified.empty()) entry->last_modified = std::move(result.last_modified);
       } else {
-        auto entry = std::make_shared<TtlCache::Entry>();
         entry->body = std::move(result.body);
         entry->source_url = std::move(result.source_url);
         entry->etag = std::move(result.etag);
         entry->last_modified = std::move(result.last_modified);
-        entry->expires_at = runtime::Clock::now() +
-                            std::chrono::seconds(config_.cache_seconds);
-        current = cache.replace(config_.route, cached, std::move(entry));
       }
+      entry->expires_at = runtime::Clock::now() +
+                          std::chrono::seconds(config_.cache_seconds);
+      auto current = cache.replace(config_.route, cached, std::move(entry));
       if (current) co_return ProxyResponse(config_, current->body);
       co_return ErrorResponse("HTTP/1.1 502 Bad Gateway\r\n", "upstream resource removed");
     }

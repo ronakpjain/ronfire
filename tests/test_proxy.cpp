@@ -233,7 +233,16 @@ TEST(Proxy, LoopbackFetchCacheAndErrors) {
 
 }
 
-TEST(Proxy, RevalidatesAndEvictsBeforeExpiry) {
+/** @brief Simulate TTL expiry without sleeping or losing validators. */
+void ExpireItem(ronfire::TtlCache& cache) {
+  auto current = cache.lookup("/api/item");
+  ASSERT_TRUE(current);
+  auto expired = std::make_shared<ronfire::TtlCache::Entry>(*current);
+  expired->expires_at = Clock::now();
+  cache.replace("/api/item", current, expired);
+}
+
+TEST(Proxy, RevalidatesExpiredEntriesAndEvictsRemovedFiles) {
   UpstreamServer server;
   std::vector<std::string> requests;
   const std::string url = "http://127.0.0.1:" + std::to_string(server.port) + "/latest";
@@ -254,12 +263,19 @@ TEST(Proxy, RevalidatesAndEvictsBeforeExpiry) {
     auto routes = ronfire::RouteConfig::parse(config + "cache_seconds=300\n");
     ronfire::TtlCache cache;
     const auto request = parse_http_request("GET /api/item HTTP/1.1\r\n\r\n").value();
+    int count = 0;
     for (const auto* expected : {"old", "old", "new", "new", "new", "", ""}) {
+      if (cache.lookup("/api/item")) ExpireItem(cache);
       auto response = co_await ronfire::dispatch_request(routes, request, cache);
       if (!response) co_return false;
+      ++count;
       if (*expected) {
         EXPECT_EQ(std::string(response->body.begin(), response->body.end()), expected);
         EXPECT_NE(response->headers.find("Cache-Control: no-cache"), std::string::npos);
+        if (count <= 4) {
+          auto hit = co_await ronfire::dispatch_request(routes, request, cache);
+          if (!hit || hit->body != response->body || server.accepted != count) co_return false;
+        }
       } else {
         EXPECT_TRUE(response->status.starts_with("HTTP/1.1 502"));
         EXPECT_FALSE(cache.lookup("/api/item"));
@@ -292,6 +308,7 @@ TEST(Proxy, ChangedRedirectDoesNotReuseOldValidator) {
     ronfire::TtlCache cache;
     const auto request = parse_http_request("GET /api/item HTTP/1.1\r\n\r\n").value();
     for (char expected : {'a', 'b'}) {
+      if (expected == 'b') ExpireItem(cache);
       auto result = co_await ronfire::dispatch_request(routes, request, cache);
       if (!result || result->body.size() != 1 || result->body.front() != expected) {
         co_return false;
