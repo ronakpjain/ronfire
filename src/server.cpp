@@ -523,7 +523,8 @@ runtime::Task<void> run(std::vector<std::string> args) {
   for (const auto& identity : options.tls_identities) {
     denied.push_back(identity.key_path);
   }
-  auto document_root = DocumentRoot::make(options.root_path, denied);
+  auto document_root = DocumentRoot::make(options.root_path, denied,
+                                          routes.static_cache());
   if (!document_root.has_value()) {
     throw std::runtime_error(document_root.error());
   }

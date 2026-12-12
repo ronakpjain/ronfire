@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "cache_config.h"
 #include "http.h"
 #include "runtime/io.h"
 #include "transport.h"
@@ -26,19 +27,23 @@ class DocumentRoot {
    * @param root Existing document root directory.
    * @param denied Paths to exclude if they can be canonicalized at startup,
    *        such as the plugin configuration and TLS private key.
+   * @param cache Static cache policy applied to resolved files.
    * @return An initialized resolver, or an error if the root is not a directory.
    */
   static runtime::Expected<DocumentRoot, std::string> make(
-      const std::string& root, const std::vector<std::string>& denied);
+      const std::string& root, const std::vector<std::string>& denied,
+      StaticCacheConfig cache = {});
 
   /**
    * @brief Single-path compatibility overload for #make.
    * @param root Existing document root directory.
    * @param denied Optional path to exclude.
+   * @param cache Static cache policy applied to resolved files.
    * @return An initialized resolver, or an error if the root is not a directory.
    */
   static runtime::Expected<DocumentRoot, std::string> make(
-      const std::string& root, const std::optional<std::string>& denied);
+      const std::string& root, const std::optional<std::string>& denied,
+      StaticCacheConfig cache = {});
 
   /**
    * @brief Maps a request path to a static file or directory index.
@@ -55,9 +60,13 @@ class DocumentRoot {
    */
   std::optional<std::string> resolve(const std::string& path) const;
 
+  /** @return The static cache policy used for responses from this root. */
+  const StaticCacheConfig& cache_config() const { return cache_config_; }
+
  private:
   std::string canonical_root_;
   std::vector<std::string> denied_;
+  StaticCacheConfig cache_config_;
   mutable std::unordered_map<std::string, std::string> cache_;
   /**
    * @brief Checks candidates without consulting or updating the cache.
@@ -68,11 +77,22 @@ class DocumentRoot {
 };
 
 /**
- * @brief Reads a static file into a buffered response.
+ * @brief Reads a static file into a buffered response under a cache policy.
  *
  * Cached responses are reused when the file's modification time and size
- * still match. This process-wide cache is used from the event-loop thread.
+ * still match and the rule allows in-memory reuse. This process-wide cache is
+ * used from the event-loop thread.
  *
+ * @param full_path Canonical file path obtained from DocumentRoot::resolve().
+ * @param rule Cache policy selected for the request path.
+ * @return A 200 response with the file bytes read, or a 404 if the path is
+ *         no longer a regular file or cannot be opened.
+ */
+HttpResponse generate_response(const std::string& full_path,
+                               const StaticCacheRule& rule);
+
+/**
+ * @brief Reads a static file into a buffered response with default caching.
  * @param full_path Canonical file path obtained from DocumentRoot::resolve().
  * @return A 200 response with the file bytes read, or a 404 if the path is
  *         no longer a regular file or cannot be opened.

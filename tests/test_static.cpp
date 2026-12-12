@@ -2,6 +2,11 @@
 
 #include "test_util.h"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+
+#include <chrono>
+
 using namespace testutil;
 
 /**
@@ -14,7 +19,113 @@ void WriteFile(const std::filesystem::path& path, const std::string& text) {
   out << text;
 }
 
-/** @brief Checks static fallbacks, excluded paths, symlink containment, and MIME types. */
+/** @brief Applies configured cache headers by path and extension. */
+TEST(Static, ConfiguredCacheHeaders) {
+  namespace fs = std::filesystem;
+  const fs::path base = fs::temp_directory_path() /
+                        ("ronfire-cache-" + std::to_string(::getpid()));
+  fs::remove_all(base);
+  fs::create_directories(base / "assets");
+  WriteFile(base / "index.html", "index");
+  WriteFile(base / "assets" / "app.css", "body{}");
+
+  ronfire::StaticCacheConfig cache;
+  cache.defaults.policy.max_age = 60;
+  ronfire::StaticCacheRule assets;
+  assets.prefix = "/assets";
+  assets.policy.max_age = 31536000;
+  assets.policy.public_cache = true;
+  assets.policy.immutable = true;
+  cache.rules.push_back(std::move(assets));
+
+  auto root = ronfire::DocumentRoot::make(base.string(), std::nullopt, cache);
+  ASSERT_TRUE(root.has_value()) << root.error();
+  const auto asset = ronfire::serve_static_request(
+      parse_http_request("GET /assets/app.css HTTP/1.1\r\n\r\n").value(),
+      root.value());
+  EXPECT_NE(asset.headers.find("Cache-Control: public, max-age=31536000, "
+                               "immutable\r\n"),
+            std::string::npos);
+  const auto page = ronfire::serve_static_request(
+      parse_http_request("GET /index.html HTTP/1.1\r\n\r\n").value(),
+      root.value());
+  EXPECT_NE(page.headers.find("Cache-Control: max-age=60\r\n"),
+            std::string::npos);
+  fs::remove_all(base);
+}
+
+/** @brief Checks that memory and size limits control the in-process cache. */
+TEST(Static, MemoryCachePolicy) {
+  namespace fs = std::filesystem;
+  const fs::path base = fs::temp_directory_path() /
+                        ("ronfire-memory-" + std::to_string(::getpid()));
+  fs::remove_all(base);
+  fs::create_directories(base);
+  const fs::path cached_path = base / "cached.bin";
+  const fs::path live_path = base / "live.bin";
+  const fs::path limited_path = base / "limited.bin";
+  WriteFile(cached_path, "first");
+  WriteFile(live_path, "first");
+  WriteFile(limited_path, "first");
+
+  struct stat cached_info {};
+  struct stat live_info {};
+  struct stat limited_info {};
+  ASSERT_EQ(::stat(cached_path.c_str(), &cached_info), 0);
+  ASSERT_EQ(::stat(live_path.c_str(), &live_info), 0);
+  ASSERT_EQ(::stat(limited_path.c_str(), &limited_info), 0);
+
+  ronfire::StaticCacheRule cached_rule;
+  ronfire::StaticCacheRule live_rule;
+  live_rule.memory = false;
+  ronfire::StaticCacheRule limited_rule;
+  limited_rule.memory_max_bytes = 4;
+
+  // Prime the cache, then change same-sized contents while restoring mtime so
+  // only the in-memory policy can distinguish the responses.
+  ASSERT_EQ(ronfire::generate_response(cached_path.string(), cached_rule)
+                .body.size(),
+            5u);
+  ASSERT_EQ(ronfire::generate_response(live_path.string(), live_rule)
+                .body.size(),
+            5u);
+  ASSERT_EQ(ronfire::generate_response(limited_path.string(), limited_rule)
+                .body.size(),
+            5u);
+  WriteFile(cached_path, "other");
+  WriteFile(live_path, "other");
+  WriteFile(limited_path, "other");
+  const auto restore = [](const fs::path& path, const struct stat& info) {
+    timespec times[2];
+#if defined(__APPLE__)
+    times[0] = timespec{info.st_atime, info.st_atimensec};
+    times[1] = timespec{info.st_mtime, info.st_mtimensec};
+#else
+    times[0] = info.st_atim;
+    times[1] = info.st_mtim;
+#endif
+    ASSERT_EQ(::utimensat(AT_FDCWD, path.c_str(), times, 0), 0);
+  };
+  restore(cached_path, cached_info);
+  restore(live_path, live_info);
+  restore(limited_path, limited_info);
+
+  const auto cached_after =
+      ronfire::generate_response(cached_path.string(), cached_rule);
+  EXPECT_EQ(std::string(cached_after.body.begin(), cached_after.body.end()),
+            "first");
+  const auto live_after =
+      ronfire::generate_response(live_path.string(), live_rule);
+  EXPECT_EQ(std::string(live_after.body.begin(), live_after.body.end()),
+            "other");
+  const auto limited_after =
+      ronfire::generate_response(limited_path.string(), limited_rule);
+  EXPECT_EQ(std::string(limited_after.body.begin(), limited_after.body.end()),
+            "other");
+  fs::remove_all(base);
+}
+
+
 TEST(Static, DocumentRootContainment) {
   namespace fs = std::filesystem;
   const fs::path base = fs::temp_directory_path() /

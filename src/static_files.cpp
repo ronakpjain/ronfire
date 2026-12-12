@@ -154,7 +154,8 @@ std::optional<std::string> parse_request(const std::string& request,
 }
 
 runtime::Expected<DocumentRoot, std::string> DocumentRoot::make(
-    const std::string& root, const std::vector<std::string>& denied) {
+    const std::string& root, const std::vector<std::string>& denied,
+    StaticCacheConfig cache) {
   using Result = runtime::Expected<DocumentRoot, std::string>;
   auto canonical = Canonicalize(root);
   struct stat info {};
@@ -164,6 +165,7 @@ runtime::Expected<DocumentRoot, std::string> DocumentRoot::make(
   }
   DocumentRoot result;
   result.canonical_root_ = *canonical;
+  result.cache_config_ = std::move(cache);
   for (const auto& path : denied) {
     if (auto canonical_denied = Canonicalize(path)) {
       result.denied_.push_back(std::move(*canonical_denied));
@@ -173,11 +175,13 @@ runtime::Expected<DocumentRoot, std::string> DocumentRoot::make(
 }
 
 runtime::Expected<DocumentRoot, std::string> DocumentRoot::make(
-    const std::string& root, const std::optional<std::string>& denied) {
-  if (!denied.has_value()) {
-    return make(root, std::vector<std::string>{});
+    const std::string& root, const std::optional<std::string>& denied,
+    StaticCacheConfig cache) {
+  std::vector<std::string> paths;
+  if (denied.has_value()) {
+    paths.push_back(*denied);
   }
-  return make(root, std::vector<std::string>{*denied});
+  return make(root, paths, std::move(cache));
 }
 
 std::optional<std::string> DocumentRoot::resolve(const std::string& path) const {
@@ -256,14 +260,17 @@ std::optional<std::string> DocumentRoot::ResolveOnce(const std::string& path) co
   return std::nullopt;
 }
 
-HttpResponse generate_response(const std::string& full_path) {
+HttpResponse generate_response(const std::string& full_path,
+                               const StaticCacheRule& rule) {
   HttpResponse response;
   struct stat info {};
   if (::stat(full_path.c_str(), &info) == 0 && S_ISREG(info.st_mode)) {
     auto& cache = ResponseCache();
-    const auto it = cache.find(full_path);
-    if (it != cache.end() && CacheValid(it->second, info)) {
-      return it->second.response;
+    if (rule.memory) {
+      const auto it = cache.find(full_path);
+      if (it != cache.end() && CacheValid(it->second, info)) {
+        return it->second.response;
+      }
     }
     const int fd = ::open(full_path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
@@ -286,24 +293,42 @@ HttpResponse generate_response(const std::string& full_path) {
       response.status = "HTTP/1.1 200 OK\r\n";
       response.headers = "Content-Length: " + std::to_string(contents.size()) +
                          "\r\nContent-Type: " + guess_mime_type(full_path) +
-                         "\r\nAccept-Ranges: bytes\r\n\r\n";
+                         "\r\nAccept-Ranges: bytes\r\n";
+      const std::string cache_control = rule.policy.CacheControlValue();
+      if (!cache_control.empty()) {
+        response.headers += "Cache-Control: " + cache_control + "\r\n";
+      }
+      response.headers += "\r\n";
       response.body = contents;
-      CachedResponse entry;
-      entry.response = response;
-      entry.mtime = MtimeOf(info);
-      entry.size = info.st_size;
-      cache[full_path] = std::move(entry);
+      const bool within_limit =
+          !rule.memory_max_bytes.has_value() ||
+          contents.size() <= *rule.memory_max_bytes;
+      if (rule.memory && within_limit) {
+        CachedResponse entry;
+        entry.response = response;
+        entry.mtime = MtimeOf(info);
+        entry.size = info.st_size;
+        cache[full_path] = std::move(entry);
+      }
       return response;
     }
   }
   return NotFoundResponse();
 }
 
+HttpResponse generate_response(const std::string& full_path) {
+  return generate_response(full_path, StaticCacheRule{});
+}
+
 HttpResponse serve_static_request(const HttpRequest& request,
                                   const DocumentRoot& document_root) {
   const auto full_path = document_root.resolve(request.path);
-  return finalize_response(
-      full_path ? generate_response(*full_path) : NotFoundResponse(), request);
+  if (!full_path.has_value()) {
+    return finalize_response(NotFoundResponse(), request);
+  }
+  const StaticCacheRule& rule =
+      document_root.cache_config().Match(request.path);
+  return finalize_response(generate_response(*full_path, rule), request);
 }
 
 std::string guess_mime_type(const std::string& path) {
