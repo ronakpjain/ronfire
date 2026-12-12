@@ -1,14 +1,77 @@
 # Compiled-in plugins
 
-ronfire loads plugin instances from an INI-style config file at startup.
-Plugins are compiled into the server; `proxy` and `reverse_proxy` are the
-built-in plugins, and additional plugins are built from external source
-directories listed in `RONFIRE_PLUGIN_DIRS` without forking ronfire. Use
-`[plugin.NAME.INSTANCE]` for each instance and `key = value` for its fields.
-Blank lines and whole-line comments starting with `#` or `;` are allowed.
-Names and keys can contain ASCII letters, digits, underscores, and hyphens.
-Unknown plugins or fields and duplicate instances, routes, or fields are
-configuration errors. Restart ronfire to apply changes.
+ronfire loads plugin instances and static-file cache rules from an INI-style
+config file at startup. Plugins are compiled into the server; `proxy` and
+`reverse_proxy` are the built-in plugins, and additional plugins are built from
+external source directories listed in `RONFIRE_PLUGIN_DIRS` without forking
+ronfire. Use `[plugin.NAME.INSTANCE]` for each instance, `[cache.static]` for
+static cache defaults, `[cache.static.NAME]` for ordered overrides, and
+`key = value` for their fields. Blank lines and whole-line comments starting
+with `#` or `;` are allowed. Names and keys can contain ASCII letters, digits,
+underscores, and hyphens. Unknown plugins, fields, or cache keys and duplicate
+instances, routes, fields, cache rules, or defaults are configuration errors.
+Restart ronfire to apply changes.
+
+## Configure static caching
+
+The `[cache.static]` section sets the default policy for files served from the
+document root. `[cache.static.NAME]` sections add rules that are evaluated in
+file order; the first matching rule wins, and the default applies when none
+match. A rule matches when every configured selector matches: `prefix` uses
+segment boundaries, while `extensions` compares case-insensitive filename
+suffixes. Either selector may be omitted, but a rule needs at least one.
+
+```ini
+# Default: cache HTML and everything else for five minutes.
+[cache.static]
+max_age = 300
+etag = true
+last_modified = true
+memory = true
+memory_max_bytes = 1048576
+
+# Fingerprinted assets can be cached forever.
+[cache.static.assets]
+prefix = /assets
+extensions = css, js, png, svg, woff2
+max_age = 31536000
+public = true
+immutable = true
+
+# Account pages must revalidate on every use.
+[cache.static.account]
+prefix = /account
+private = true
+no_cache = true
+```
+
+| Field | Meaning |
+| --- | --- |
+| `prefix` | Path prefix matched on segment boundaries. Trailing slashes are ignored. Rules only. |
+| `extensions` | Comma-separated, case-insensitive suffixes without a required dot. For example `css` matches `/app.CSS` and `tar.gz` matches `/backup.tar.gz`. Rules only. |
+| `max_age` | `Cache-Control: max-age=N` client freshness lifetime in seconds. |
+| `s_maxage` | Shared-cache freshness lifetime in seconds. |
+| `public` | Adds `public` to `Cache-Control`. |
+| `private` | Adds `private` to `Cache-Control`. Mutually exclusive with `public`. |
+| `no_cache` | Adds `no-cache`, requiring revalidation before reuse. |
+| `no_store` | Adds `no-store`, forbidding any stored copy. |
+| `must_revalidate` | Adds `must-revalidate` once the response is stale. |
+| `proxy_revalidate` | Adds `proxy-revalidate` for shared caches. |
+| `stale_while_revalidate` | Background-refresh window in seconds. |
+| `stale_if_error` | Error-fallback window in seconds. |
+| `immutable` | States that the body will not change while fresh. |
+| `etag` | Emits a strong `ETag` derived from file size and modification time and honors `If-None-Match`. Default: `false`. |
+| `last_modified` | Emits `Last-Modified` and honors `If-Modified-Since`. Default: `false`. |
+| `memory` | Keeps file bodies in the process cache. Default: `true`. |
+| `memory_max_bytes` | Largest response body kept in memory. Omit for no limit. |
+
+Directives render into one `Cache-Control` header only when at least one is
+configured; otherwise static responses keep their historical no-header
+behavior. `If-None-Match` uses weak comparison and suppresses
+`If-Modified-Since` when present, as required by HTTP. A configured validator
+produces a bodyless `304 Not Modified` with the same cache directives and
+validators. `memory = false` or an exceeded `memory_max_bytes` disables only
+server-side body reuse; it does not change client cache headers.
 
 ## Configure the proxy
 
@@ -41,6 +104,9 @@ curl --unix-socket /tmp/ronfire.sock http://localhost/example
 | `content_type` | Yes | `Content-Type` of the successful local response. |
 | `cache_seconds` | Yes | How long a successful body stays fresh in memory. Set to `0` to disable caching. |
 | `revalidate` | No | `true` enables conditional GETs after expiry. Requires positive `cache_seconds`. Default: `false`. |
+| `cache_control` | No | Complete downstream `Cache-Control` value. When set, it replaces the automatic `no-cache` emitted for `revalidate = true`. |
+| `vary` | No | Downstream `Vary` value, such as `Accept-Encoding`. |
+| `validators` | No | `true` exposes the cached upstream `ETag` and `Last-Modified` and answers matching client validators locally with `304`. Requires positive `cache_seconds`. Default: `false`. |
 | `timeout_seconds` | Yes | Positive number of seconds for the upstream fetch, including redirects. DNS resolution is synchronous. |
 | `max_bytes` | Yes | Positive maximum number of bytes accepted in the upstream body. |
 | `content_disposition` | No | Optional `Content-Disposition`, such as `attachment; filename=example.html`. |
@@ -74,6 +140,31 @@ download replaces the old body and validators together. `404` and `410` evict
 the entry instead of serving a removed file. Other failures retain the stale
 fallback. Local responses include `Cache-Control: no-cache` so clients check
 again before reuse. This trades an upstream round trip for freshness.
+
+Set `validators = true` to pass the cached upstream validators through to
+clients. While the entry is fresh, a matching `If-None-Match` or
+`If-Modified-Since` returns a local `304 Not Modified` without contacting the
+upstream. After expiry the proxy refreshes as usual, and only the fresh
+replacement can produce a local `304`. Upstream `304` handling is unchanged.
+Use `cache_control` for an exact downstream policy and `vary` for representation
+selection. For example:
+
+```ini
+[plugin.proxy.releases]
+route = /releases/latest
+url = https://example.test/releases/latest.json
+content_type = application/json
+cache_seconds = 60
+cache_control = public, max-age=60, stale-if-error=86400
+vary = Accept-Encoding
+validators = true
+timeout_seconds = 5
+max_bytes = 1048576
+```
+
+An explicit `cache_control` always wins over the automatic `no-cache` emitted
+by `revalidate = true`. The internal freshness window remains controlled by
+`cache_seconds`; client directives do not extend or shorten it.
 
 ## Configure the reverse proxy
 
@@ -135,8 +226,15 @@ max_response_bytes = 10485760
 | `max_request_body_bytes` | Yes | Positive maximum decoded request body size. |
 | `max_response_bytes` | Yes | Positive maximum decoded upstream body when buffering. Ignored when `streaming = true`; streaming memory is bounded per chunk instead. |
 | `streaming` | No | Set to `true` to stream response bodies instead of buffering. Defaults to `false`. |
+| `cache_control` | No | Replaces the upstream `Cache-Control` header on ordinary responses with this value. |
+| `vary` | No | Replaces the upstream `Vary` header on ordinary responses with this value. |
 | `auth_sha256` | No | Enables HTTP Basic authentication with a 64-digit SHA-256 verifier. See [protect a route](#protect-a-route-with-http-basic-authentication). |
 | `auth_realm` | No | Optional challenge realm, up to 128 printable ASCII characters without quotes or backslashes. Requires `auth_sha256`; defaults to `restricted`. |
+
+When `cache_control` or `vary` is set, the configured value replaces every
+upstream occurrence of that field in both buffered and streaming responses.
+Other upstream response fields pass through unchanged. Local gateway and
+authentication errors are not cache-controlled by these fields.
 
 Route selection is deterministic:
 

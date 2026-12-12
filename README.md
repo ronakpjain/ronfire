@@ -15,8 +15,8 @@ Caddy in front.
 
 ## Features
 
-- **Static sites:** directory indexes, extensionless URLs, MIME types, and
-  in-memory file caching.
+- **Static sites:** directory indexes, extensionless URLs, MIME types,
+  configurable cache headers, validators, and in-memory file caching.
 - **Listeners:** Unix stream socket by default, or a direct TCP port with
   `--port`.
 - **TLS:** native HTTPS with PEM certificate chains and private keys, TLS 1.2
@@ -193,7 +193,7 @@ ronfire [socket-path] [--port PORT [--http-port PORT]]
 | `--tls-key PATH` | Off | Unencrypted PEM private key matching the certificate. Keep it outside the document root. |
 | `--tls-host NAME` | Off | Starts a repeatable named identity selected by exact SNI. Names are lowercased and one trailing dot is removed; wildcards and malformed names are rejected. |
 | `--root PATH` | Current directory | Document root for static files. Use a directory containing only files intended for serving. |
-| `--config PATH` | `./ronfire.conf` | Plugin configuration loaded at startup. The default file is optional; an explicitly supplied file must be readable. |
+| `--config PATH` | `./ronfire.conf` | Plugin and static cache configuration loaded at startup. The default file is optional; an explicitly supplied file must be readable. |
 
 Path and port options also accept `--option=VALUE`. A positional socket path
 and `--port` are mutually exclusive. The default TLS pair must be supplied
@@ -215,6 +215,29 @@ at startup. File contents refresh when the file's modification time or size
 changes. Successful URL-to-file mappings persist until restart, so restart
 ronfire after moving files or changing which file a URL should resolve to.
 
+The same configuration file controls static cache headers, validators, and the
+in-process body cache. `[cache.static]` sets defaults and
+`[cache.static.NAME]` adds ordered path/extension rules:
+
+```ini
+[cache.static]
+max_age = 300
+etag = true
+last_modified = true
+
+[cache.static.assets]
+prefix = /assets
+extensions = css, js, png, woff2
+max_age = 31536000
+public = true
+immutable = true
+```
+
+`ETag` and `Last-Modified` enable conditional `304` responses. `memory = false`
+or `memory_max_bytes` limits only server-side reuse. See the
+[plugin guide](docs/plugins.md#configure-static-caching) for every field,
+selector, and precedence rule.
+
 ### Upstream routes
 
 The `proxy` plugin maps an exact local path to a configured upstream URL
@@ -223,7 +246,9 @@ without forwarding the client's path, query, or headers. For HTTPS
 upstreams, OpenSSL verifies the certificate chain; ronfire does not verify
 the certificate's hostname. See the
 [plugin guide](docs/plugins.md#configure-the-proxy) for a runnable config,
-all supported fields, and cache and redirect behavior.
+all supported fields, and cache and redirect behavior. Cached routes can
+also emit an explicit downstream `Cache-Control`, a `Vary` value, and cached
+upstream validators for local `304` responses.
 
 The separate `reverse_proxy` plugin forwards ordinary HTTP requests to a
 fixed origin selected by an optional exact `host` and a path `prefix`.
