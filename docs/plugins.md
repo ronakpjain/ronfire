@@ -64,6 +64,7 @@ including rejected redirects and oversized responses, return
 For a file that can change between releases, set `revalidate = true` and
 `cache_seconds = 15`. Fresh hits stay local. The first GET or HEAD after
 15 seconds follows the redirect chain again, without a background poller.
+Overlapping requests for that route share the refresh.
 Ronfire sends `If-None-Match` (or
 `If-Modified-Since` when only `Last-Modified` is available) **only to the
 exact URL that supplied the cached body**. A `304` renews the cached body

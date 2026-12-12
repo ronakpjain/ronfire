@@ -291,6 +291,35 @@ TEST(Proxy, RevalidatesExpiredEntriesAndEvictsRemovedFiles) {
   EXPECT_EQ(requests[6].find("If-Modified-Since"), std::string::npos);
 }
 
+TEST(Proxy, ConcurrentRefreshUsesOneUpstreamRequest) {
+  UpstreamServer server;
+  auto routes = ronfire::RouteConfig::parse(
+      "[plugin.proxy.one]\nroute=/api/item\nurl=http://127.0.0.1:" +
+      std::to_string(server.port) + "/latest\ncontent_type=text/plain\n"
+      "cache_seconds=15\nrevalidate=true\ntimeout_seconds=2\nmax_bytes=64\n");
+  ronfire::TtlCache cache;
+  cache.put("/api/item", {'o', 'l', 'd'}, std::chrono::seconds(0));
+  const auto request = parse_http_request("GET /api/item HTTP/1.1\r\n\r\n").value();
+  int finished = 0;
+  auto get = [&]() -> Task<void> {
+    auto response = co_await ronfire::dispatch_request(routes, request, cache);
+    if (response) {
+      EXPECT_EQ(std::string(response->body.begin(), response->body.end()), "new");
+    } else {
+      ADD_FAILURE() << "missing proxy response";
+    }
+    ++finished;
+  };
+  auto scenario = [&]() -> Task<bool> {
+    EventLoop::current()->spawn(ServeMany(server.listener,
+        {"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnew"}, &server.accepted));
+    for (int i = 0; i < 8; ++i) EventLoop::current()->spawn(get());
+    while (finished < 8) co_await ronfire::runtime::sleep(std::chrono::milliseconds(5));
+    co_return server.accepted == 1;
+  };
+  EXPECT_TRUE(block_on(scenario()));
+}
+
 TEST(Proxy, ChangedRedirectDoesNotReuseOldValidator) {
   UpstreamServer server;
   std::vector<std::string> requests;

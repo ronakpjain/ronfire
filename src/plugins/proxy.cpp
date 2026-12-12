@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <limits>
@@ -923,6 +924,23 @@ class ProxyPlugin final : public PluginHandler {
     }
     auto deadline = runtime::Clock::now() +
                     std::chrono::seconds(config_.timeout_seconds);
+    // A burst at expiry should issue only one upstream GET. Never block the
+    // event loop or hold the cache mutex while a different request does I/O.
+    if (config_.revalidate && refreshing_.test_and_set()) {
+      while (refreshing_.test() && runtime::Clock::now() < deadline) {
+        co_await runtime::sleep(std::chrono::milliseconds(10));
+      }
+      if (auto current = cache.lookup(config_.route)) {
+        co_return ProxyResponse(config_, current->body);
+      }
+      co_return ErrorResponse("HTTP/1.1 502 Bad Gateway\r\n", "upstream refresh failed");
+    }
+    struct RefreshGuard {
+      std::atomic_flag* flag;
+      ~RefreshGuard() {
+        if (flag) flag->clear();
+      }
+    } guard{config_.revalidate ? &refreshing_ : nullptr};
     auto fetched = co_await FetchResource(config_.url, config_.redirect_hosts,
                                          config_.max_bytes, deadline,
                                          config_.revalidate ? cached.get() : nullptr);
@@ -992,6 +1010,7 @@ class ProxyPlugin final : public PluginHandler {
   }
 
   ProxyConfig config_;
+  std::atomic_flag refreshing_{};
 };
 
 }  // namespace
