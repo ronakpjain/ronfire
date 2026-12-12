@@ -46,11 +46,13 @@ struct UpstreamServer {
  * @param accepted Counter incremented for each accepted connection.
  * @param good_paths Optional counter for requests starting with @c GET followed
  *                   by a slash-prefixed target.
+ * @param requests Optional capture of the actual upstream requests.
  * @return A task that ends after the responses are sent or accept fails.
  */
 Task<void> ServeMany(int listener, std::vector<std::string> responses,
                      std::atomic<int>* accepted,
-                     std::atomic<int>* good_paths = nullptr) {
+                     std::atomic<int>* good_paths = nullptr,
+                     std::vector<std::string>* requests = nullptr) {
   for (const auto& response : responses) {
     auto connection = co_await ronfire::accept_once(listener, std::nullopt);
     if (!connection.has_value()) {
@@ -72,6 +74,7 @@ Task<void> ServeMany(int listener, std::vector<std::string> responses,
     if (good_paths != nullptr && discarded.rfind("GET /", 0) == 0) {
       good_paths->fetch_add(1);
     }
+    if (requests) requests->push_back(discarded);
     co_await write_all(connection.value(), response.data(), response.size(),
                        std::nullopt);
     ::close(connection.value());
@@ -228,6 +231,77 @@ TEST(Proxy, LoopbackFetchCacheAndErrors) {
   };
   EXPECT_TRUE(block_on(missing_scenario()));
 
+}
+
+TEST(Proxy, RevalidatesAndEvictsBeforeExpiry) {
+  UpstreamServer server;
+  std::vector<std::string> requests;
+  const std::string url = "http://127.0.0.1:" + std::to_string(server.port) + "/latest";
+  const std::string config = "[plugin.proxy.one]\nroute=/api/item\nurl=" + url +
+      "\ncontent_type=text/plain\ntimeout_seconds=2\nmax_bytes=64\nrevalidate=true\n";
+  EXPECT_THROW(ronfire::RouteConfig::parse(config + "cache_seconds=0\n"), ronfire::ConfigError);
+  const std::string date = "Wed, 21 Oct 2015 07:28:00 GMT";
+  const std::string unchanged = "HTTP/1.1 304 Not Modified\r\n\r\n";
+  const std::string failure = "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n";
+  auto scenario = [&]() -> Task<bool> {
+    EventLoop::current()->spawn(ServeMany(server.listener, {
+        "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 3\r\n\r\nold",
+        unchanged,
+        "HTTP/1.1 200 OK\r\nLast-Modified: " + date + "\r\nContent-Length: 3\r\n\r\nnew",
+        unchanged, failure,
+        "HTTP/1.1 410 Gone\r\nContent-Length: 0\r\n\r\n", failure},
+        &server.accepted, nullptr, &requests));
+    auto routes = ronfire::RouteConfig::parse(config + "cache_seconds=300\n");
+    ronfire::TtlCache cache;
+    const auto request = parse_http_request("GET /api/item HTTP/1.1\r\n\r\n").value();
+    for (const auto* expected : {"old", "old", "new", "new", "new", "", ""}) {
+      auto response = co_await ronfire::dispatch_request(routes, request, cache);
+      if (!response) co_return false;
+      if (*expected) {
+        EXPECT_EQ(std::string(response->body.begin(), response->body.end()), expected);
+        EXPECT_NE(response->headers.find("Cache-Control: no-cache"), std::string::npos);
+      } else {
+        EXPECT_TRUE(response->status.starts_with("HTTP/1.1 502"));
+        EXPECT_FALSE(cache.lookup("/api/item"));
+      }
+    }
+    co_return true;
+  };
+  ASSERT_TRUE(block_on(scenario()));
+  ASSERT_EQ(requests.size(), 7u);
+  EXPECT_NE(requests[1].find("If-None-Match: \"v1\"\r\n"), std::string::npos);
+  EXPECT_NE(requests[3].find("If-Modified-Since: " + date), std::string::npos);
+  EXPECT_EQ(requests[3].find("If-None-Match"), std::string::npos);
+  EXPECT_EQ(requests[6].find("If-Modified-Since"), std::string::npos);
+}
+
+TEST(Proxy, ChangedRedirectDoesNotReuseOldValidator) {
+  UpstreamServer server;
+  std::vector<std::string> requests;
+  const std::string origin = "http://127.0.0.1:" + std::to_string(server.port);
+  const std::string redirect = "HTTP/1.1 302 Found\r\nLocation: " + origin;
+  const std::string body = "HTTP/1.1 200 OK\r\nETag: \"1\"\r\nContent-Length: 1\r\n\r\n";
+  auto scenario = [&]() -> Task<bool> {
+    EventLoop::current()->spawn(ServeMany(server.listener, {
+        redirect + "/v1\r\n\r\n", body + "a", redirect + "/v2\r\n\r\n", body + "b"},
+        &server.accepted, nullptr, &requests));
+    auto routes = ronfire::RouteConfig::parse(
+        "[plugin.proxy.one]\nroute=/api/item\nurl=" + origin + "/latest\n"
+        "content_type=text/plain\ncache_seconds=300\nrevalidate=true\n"
+        "timeout_seconds=2\nmax_bytes=64\n");
+    ronfire::TtlCache cache;
+    const auto request = parse_http_request("GET /api/item HTTP/1.1\r\n\r\n").value();
+    for (char expected : {'a', 'b'}) {
+      auto result = co_await ronfire::dispatch_request(routes, request, cache);
+      if (!result || result->body.size() != 1 || result->body.front() != expected) {
+        co_return false;
+      }
+    }
+    co_return true;
+  };
+  ASSERT_TRUE(block_on(scenario()));
+  ASSERT_EQ(requests.size(), 4u);
+  for (auto& request : requests) EXPECT_EQ(request.find("If-None-Match"), std::string::npos);
 }
 
 /** @brief Follows a redirect to the original host, allowed by default. */

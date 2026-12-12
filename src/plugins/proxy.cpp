@@ -304,6 +304,9 @@ struct FetchResult {
   int status = 0;                 ///< HTTP status code from the upstream.
   std::string location;          ///< Location header value, if present.
   std::vector<std::uint8_t> body; ///< Buffered body for a 2xx response.
+  std::string source_url;
+  std::string etag;
+  std::string last_modified;
 };
 
 /**
@@ -589,11 +592,13 @@ void CloseFetchFd(int fd, const std::shared_ptr<TlsChannel>& channel) {
  * @param parts URL fields for the connection and request.
  * @param max_bytes Maximum body bytes allowed after removing transfer framing.
  * @param deadline Shared deadline for connection and readiness waits.
+ * @param cached Validators for this exact URL, if available.
  * @return A task yielding status and Location metadata, plus the body for
  *         a 2xx response, or an upstream error.
  */
 runtime::Task<runtime::Expected<FetchResult, ProxyError>> FetchOnce(
-    const UrlParts& parts, std::size_t max_bytes, runtime::TimePoint deadline) {
+    const UrlParts& parts, std::size_t max_bytes, runtime::TimePoint deadline,
+    const TtlCache::Entry* cached) {
   using Result = runtime::Expected<FetchResult, ProxyError>;
   auto connected = co_await Connect(parts, deadline);
   if (!connected.has_value()) {
@@ -617,6 +622,11 @@ runtime::Task<runtime::Expected<FetchResult, ProxyError>> FetchOnce(
   std::string request = "GET " + parts.target + " HTTP/1.1\r\n";
   request += "Host: " + host_header + "\r\n";
   request += "Accept-Encoding: identity\r\n";
+  if (cached && !cached->etag.empty()) {
+    request += "If-None-Match: " + cached->etag + "\r\n";
+  } else if (cached && !cached->last_modified.empty()) {
+    request += "If-Modified-Since: " + cached->last_modified + "\r\n";
+  }
   request += "Connection: close\r\n\r\n";
   if (channel != nullptr) {
     std::size_t sent_total = 0;
@@ -700,6 +710,18 @@ runtime::Task<runtime::Expected<FetchResult, ProxyError>> FetchOnce(
       value = last == std::string::npos ? std::string() : value.substr(0, last + 1);
       if (name == "location") {
         result.location = value;
+      } else if ((name == "etag" || name == "last-modified") &&
+                 value.size() <= 4096 && !value.empty() &&
+                 std::all_of(value.begin(), value.end(), [](unsigned char c) {
+                   return c >= 0x20 && c < 0x7f;
+                 })) {
+        // Never replay controls or a wildcard condition from an upstream.
+        if (name == "last-modified") {
+          result.last_modified = value;
+        } else if ((value.starts_with('"') || value.starts_with("W/\"")) &&
+                   value.ends_with('"') && std::count(value.begin(), value.end(), '"') == 2) {
+          result.etag = value;
+        }
       } else if (name == "content-length") {
         // Use the first successfully parsed Content-Length.
         if (!content_length.has_value()) {
@@ -872,6 +894,10 @@ runtime::Task<runtime::Expected<FetchResult, ProxyError>> FetchOnce(
   co_return Result::ok(result);
 }
 
+runtime::Task<runtime::Expected<FetchResult, ProxyError>> FetchResource(
+    const std::string& url, const std::vector<std::string>& redirect_hosts,
+    std::size_t max_bytes, runtime::TimePoint deadline, const TtlCache::Entry* cached);
+
 /** @brief Serves a fixed upstream, reusing a fresh body or falling back to stale data. */
 class ProxyPlugin final : public PluginHandler {
  public:
@@ -890,24 +916,43 @@ class ProxyPlugin final : public PluginHandler {
       co_return auth::ChallengeResponse(*config_.auth,
                                         ToLower(request.method) == "head");
     }
-    if (config_.cache_seconds > 0) {
-      if (auto fresh = cache.fresh(config_.route)) {
-        co_return ProxyResponse(config_, *fresh);
-      }
+    auto cached = cache.lookup(config_.route);
+    const bool fresh = cached && runtime::Clock::now() < cached->expires_at;
+    if (config_.cache_seconds && fresh && !config_.revalidate) {
+      co_return ProxyResponse(config_, cached->body);
     }
     auto deadline = runtime::Clock::now() +
                     std::chrono::seconds(config_.timeout_seconds);
-    auto fetched = co_await fetch(config_.url, config_.redirect_hosts,
-                                  config_.max_bytes, deadline);
+    auto fetched = co_await FetchResource(config_.url, config_.redirect_hosts,
+                                         config_.max_bytes, deadline,
+                                         config_.revalidate && fresh ? cached.get() : nullptr);
     if (fetched.has_value()) {
-      if (config_.cache_seconds > 0) {
-        cache.put(config_.route, fetched.value(),
-                  std::chrono::seconds(config_.cache_seconds));
+      auto& result = fetched.value();
+      if (!config_.cache_seconds) {
+        co_return ProxyResponse(config_, result.body);
       }
-      co_return ProxyResponse(config_, fetched.value());
+      TtlCache::Snapshot current;
+      if (result.status == 304) {
+        current = cache.lookup(config_.route);
+      } else {
+        auto entry = std::make_shared<TtlCache::Entry>();
+        entry->body = std::move(result.body);
+        entry->source_url = std::move(result.source_url);
+        entry->etag = std::move(result.etag);
+        entry->last_modified = std::move(result.last_modified);
+        entry->expires_at = runtime::Clock::now() +
+                            std::chrono::seconds(config_.cache_seconds);
+        current = cache.replace(config_.route, cached, std::move(entry));
+      }
+      if (current) co_return ProxyResponse(config_, current->body);
+      co_return ErrorResponse("HTTP/1.1 502 Bad Gateway\r\n", "upstream resource removed");
     }
-    if (auto stale = cache.stale(config_.route)) {
-      co_return ProxyResponse(config_, *stale);
+    const auto& error = fetched.error();
+    if (config_.revalidate && error.kind == ProxyError::Kind::Status &&
+        (error.status_code == 404 || error.status_code == 410)) {
+      cache.replace(config_.route, cached, nullptr);
+    } else if (auto stale = cache.lookup(config_.route)) {
+      co_return ProxyResponse(config_, stale->body);
     }
     if (fetched.error().kind == ProxyError::Kind::Timeout) {
       co_return ErrorResponse("HTTP/1.1 504 Gateway Timeout\r\n",
@@ -927,6 +972,7 @@ class ProxyPlugin final : public PluginHandler {
     if (config.content_disposition.has_value()) {
       headers += "Content-Disposition: " + *config.content_disposition + "\r\n";
     }
+    if (config.revalidate) headers += "Cache-Control: no-cache\r\n";
     headers += "\r\n";
     response.headers = std::move(headers);
     response.body = body;
@@ -964,26 +1010,34 @@ std::string ProxyError::message() const {
   return "upstream request failed";
 }
 
-runtime::Task<runtime::Expected<std::vector<std::uint8_t>, ProxyError>> fetch(
+namespace {
+runtime::Task<runtime::Expected<FetchResult, ProxyError>> FetchResource(
     const std::string& url, const std::vector<std::string>& redirect_hosts,
-    std::size_t max_bytes, runtime::TimePoint deadline) {
-  using Result = runtime::Expected<std::vector<std::uint8_t>, ProxyError>;
+    std::size_t max_bytes, runtime::TimePoint deadline, const TtlCache::Entry* cached) {
+  using Result = runtime::Expected<FetchResult, ProxyError>;
   auto parts = ParseUrl(url);
   if (!parts.has_value()) {
     co_return Result::fail(RequestFailed("invalid upstream URL"));
   }
   UrlParts current = *parts;
+  std::string current_url = url;
   int previous = 0;
   for (;;) {
-    auto outcome = co_await FetchOnce(current, max_bytes, deadline);
+    // A redirect can point to a different release or host on every request.
+    const bool conditional = cached && current_url == cached->source_url &&
+                             (!cached->etag.empty() || !cached->last_modified.empty());
+    auto outcome = co_await FetchOnce(current, max_bytes, deadline,
+                                     conditional ? cached : nullptr);
     if (!outcome.has_value()) {
       co_return Result::fail(outcome.error());
     }
     FetchResult& result = outcome.value();
-    if (result.status >= 200 && result.status < 300) {
-      co_return Result::ok(std::move(result.body));
+    if ((result.status >= 200 && result.status < 300) ||
+        (result.status == 304 && conditional)) {
+      result.source_url = std::move(current_url);
+      co_return Result::ok(std::move(result));
     }
-    if (result.status >= 300 && result.status < 400 &&
+    if (result.status >= 300 && result.status < 400 && result.status != 304 &&
         !result.location.empty() && previous < 10) {
       // Resolve the next URL (absolute, or absolute-path).
       std::string next_url = result.location;
@@ -998,7 +1052,7 @@ runtime::Task<runtime::Expected<std::vector<std::uint8_t>, ProxyError>> fetch(
           joined = "/" + next_url;
         }
         const std::string port =
-            current.port_str.empty() ? DefaultPort(current.scheme)
+            current.port_str.empty() ? ""
                                      : ":" + current.port_str;
         next_url = current.scheme + "://" + current.host + port + joined;
         next_parts = ParseUrl(next_url);
@@ -1017,11 +1071,22 @@ runtime::Task<runtime::Expected<std::vector<std::uint8_t>, ProxyError>> fetch(
         co_return Result::fail(StatusFailed(result.status));
       }
       current = *next_parts;
+      current_url = std::move(next_url);
       ++previous;
       continue;
     }
     co_return Result::fail(StatusFailed(result.status));
   }
+}
+}  // namespace
+
+runtime::Task<runtime::Expected<std::vector<std::uint8_t>, ProxyError>> fetch(
+    const std::string& url, const std::vector<std::string>& redirect_hosts,
+    std::size_t max_bytes, runtime::TimePoint deadline) {
+  using Result = runtime::Expected<std::vector<std::uint8_t>, ProxyError>;
+  auto result = co_await FetchResource(url, redirect_hosts, max_bytes, deadline, nullptr);
+  if (!result.has_value()) co_return Result::fail(result.error());
+  co_return Result::ok(std::move(result.value().body));
 }
 
 std::shared_ptr<PluginHandler> ProxyFactory::build(
@@ -1031,7 +1096,7 @@ std::shared_ptr<PluginHandler> ProxyFactory::build(
       "route",          "url",                "content_type",
       "content_disposition", "redirect_hosts", "cache_seconds",
       "timeout_seconds", "max_bytes",         "auth_sha256",
-      "auth_realm"};
+      "auth_realm", "revalidate"};
   for (const auto& [field, value] : fields) {
     (void)value;
     if (!kAllowed.contains(field)) {
@@ -1078,6 +1143,15 @@ std::shared_ptr<PluginHandler> ProxyFactory::build(
   }
   config.redirect_hosts = ParseRedirectHosts(fields, parts->host);
   config.cache_seconds = ParseInteger(fields, "cache_seconds", true);
+  if (auto it = fields.find("revalidate"); it != fields.end()) {
+    if (it->second != "true" && it->second != "false") {
+      throw ConfigError("revalidate must be true or false");
+    }
+    config.revalidate = it->second == "true";
+    if (config.revalidate && !config.cache_seconds) {
+      throw ConfigError("revalidate requires a positive cache_seconds");
+    }
+  }
   config.timeout_seconds = ParseInteger(fields, "timeout_seconds", false);
   const std::uint64_t max_bytes = ParseInteger(fields, "max_bytes", false);
   if (max_bytes >

@@ -26,6 +26,7 @@ struct ProxyConfig {
   std::optional<std::string> content_disposition; ///< Optional Content-Disposition.
   std::vector<std::string> redirect_hosts; ///< Allowed redirect hostnames.
   std::uint64_t cache_seconds = 0;         ///< Fresh body lifetime; zero disables caching.
+  bool revalidate = false;                 ///< Check upstream even on fresh hits.
   std::uint64_t timeout_seconds = 0;       ///< Readiness deadline budget shared across hops.
   std::size_t max_bytes = 0;               ///< Maximum bytes in a successful upstream body.
   std::optional<auth::BasicConfig> auth;   ///< Optional HTTP Basic protection.
