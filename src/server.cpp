@@ -80,6 +80,27 @@ runtime::Task<bool> SendContinue(int fd, SSL* ssl) {
 }
 
 /**
+ * @brief Reports one final response decision to every configured observer.
+ * @param routes Route table owning the observers.
+ * @param request Parsed request, or @c nullptr when parsing failed.
+ * @param protocol Wire protocol label for this connection.
+ * @param status Numeric final response status.
+ * @param started Monotonic time at which request handling began.
+ * @param upgrade Whether the response accepts a protocol upgrade.
+ */
+void ObserveResponse(RouteConfig& routes, const HttpRequest* request,
+                     const std::string& protocol, int status,
+                     runtime::TimePoint started, bool upgrade = false) {
+  if (request != nullptr) {
+    routes.observe(make_request_observation(*request, protocol, status, started,
+                                            upgrade));
+  } else {
+    routes.observe(make_request_observation("-", "-", "", protocol, status,
+                                            started, upgrade));
+  }
+}
+
+/**
  * @brief Reads and serves requests in order on one connection.
  * @param fd Accepted descriptor, closed when the request loop exits normally.
  * @param ssl Established TLS session, or @c nullptr for plain transport.
@@ -98,17 +119,20 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
   BufferedReader reader(fd, ssl);
   for (;;) {
     auto deadline = runtime::Clock::now() + kRequestIdleTimeout;
+    const auto read_started = runtime::Clock::now();
     auto request =
         co_await reader.read_next(deadline, RequestBodyPolicy::Allow);
     if (!request.has_value()) {
       switch (request.error().kind) {
         case RequestReadError::Kind::HeaderTooLarge: {
+          ObserveResponse(routes, nullptr, "HTTP/1.1", 431, read_started);
           co_await SendSimple(fd, ssl,
                               "HTTP/1.1 431 Request Header Fields Too Large\r\n",
                               "<h1>431 Request Header Fields Too Large</h1>");
           break;
         }
         case RequestReadError::Kind::Malformed: {
+          ObserveResponse(routes, nullptr, "HTTP/1.1", 400, read_started);
           logger.log("Malformed request: " + request.error().message);
           co_await SendSimple(fd, ssl, "HTTP/1.1 400 Bad Request\r\n",
                               "<h1>400 Bad Request</h1>");
@@ -120,6 +144,7 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
           break;
         }
         case RequestReadError::Kind::TimedOut: {
+          ObserveResponse(routes, nullptr, "HTTP/1.1", 408, read_started);
           co_await SendSimple(fd, ssl, "HTTP/1.1 408 Request Timeout\r\n",
                               "<h1>408 Request Timeout</h1>");
           break;
@@ -131,6 +156,7 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
       break;
     }
     HttpRequest parsed = std::move(*request.value());
+    const auto request_started = runtime::Clock::now();
     bool keep_alive = parsed.keep_alive();
     if (redirect != nullptr) {
       RedirectResult redirected = MakeHttpsRedirect(parsed, *redirect);
@@ -143,6 +169,9 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
         keep_alive = false;
       }
       PrependConnection(redirected.response, keep_alive);
+      ObserveResponse(routes, &parsed, parsed.version,
+                      response_status_code(redirected.response.status),
+                      request_started);
       co_await send_response(fd, ssl, redirected.response, &logger);
       if (!keep_alive) {
         break;
@@ -159,6 +188,7 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
             : (parsed.method == "GET" || parsed.method == "HEAD");
 
     if (parsed.framing.unsupported_expectation) {
+      ObserveResponse(routes, &parsed, parsed.version, 417, request_started);
       co_await SendSimple(fd, ssl, "HTTP/1.1 417 Expectation Failed\r\n",
                           "<h1>417 Expectation Failed</h1>");
       break;
@@ -171,6 +201,7 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
       response.status = "HTTP/1.1 405 Method Not Allowed\r\n";
       response.headers = "Allow: GET, HEAD\r\nContent-Length: 0\r\n\r\n";
       PrependConnection(response, keep_alive);
+      ObserveResponse(routes, &parsed, parsed.version, 405, request_started);
       auto sent = co_await send_response(fd, ssl, response, &logger);
       if (!sent.has_value() || !sent.value()) {
         break;
@@ -188,6 +219,8 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
             (parsed.framing.content_length.has_value() &&
              *parsed.framing.content_length >
                  static_cast<std::uint64_t>(max_bytes))) {
+          ObserveResponse(routes, &parsed, parsed.version, 413,
+                          request_started);
           co_await SendSimple(fd, ssl, "HTTP/1.1 413 Content Too Large\r\n",
                               "<h1>413 Content Too Large</h1>");
           break;
@@ -202,14 +235,20 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
         if (!body.has_value()) {
           switch (body.error().kind) {
             case RequestBodyReadError::Kind::TooLarge:
+              ObserveResponse(routes, &parsed, parsed.version, 413,
+                              request_started);
               co_await SendSimple(fd, ssl, "HTTP/1.1 413 Content Too Large\r\n",
                                   "<h1>413 Content Too Large</h1>");
               break;
             case RequestBodyReadError::Kind::TimedOut:
+              ObserveResponse(routes, &parsed, parsed.version, 408,
+                              request_started);
               co_await SendSimple(fd, ssl, "HTTP/1.1 408 Request Timeout\r\n",
                                   "<h1>408 Request Timeout</h1>");
               break;
             case RequestBodyReadError::Kind::Malformed:
+              ObserveResponse(routes, &parsed, parsed.version, 400,
+                              request_started);
               logger.log("Malformed request body: " + body.error().message);
               co_await SendSimple(fd, ssl, "HTTP/1.1 400 Bad Request\r\n",
                                   "<h1>400 Bad Request</h1>");
@@ -223,17 +262,20 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
         }
         parsed.body = std::move(body.value());
       } else if (parsed.framing.expects_continue) {
+        ObserveResponse(routes, &parsed, parsed.version, 417, request_started);
         co_await SendSimple(fd, ssl, "HTTP/1.1 417 Expectation Failed\r\n",
                             "<h1>417 Expectation Failed</h1>");
         break;
       }
     } else {
       if (parsed.framing.present) {
+        ObserveResponse(routes, &parsed, parsed.version, 400, request_started);
         co_await SendSimple(fd, ssl, "HTTP/1.1 400 Bad Request\r\n",
                             "<h1>400 Bad Request</h1>");
         break;
       }
       if (parsed.framing.expects_continue) {
+        ObserveResponse(routes, &parsed, parsed.version, 417, request_started);
         co_await SendSimple(fd, ssl, "HTTP/1.1 417 Expectation Failed\r\n",
                             "<h1>417 Expectation Failed</h1>");
         break;
@@ -244,6 +286,9 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
         parsed, routes, document_root, cache);
     if (result.upgrade.has_value()) {
       UpgradeHandoff& handoff = *result.upgrade;
+      ObserveResponse(routes, &parsed, parsed.version,
+                      response_status_code(handoff.response_head),
+                      request_started, true);
       // Bytes buffered after the request head may already be WebSocket frames.
       if (!reader.buffered().empty()) {
         handoff.client_initial_bytes =
@@ -281,6 +326,8 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
       keep_alive = false;
     }
     PrependConnection(response, keep_alive);
+    ObserveResponse(routes, &parsed, parsed.version,
+                    response_status_code(response.status), request_started);
     auto sent = co_await send_response(fd, ssl, response, &logger);
     if (!sent.has_value() || !sent.value()) {
       break;
