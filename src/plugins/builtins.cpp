@@ -4,6 +4,7 @@
 
 #include "plugins/proxy.h"
 #include "plugins/reverse_proxy.h"
+#include "ronfire_external_plugins.h"
 
 namespace ronfire {
 
@@ -12,6 +13,7 @@ PluginRegistry PluginRegistry::with_builtins() {
   registry.register_plugin("proxy", std::make_shared<proxy::ProxyFactory>());
   registry.register_plugin(
       "reverse_proxy", std::make_shared<reverse_proxy::ReverseProxyFactory>());
+  RegisterExternalPlugins(registry);
   return registry;
 }
 

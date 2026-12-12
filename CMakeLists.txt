@@ -16,6 +16,14 @@ endif()
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS SSL Crypto)
 
+# External plugin source directories. Each entry must contain a CMakeLists.txt
+# that declares one library with ronfire_plugin(). Paths are relative to this
+# source tree unless absolute. Registration is generated and called explicitly
+# during startup; no static initializers are involved.
+set(RONFIRE_PLUGIN_DIRS "" CACHE STRING
+  "Semicolon-separated external plugin directories to build into ronfire")
+include(cmake/RonfirePlugins.cmake)
+
 add_library(ronfire_runtime STATIC
   src/runtime/loop.cpp
   src/runtime/io.cpp
@@ -59,6 +67,28 @@ target_link_libraries(ronfire_reverse_proxy
   PUBLIC ronfire_routes
   PRIVATE ronfire_http_client OpenSSL::SSL OpenSSL::Crypto
 )
+
+# Build out-of-tree plugins and generate their explicit registrar. The helper
+# adds the generated source to ronfire_reverse_proxy and links each external
+# plugin library into it, so the registrar can call their registration
+# functions from PluginRegistry::with_builtins().
+set(ronfire_plugin_sources "")
+foreach(plugin_dir IN LISTS RONFIRE_PLUGIN_DIRS)
+  cmake_path(ABSOLUTE_PATH plugin_dir BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+             NORMALIZE OUTPUT_VARIABLE plugin_source)
+  if(plugin_source IN_LIST ronfire_plugin_sources)
+    message(FATAL_ERROR "RONFIRE_PLUGIN_DIRS contains a duplicate: ${plugin_dir}")
+  endif()
+  list(APPEND ronfire_plugin_sources "${plugin_source}")
+  if(NOT EXISTS "${plugin_source}/CMakeLists.txt")
+    message(FATAL_ERROR
+      "RONFIRE_PLUGIN_DIRS entry has no CMakeLists.txt: ${plugin_dir}")
+  endif()
+  string(MAKE_C_IDENTIFIER "${plugin_source}" plugin_binary_name)
+  add_subdirectory("${plugin_source}"
+                   "${CMAKE_BINARY_DIR}/plugins/${plugin_binary_name}")
+endforeach()
+ronfire_generate_plugin_registry()
 
 add_library(ronfire_website STATIC src/static_files.cpp)
 target_include_directories(ronfire_website PUBLIC src)
