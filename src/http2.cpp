@@ -235,6 +235,13 @@ struct Stream {
   std::shared_ptr<HttpResponse::BodyProducer> producer; ///< Cancellable source.
   bool failed = false; ///< Streaming producer failed after headers.
 
+  // Sanitized request facts retained for one final observation report.
+  runtime::TimePoint started{}; ///< Time the request HEADERS arrived.
+  std::string method = "-";     ///< Parsed method, or a placeholder.
+  std::string path = "-";       ///< Query-free parsed path, or a placeholder.
+  std::string authority;        ///< Raw authority for host normalization.
+  bool observed = false;        ///< Whether the final decision was reported.
+
   // Opt-in request-body state. Reverse-proxy routes buffer a bounded body
   // until END_STREAM; legacy routes discard it after sending an error.
   std::optional<HttpRequest> pending_request; ///< Request awaiting its body.
@@ -669,6 +676,7 @@ class Http2Connection {
     if (inserted) {
       it->second.id = stream_id;
       it->second.send_window = peer_initial_window_;
+      it->second.started = runtime::Clock::now();
     }
     return it->second;
   }
@@ -1109,6 +1117,9 @@ class Http2Connection {
       return true;
     }
     Stream& stream = it->second;
+    stream.method = request.value().method;
+    stream.path = request.value().path;
+    stream.authority = request.value().authority;
 
     if (end_stream) {
       if (!method_allowed) {
@@ -1319,6 +1330,22 @@ class Http2Connection {
   }
 
   /**
+   * @brief Reports a stream's first final response decision exactly once.
+   * @param stream Stream that owns the retained request facts.
+   * @param status Numeric final response status.
+   * @param upgrade Whether the decision accepted a protocol upgrade.
+   */
+  void ObserveStream(Stream& stream, int status, bool upgrade = false) {
+    if (stream.observed) {
+      return;
+    }
+    stream.observed = true;
+    routes_->observe(make_request_observation(
+        stream.method, stream.path, stream.authority, "HTTP/2", status,
+        stream.started, upgrade));
+  }
+
+  /**
    * @brief Converts a shared handler response into HEADERS and queued DATA.
    * @param stream_id Target stream.
    * @param response Finalized response.
@@ -1328,6 +1355,7 @@ class Http2Connection {
     if (it == streams_.end() || it->second.headers_sent) {
       return;
     }
+    ObserveStream(it->second, response_status_code(response.status));
     const std::vector<std::uint8_t> encoded = EncodeResponseHeaders(response);
     const bool has_body = !response.body.empty();
     AppendHeaderFrames(stream_id, encoded, !has_body);
@@ -1358,6 +1386,7 @@ class Http2Connection {
       producer->cancel();
       return;
     }
+    ObserveStream(it->second, response_status_code(response.status));
     const std::vector<std::uint8_t> encoded = EncodeResponseHeaders(response);
     AppendHeaderFrames(stream_id, encoded, false);
     it->second.headers_sent = true;
