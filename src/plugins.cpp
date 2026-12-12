@@ -288,7 +288,7 @@ RequestSource make_request_source(const HttpRequest& request,
 RequestObservation make_request_observation(
     const std::string& method, const std::string& path,
     const std::string& authority, std::string protocol, int status,
-    runtime::TimePoint started, const RequestSource& source, bool upgrade) {
+    runtime::TimePoint started, bool upgrade, const RequestSource& source) {
   RequestObservation observation;
   observation.timestamp = std::chrono::system_clock::now();
   observation.method = method.empty() ? "-" : method;
@@ -317,11 +317,10 @@ RequestObservation make_request_observation(
 
 RequestObservation make_request_observation(
     const HttpRequest& request, std::string protocol, int status,
-    runtime::TimePoint started, std::string peer_ip, bool upgrade) {
+    runtime::TimePoint started, bool upgrade, std::string peer_ip) {
   return make_request_observation(
       request.method, request.path, request.authority, std::move(protocol),
-      status, started, make_request_source(request, std::move(peer_ip)),
-      upgrade);
+      status, started, upgrade, make_request_source(request, std::move(peer_ip)));
 }
 
 void RouteConfig::observe(const RequestObservation& observation) const {

@@ -492,8 +492,8 @@ RequestSource make_request_source(const HttpRequest& request,
 RequestObservation make_request_observation(
     const std::string& method, const std::string& path,
     const std::string& authority, std::string protocol, int status,
-    runtime::TimePoint started, const RequestSource& source,
-    bool upgrade = false);
+    runtime::TimePoint started, bool upgrade = false,
+    const RequestSource& source = {});
 
 /**
  * @brief Builds one sanitized observation from a parsed request.
@@ -510,7 +510,7 @@ RequestObservation make_request_observation(
  */
 RequestObservation make_request_observation(
     const HttpRequest& request, std::string protocol, int status,
-    runtime::TimePoint started, std::string peer_ip, bool upgrade = false);
+    runtime::TimePoint started, bool upgrade = false, std::string peer_ip = {});
 
 /**
  * @brief Validates a route as a slash-prefixed path without query or fragment.

@@ -1349,7 +1349,7 @@ class Http2Connection {
     stream.observed = true;
     routes_->observe(make_request_observation(
         stream.method, stream.path, stream.authority, "HTTP/2", status,
-        stream.started, stream.source, false));
+        stream.started, false, stream.source));
   }
 
   /**

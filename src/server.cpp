@@ -88,12 +88,12 @@ void ObserveResponse(RouteConfig& routes, const HttpRequest* request,
   }
   if (request != nullptr) {
     routes.observe(make_request_observation(*request, protocol, status,
-                                            started, peer_ip, upgrade));
+                                            started, upgrade, peer_ip));
   } else {
     RequestSource source;
     source.peer_ip = peer_ip;
     routes.observe(make_request_observation("-", "-", "", protocol, status,
-                                            started, source, upgrade));
+                                            started, upgrade, source));
   }
 }
 

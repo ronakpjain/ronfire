@@ -457,7 +457,7 @@ TEST(Plugins, ObserverConfigurationAndFields) {
   ASSERT_TRUE(request.has_value());
   const auto started = Clock::now() - std::chrono::milliseconds(2);
   const auto observation = ronfire::make_request_observation(
-      request.value(), request.value().version, 200, started, "192.0.2.9");
+      request.value(), request.value().version, 200, started, false, "192.0.2.9");
   routes.observe(observation);
 
   ASSERT_EQ(observer->observations.size(), 1u);
@@ -524,7 +524,7 @@ TEST(Plugins, ObservationFallbacksAndStatusParsing) {
   ronfire::RequestSource source;
   source.peer_ip = "203.0.113.9";
   const auto unparsed = ronfire::make_request_observation(
-      "", "", "", "", 400, Clock::now(), source);
+      "", "", "", "", 400, Clock::now(), false, source);
   EXPECT_EQ(unparsed.method, "-");
   EXPECT_EQ(unparsed.path, "-");
   EXPECT_EQ(unparsed.host, "");
@@ -588,7 +588,7 @@ TEST(Plugins, ObserverValidationAndFailureContainment) {
       "[plugin.throwing.main]\n[plugin.observer.main]\n", registry);
   EXPECT_EQ(routes.observer_count(), 2);
   EXPECT_NO_THROW(routes.observe(ronfire::make_request_observation(
-      "GET", "/", "", "HTTP/1.1", 200, Clock::now(), ronfire::RequestSource{})));
+      "GET", "/", "", "HTTP/1.1", 200, Clock::now())));
   ASSERT_EQ(recording->observations.size(), 1u);
   EXPECT_EQ(recording->observations.front().status, 200);
 }
