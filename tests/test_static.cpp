@@ -54,7 +54,118 @@ TEST(Static, ConfiguredCacheHeaders) {
   fs::remove_all(base);
 }
 
-/** @brief Checks that memory and size limits control the in-process cache. */
+/** @brief Returns one header value from a raw response header block. */
+std::string ResponseHeader(const std::string& headers, const std::string& name) {
+  std::size_t at = 0;
+  while (at < headers.size()) {
+    const std::size_t end = headers.find("\r\n", at);
+    const std::string line =
+        headers.substr(at, end == std::string::npos ? end : end - at);
+    if (line.rfind(name + ": ", 0) == 0) {
+      return line.substr(name.size() + 2);
+    }
+    if (end == std::string::npos) break;
+    at = end + 2;
+  }
+  return {};
+}
+
+/** @brief Exercises ETag, Last-Modified, and conditional 304 responses. */
+TEST(Static, ConditionalRequests) {
+  namespace fs = std::filesystem;
+  const fs::path base = fs::temp_directory_path() /
+                        ("ronfire-validators-" + std::to_string(::getpid()));
+  fs::remove_all(base);
+  fs::create_directories(base);
+  WriteFile(base / "page.html", "hello");
+
+  ronfire::StaticCacheConfig cache;
+  cache.defaults.policy.max_age = 30;
+  cache.defaults.etag = true;
+  cache.defaults.last_modified = true;
+  auto root = ronfire::DocumentRoot::make(base.string(), std::nullopt, cache);
+  ASSERT_TRUE(root.has_value()) << root.error();
+  const auto& document_root = root.value();
+
+  const auto first = ronfire::serve_static_request(
+      parse_http_request("GET /page.html HTTP/1.1\r\n\r\n").value(),
+      document_root);
+  ASSERT_EQ(first.status, "HTTP/1.1 200 OK\r\n");
+  const std::string etag = ResponseHeader(first.headers, "ETag");
+  const std::string modified = ResponseHeader(first.headers, "Last-Modified");
+  EXPECT_FALSE(etag.empty());
+  EXPECT_FALSE(modified.empty());
+  EXPECT_NE(first.headers.find("Cache-Control: max-age=30\r\n"),
+            std::string::npos);
+
+  const auto matching = ronfire::serve_static_request(
+      parse_http_request("GET /page.html HTTP/1.1\r\nIf-None-Match: " + etag +
+                         "\r\n\r\n")
+          .value(),
+      document_root);
+  EXPECT_EQ(matching.status, "HTTP/1.1 304 Not Modified\r\n");
+  EXPECT_TRUE(matching.body.empty());
+  EXPECT_NE(matching.headers.find("ETag: " + etag + "\r\n"),
+            std::string::npos);
+  EXPECT_NE(matching.headers.find("Cache-Control: max-age=30\r\n"),
+            std::string::npos);
+
+  // Weak comparison accepts a weak form of the same opaque tag.
+  const auto weak = ronfire::serve_static_request(
+      parse_http_request("GET /page.html HTTP/1.1\r\nIf-None-Match: W/" +
+                         etag + "\r\n\r\n")
+          .value(),
+      document_root);
+  EXPECT_EQ(weak.status, "HTTP/1.1 304 Not Modified\r\n");
+
+  const auto date_hit = ronfire::serve_static_request(
+      parse_http_request("GET /page.html HTTP/1.1\r\nIf-Modified-Since: " +
+                         modified + "\r\n\r\n")
+          .value(),
+      document_root);
+  EXPECT_EQ(date_hit.status, "HTTP/1.1 304 Not Modified\r\n");
+
+  // A present If-None-Match suppresses If-Modified-Since even on a mismatch.
+  const auto precedence = ronfire::serve_static_request(
+      parse_http_request("GET /page.html HTTP/1.1\r\nIf-None-Match: \"other\""
+                         "\r\nIf-Modified-Since: " +
+                         modified + "\r\n\r\n")
+          .value(),
+      document_root);
+  EXPECT_EQ(precedence.status, "HTTP/1.1 200 OK\r\n");
+
+  const auto head = ronfire::serve_static_request(
+      parse_http_request("HEAD /page.html HTTP/1.1\r\nIf-None-Match: " + etag +
+                         "\r\n\r\n")
+          .value(),
+      document_root);
+  EXPECT_EQ(head.status, "HTTP/1.1 304 Not Modified\r\n");
+  EXPECT_TRUE(head.body.empty());
+  fs::remove_all(base);
+}
+
+/** @brief Leaves responses unchanged when validators are not configured. */
+TEST(Static, ConditionalRequestsDisabled) {
+  namespace fs = std::filesystem;
+  const fs::path base = fs::temp_directory_path() /
+                        ("ronfire-novalidators-" + std::to_string(::getpid()));
+  fs::remove_all(base);
+  fs::create_directories(base);
+  WriteFile(base / "page.html", "hello");
+  auto root = ronfire::DocumentRoot::make(base.string(), std::nullopt);
+  ASSERT_TRUE(root.has_value());
+  const auto response = ronfire::serve_static_request(
+      parse_http_request("GET /page.html HTTP/1.1\r\n"
+                         "If-None-Match: *\r\n\r\n")
+          .value(),
+      root.value());
+  EXPECT_EQ(response.status, "HTTP/1.1 200 OK\r\n");
+  EXPECT_EQ(response.headers.find("ETag:"), std::string::npos);
+  EXPECT_EQ(response.headers.find("Last-Modified:"), std::string::npos);
+  fs::remove_all(base);
+}
+
+
 TEST(Static, MemoryCachePolicy) {
   namespace fs = std::filesystem;
   const fs::path base = fs::temp_directory_path() /

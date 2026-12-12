@@ -10,6 +10,10 @@
 #include <cerrno>
 #include <climits>
 #include <cstdlib>
+#include <ctime>
+#include <iomanip>
+#include <locale>
+#include <sstream>
 #include <unordered_map>
 #include <utility>
 
@@ -110,6 +114,196 @@ bool CacheValid(const CachedResponse& entry, const struct stat& info) {
   const timespec mtime = MtimeOf(info);
   return entry.size == info.st_size && entry.mtime.tv_sec == mtime.tv_sec &&
          entry.mtime.tv_nsec == mtime.tv_nsec;
+}
+
+/**
+ * @param text Header fragment to trim.
+ * @return The text without leading or trailing ASCII whitespace.
+ */
+std::string TrimHttpWhitespace(std::string text) {
+  const std::size_t start = text.find_first_not_of(" \t");
+  if (start == std::string::npos) {
+    return {};
+  }
+  const std::size_t end = text.find_last_not_of(" \t");
+  return text.substr(start, end - start + 1);
+}
+
+/**
+ * @param a First header name.
+ * @param b Second header name.
+ * @return Whether both names match with ASCII case folded.
+ */
+bool HeaderNameEquals(const std::string& a, const std::string& b) {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    char x = a[i];
+    char y = b[i];
+    if (x >= 'A' && x <= 'Z') x = static_cast<char>(x + ('a' - 'A'));
+    if (y >= 'A' && y <= 'Z') y = static_cast<char>(y + ('a' - 'A'));
+    if (x != y) return false;
+  }
+  return true;
+}
+
+/**
+ * @param info Current file metadata.
+ * @return A strong quoted entity tag derived from size and modification time.
+ */
+std::string MakeEtag(const struct stat& info) {
+  const timespec mtime = MtimeOf(info);
+  return "\"" + std::to_string(static_cast<long long>(info.st_size)) + "-" +
+         std::to_string(static_cast<long long>(mtime.tv_sec)) + "-" +
+         std::to_string(static_cast<long long>(mtime.tv_nsec)) + "\"";
+}
+
+/**
+ * @param seconds Unix timestamp to format.
+ * @return An IMF-fixdate value, or an empty string on failure.
+ */
+std::string FormatHttpDate(std::time_t seconds) {
+  std::tm tm{};
+  if (::gmtime_r(&seconds, &tm) == nullptr) {
+    return {};
+  }
+  char buffer[64];
+  if (std::strftime(buffer, sizeof(buffer), "%a, %d %b %Y %H:%M:%S GMT",
+                    &tm) == 0) {
+    return {};
+  }
+  return buffer;
+}
+
+/**
+ * @param year Civil year.
+ * @param month Civil month in the range 1-12.
+ * @param day Civil day in the range 1-31.
+ * @return Days since 1970-01-01 in the proleptic Gregorian calendar.
+ */
+std::int64_t DaysFromCivil(std::int64_t year, unsigned month, unsigned day) {
+  year -= month <= 2;
+  const std::int64_t era = (year >= 0 ? year : year - 399) / 400;
+  const unsigned yoe = static_cast<unsigned>(year - era * 400);
+  const unsigned adjusted = month > 2 ? month - 3 : month + 9;
+  const unsigned doy = (153 * adjusted + 2) / 5 + day - 1;
+  const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + static_cast<std::int64_t>(doe) - 719468;
+}
+
+/**
+ * @param value IMF-fixdate value to parse.
+ * @return The represented Unix timestamp, or @c nullopt for another format.
+ */
+std::optional<std::time_t> ParseHttpDate(const std::string& value) {
+  std::tm tm{};
+  std::istringstream input(value);
+  input.imbue(std::locale::classic());
+  input >> std::get_time(&tm, "%a, %d %b %Y %H:%M:%S GMT");
+  if (input.fail() || tm.tm_mon < 0 || tm.tm_mon > 11 || tm.tm_mday < 1 ||
+      tm.tm_mday > 31 || tm.tm_hour < 0 || tm.tm_hour > 23 ||
+      tm.tm_min < 0 || tm.tm_min > 59 || tm.tm_sec < 0 || tm.tm_sec > 60) {
+    return std::nullopt;
+  }
+  const std::int64_t seconds =
+      DaysFromCivil(static_cast<std::int64_t>(tm.tm_year) + 1900,
+                    static_cast<unsigned>(tm.tm_mon + 1),
+                    static_cast<unsigned>(tm.tm_mday)) *
+          86400 +
+      static_cast<std::int64_t>(tm.tm_hour) * 3600 +
+      static_cast<std::int64_t>(tm.tm_min) * 60 +
+      static_cast<std::int64_t>(tm.tm_sec > 59 ? 59 : tm.tm_sec);
+  return static_cast<std::time_t>(seconds);
+}
+
+/**
+ * @param value One If-None-Match field value.
+ * @param etag Current entity tag including quotes.
+ * @return Whether a weak comparison matches the current representation.
+ */
+bool EtagListMatches(const std::string& value, const std::string& etag) {
+  std::size_t at = 0;
+  while (at <= value.size()) {
+    const std::size_t comma = value.find(',', at);
+    std::string token = TrimHttpWhitespace(value.substr(
+        at, comma == std::string::npos ? comma : comma - at));
+    if (token == "*") {
+      return true;
+    }
+    if (token.rfind("W/", 0) == 0 || token.rfind("w/", 0) == 0) {
+      token.erase(0, 2);
+    }
+    if (token == etag) {
+      return true;
+    }
+    if (comma == std::string::npos) {
+      break;
+    }
+    at = comma + 1;
+  }
+  return false;
+}
+
+/**
+ * @param request Parsed client request.
+ * @param info Current file metadata.
+ * @param etag Current entity tag, or empty when disabled.
+ * @param last_modified Current Last-Modified value, or empty when disabled.
+ * @return Whether a configured validator makes the request conditional-hit.
+ */
+bool IsNotModified(const HttpRequest& request, const struct stat& info,
+                   const std::string& etag,
+                   const std::string& last_modified) {
+  if (!etag.empty()) {
+    bool saw_if_none_match = false;
+    for (const auto& [name, value] : request.headers) {
+      if (!HeaderNameEquals(name, "If-None-Match")) continue;
+      saw_if_none_match = true;
+      if (EtagListMatches(value, etag)) {
+        return true;
+      }
+    }
+    // RFC 9110: If-Modified-Since is ignored when If-None-Match is present.
+    if (saw_if_none_match) {
+      return false;
+    }
+  }
+  if (!last_modified.empty()) {
+    for (const auto& [name, value] : request.headers) {
+      if (!HeaderNameEquals(name, "If-Modified-Since")) continue;
+      const auto since = ParseHttpDate(TrimHttpWhitespace(value));
+      if (since.has_value() && MtimeOf(info).tv_sec <= *since) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * @brief Builds a 304 carrying the validators and cache directives.
+ * @param rule Policy selected for the request path.
+ * @param info Current file metadata.
+ * @return A bodyless Not Modified response.
+ */
+HttpResponse NotModifiedResponse(const StaticCacheRule& rule,
+                                 const struct stat& info) {
+  HttpResponse response;
+  response.status = "HTTP/1.1 304 Not Modified\r\n";
+  const std::string cache_control = rule.policy.CacheControlValue();
+  if (!cache_control.empty()) {
+    response.headers += "Cache-Control: " + cache_control + "\r\n";
+  }
+  if (rule.etag) {
+    response.headers += "ETag: " + MakeEtag(info) + "\r\n";
+  }
+  if (rule.last_modified) {
+    const std::string date = FormatHttpDate(MtimeOf(info).tv_sec);
+    if (!date.empty()) {
+      response.headers += "Last-Modified: " + date + "\r\n";
+    }
+  }
+  response.headers += "\r\n";
+  return response;
 }
 
 /** @return The website's response for a missing or unreadable resource. */
@@ -260,60 +454,87 @@ std::optional<std::string> DocumentRoot::ResolveOnce(const std::string& path) co
   return std::nullopt;
 }
 
-HttpResponse generate_response(const std::string& full_path,
+namespace {
+
+/**
+ * @brief Reads one regular file into a response under a static cache rule.
+ * @param full_path Canonical regular file path.
+ * @param info Metadata observed immediately before the read.
+ * @param rule Policy selected for the request path.
+ * @return A 200 response, or 404 when the file cannot be opened.
+ */
+HttpResponse BuildFileResponse(const std::string& full_path,
+                               const struct stat& info,
                                const StaticCacheRule& rule) {
-  HttpResponse response;
-  struct stat info {};
-  if (::stat(full_path.c_str(), &info) == 0 && S_ISREG(info.st_mode)) {
-    auto& cache = ResponseCache();
-    if (rule.memory) {
-      const auto it = cache.find(full_path);
-      if (it != cache.end() && CacheValid(it->second, info)) {
-        return it->second.response;
-      }
-    }
-    const int fd = ::open(full_path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-      std::vector<std::uint8_t> contents;
-      contents.reserve(static_cast<std::size_t>(info.st_size));
-      std::uint8_t chunk[16384];
-      while (true) {
-        const ssize_t n = ::read(fd, chunk, sizeof(chunk));
-        if (n > 0) {
-          contents.insert(contents.end(), chunk, chunk + n);
-        } else if (n == 0) {
-          break;
-        } else if (errno == EINTR) {
-          continue;
-        } else {
-          break;
-        }
-      }
-      ::close(fd);
-      response.status = "HTTP/1.1 200 OK\r\n";
-      response.headers = "Content-Length: " + std::to_string(contents.size()) +
-                         "\r\nContent-Type: " + guess_mime_type(full_path) +
-                         "\r\nAccept-Ranges: bytes\r\n";
-      const std::string cache_control = rule.policy.CacheControlValue();
-      if (!cache_control.empty()) {
-        response.headers += "Cache-Control: " + cache_control + "\r\n";
-      }
-      response.headers += "\r\n";
-      response.body = contents;
-      const bool within_limit =
-          !rule.memory_max_bytes.has_value() ||
-          contents.size() <= *rule.memory_max_bytes;
-      if (rule.memory && within_limit) {
-        CachedResponse entry;
-        entry.response = response;
-        entry.mtime = MtimeOf(info);
-        entry.size = info.st_size;
-        cache[full_path] = std::move(entry);
-      }
-      return response;
+  auto& cache = ResponseCache();
+  if (rule.memory) {
+    const auto it = cache.find(full_path);
+    if (it != cache.end() && CacheValid(it->second, info)) {
+      return it->second.response;
     }
   }
-  return NotFoundResponse();
+  const int fd = ::open(full_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return NotFoundResponse();
+  }
+  std::vector<std::uint8_t> contents;
+  contents.reserve(static_cast<std::size_t>(info.st_size));
+  std::uint8_t chunk[16384];
+  while (true) {
+    const ssize_t n = ::read(fd, chunk, sizeof(chunk));
+    if (n > 0) {
+      contents.insert(contents.end(), chunk, chunk + n);
+    } else if (n == 0) {
+      break;
+    } else if (errno == EINTR) {
+      continue;
+    } else {
+      break;
+    }
+  }
+  ::close(fd);
+  HttpResponse response;
+  response.status = "HTTP/1.1 200 OK\r\n";
+  response.headers = "Content-Length: " + std::to_string(contents.size()) +
+                     "\r\nContent-Type: " + guess_mime_type(full_path) +
+                     "\r\nAccept-Ranges: bytes\r\n";
+  const std::string cache_control = rule.policy.CacheControlValue();
+  if (!cache_control.empty()) {
+    response.headers += "Cache-Control: " + cache_control + "\r\n";
+  }
+  if (rule.etag) {
+    response.headers += "ETag: " + MakeEtag(info) + "\r\n";
+  }
+  if (rule.last_modified) {
+    const std::string date = FormatHttpDate(MtimeOf(info).tv_sec);
+    if (!date.empty()) {
+      response.headers += "Last-Modified: " + date + "\r\n";
+    }
+  }
+  response.headers += "\r\n";
+  response.body = contents;
+  const bool within_limit =
+      !rule.memory_max_bytes.has_value() ||
+      contents.size() <= *rule.memory_max_bytes;
+  if (rule.memory && within_limit) {
+    CachedResponse entry;
+    entry.response = response;
+    entry.mtime = MtimeOf(info);
+    entry.size = info.st_size;
+    cache[full_path] = std::move(entry);
+  }
+  return response;
+}
+
+}  // namespace
+
+HttpResponse generate_response(const std::string& full_path,
+                               const StaticCacheRule& rule) {
+  struct stat info {};
+  if (::stat(full_path.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) {
+    return NotFoundResponse();
+  }
+  return BuildFileResponse(full_path, info, rule);
 }
 
 HttpResponse generate_response(const std::string& full_path) {
@@ -326,9 +547,19 @@ HttpResponse serve_static_request(const HttpRequest& request,
   if (!full_path.has_value()) {
     return finalize_response(NotFoundResponse(), request);
   }
+  struct stat info {};
+  if (::stat(full_path->c_str(), &info) != 0 || !S_ISREG(info.st_mode)) {
+    return finalize_response(NotFoundResponse(), request);
+  }
   const StaticCacheRule& rule =
       document_root.cache_config().Match(request.path);
-  return finalize_response(generate_response(*full_path, rule), request);
+  const std::string etag = rule.etag ? MakeEtag(info) : std::string();
+  const std::string last_modified =
+      rule.last_modified ? FormatHttpDate(MtimeOf(info).tv_sec) : std::string();
+  if (IsNotModified(request, info, etag, last_modified)) {
+    return finalize_response(NotModifiedResponse(rule, info), request);
+  }
+  return finalize_response(BuildFileResponse(*full_path, info, rule), request);
 }
 
 std::string guess_mime_type(const std::string& path) {
