@@ -2,9 +2,58 @@
 
 #include "test_util.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <span>
+#include <stdexcept>
+
+#include "hpack.h"
+#include "http2.h"
+#include "server.h"
+
 using namespace testutil;
 
 namespace {
+
+/** @brief Records every observation for assertions. */
+class RecordingObserver : public ronfire::RequestObserver {
+ public:
+  void observe(const ronfire::RequestObservation& observation) override {
+    observations.push_back(observation);
+  }
+
+  std::vector<ronfire::RequestObservation> observations;
+};
+
+/** @brief Observer that always throws, to check failure containment. */
+class ThrowingObserver : public ronfire::RequestObserver {
+ public:
+  void observe(const ronfire::RequestObservation&) override {
+    throw std::runtime_error("observer failure");
+  }
+};
+
+/** @brief Observer-only factory delegating to a test builder. */
+class ObserverFactory : public ronfire::PluginFactory {
+ public:
+  using Builder = std::function<std::shared_ptr<ronfire::RequestObserver>(
+      const std::map<std::string, std::string>&)>;
+
+  /** @param builder Callable that produces the observer or throws. */
+  explicit ObserverFactory(Builder builder) : builder_(std::move(builder)) {}
+
+  bool observer_only() const override { return true; }
+
+  std::shared_ptr<ronfire::RequestObserver> build_observer(
+      const std::string&, const std::map<std::string, std::string>& fields)
+      override {
+    return builder_(fields);
+  }
+
+ private:
+  Builder builder_;
+};
 
 /** @brief Test factory accepting a route field without other configuration. */
 class TestFactory : public ronfire::PluginFactory {
@@ -66,6 +115,179 @@ std::shared_ptr<ronfire::PluginHandler> TestFactory::build(
     return std::make_shared<TestHandler>(prefix->second, true, host_value);
   }
   return std::make_shared<TestHandler>(route->second, false, host_value);
+}
+
+/** @brief Runs one HTTP/1 test connection to completion. */
+Task<void> RunHttp1(int fd, ronfire::RouteConfig* routes,
+                    const ronfire::DocumentRoot* root, ronfire::TtlCache* cache,
+                    const ronfire::AsyncLogger* logger,
+                    const ronfire::RedirectPolicy* redirect, bool* done) {
+  co_await ronfire::serve_http1(fd, nullptr, *routes, *root, *cache, redirect,
+                                *logger);
+  *done = true;
+}
+
+/** @brief Runs one HTTP/2 test connection to completion. */
+Task<void> RunHttp2(int fd, ronfire::RouteConfig* routes,
+                    const ronfire::DocumentRoot* root, ronfire::TtlCache* cache,
+                    const ronfire::AsyncLogger* logger, bool* done) {
+  co_await ronfire::serve_http2(fd, nullptr, *routes, *root, *cache, *logger);
+  *done = true;
+}
+
+/** @brief Waits for a test server flag with a bounded spin. */
+Task<void> WaitUntil(bool* flag) {
+  for (int spins = 0; spins < 2000 && !*flag; ++spins) {
+    co_await sleep(std::chrono::milliseconds(1));
+  }
+}
+
+/** @brief Sends one request and reads until the server closes. */
+Task<std::string> ExchangeHttp1(int fd, std::string request) {
+  const auto deadline = Clock::now() + std::chrono::seconds(5);
+  co_await write_all(fd, request.data(), request.size(), deadline);
+  std::string response;
+  char chunk[4096];
+  for (;;) {
+    auto got = co_await read_once(fd, chunk, sizeof(chunk), deadline);
+    if (!got.has_value() || got.value() == 0) {
+      break;
+    }
+    response.append(chunk, static_cast<std::size_t>(got.value()));
+  }
+  co_return response;
+}
+
+/** @brief Appends one HTTP/2 frame. */
+void AppendH2Frame(std::string& out, std::uint8_t type, std::uint8_t flags,
+                   std::uint32_t stream, std::string_view payload) {
+  const auto length = static_cast<std::uint32_t>(payload.size());
+  out.push_back(static_cast<char>((length >> 16) & 0xff));
+  out.push_back(static_cast<char>((length >> 8) & 0xff));
+  out.push_back(static_cast<char>(length & 0xff));
+  out.push_back(static_cast<char>(type));
+  out.push_back(static_cast<char>(flags));
+  out.push_back(static_cast<char>((stream >> 24) & 0xff));
+  out.push_back(static_cast<char>((stream >> 16) & 0xff));
+  out.push_back(static_cast<char>((stream >> 8) & 0xff));
+  out.push_back(static_cast<char>(stream & 0xff));
+  out.append(payload.data(), payload.size());
+}
+
+/** @brief Reads exactly @p count bytes or reports failure. */
+Task<bool> ReadExact(int fd, std::size_t count, std::string* out) {
+  const auto deadline = Clock::now() + std::chrono::seconds(5);
+  char chunk[4096];
+  while (out->size() < count) {
+    const std::size_t want = std::min(count - out->size(), sizeof(chunk));
+    auto got = co_await read_once(fd, chunk, want, deadline);
+    if (!got.has_value() || got.value() == 0) {
+      co_return false;
+    }
+    out->append(chunk, static_cast<std::size_t>(got.value()));
+  }
+  co_return true;
+}
+
+/** @brief Result of one HTTP/2 test request. */
+struct H2Result {
+  int status = 0; ///< Decoded @c :status value, or 0.
+  bool ended = false; ///< Whether the stream ended.
+};
+
+/** @brief Sends one HTTP/2 request and collects its status. */
+Task<H2Result> ExchangeHttp2(int fd, const ronfire::HpackHeaders& fields) {
+  constexpr std::string_view kPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+  std::string bytes(kPreface);
+  AppendH2Frame(bytes, 4, 0, 0, {});
+  const auto encoded = ronfire::encode_hpack(fields);
+  AppendH2Frame(bytes, 1, 0x4 | 0x1, 1,
+                std::string_view(reinterpret_cast<const char*>(encoded.data()),
+                                 encoded.size()));
+  const auto deadline = Clock::now() + std::chrono::seconds(5);
+  auto written = co_await write_all(fd, bytes.data(), bytes.size(), deadline);
+  if (!written.has_value()) {
+    co_return H2Result{};
+  }
+
+  H2Result result;
+  ronfire::HpackDecoder decoder;
+  std::string header_block;
+  while (!result.ended) {
+    std::string head;
+    if (!co_await ReadExact(fd, 9, &head)) {
+      break;
+    }
+    const auto* raw = reinterpret_cast<const unsigned char*>(head.data());
+    const std::uint32_t length = (static_cast<std::uint32_t>(raw[0]) << 16) |
+                                 (static_cast<std::uint32_t>(raw[1]) << 8) |
+                                 static_cast<std::uint32_t>(raw[2]);
+    const auto type = static_cast<std::uint8_t>(raw[3]);
+    const auto flags = static_cast<std::uint8_t>(raw[4]);
+    const std::uint32_t stream = ((static_cast<std::uint32_t>(raw[5]) << 24) |
+                                  (static_cast<std::uint32_t>(raw[6]) << 16) |
+                                  (static_cast<std::uint32_t>(raw[7]) << 8) |
+                                  static_cast<std::uint32_t>(raw[8])) &
+                                 0x7fffffffu;
+    std::string payload;
+    if (!co_await ReadExact(fd, length, &payload)) {
+      break;
+    }
+    if (stream != 1) {
+      continue;
+    }
+    if (type == 1 || type == 9) {
+      header_block += payload;
+      if ((flags & 0x4) != 0) {
+        ronfire::HpackHeaders decoded;
+        const auto* block =
+            reinterpret_cast<const std::uint8_t*>(header_block.data());
+        if (decoder.decode(
+                std::span<const std::uint8_t>(block, header_block.size()),
+                decoded, 1u << 20u) == ronfire::HpackDecodeResult::Ok) {
+          for (const auto& [name, value] : decoded) {
+            if (name == ":status") {
+              result.status = std::stoi(value);
+            }
+          }
+        }
+      }
+    }
+    if ((flags & 0x1) != 0) {
+      result.ended = true;
+    }
+  }
+  co_return result;
+}
+
+/** @brief Fresh temporary document root removed at scope exit. */
+class TempDirectory {
+ public:
+  explicit TempDirectory(const std::string& name) {
+    path_ = std::filesystem::temp_directory_path() /
+            ("ronfire-plugins-" + name + "-" + std::to_string(::getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+    std::filesystem::create_directories(path_);
+  }
+
+  ~TempDirectory() {
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+  }
+
+  TempDirectory(const TempDirectory&) = delete;
+  TempDirectory& operator=(const TempDirectory&) = delete;
+
+  const std::filesystem::path& path() const { return path_; }
+
+ private:
+  std::filesystem::path path_;
+};
+
+/** @brief Writes one fixture file. */
+void WriteFile(const std::filesystem::path& path, const std::string& data) {
+  std::ofstream(path, std::ios::binary) << data;
 }
 
 }  // namespace
@@ -209,6 +431,330 @@ TEST(Plugins, TtlCacheFreshAndStale) {
   EXPECT_TRUE(cache.stale("/r").has_value());
 }
 
+
+/** @brief Checks observer config parsing and sanitized observation fields. */
+TEST(Plugins, ObserverConfigurationAndFields) {
+  auto observer = std::make_shared<RecordingObserver>();
+  ronfire::PluginRegistry registry;
+  registry.register_plugin(
+      "observer", std::make_shared<ObserverFactory>(
+                      [observer](const std::map<std::string, std::string>&) {
+                        return observer;
+                      }));
+  auto routes = ronfire::RouteConfig::parse_with_registry(
+      "[plugin.observer.main]\n", registry);
+  EXPECT_EQ(routes.route_count(), 0);
+  EXPECT_EQ(routes.observer_count(), 1);
+
+  const auto request = parse_http_request(
+      "GET /file?token=secret HTTP/1.1\r\n"
+      "Host: Example.COM:8443\r\n"
+      "Authorization: Bearer secret\r\n\r\n");
+  ASSERT_TRUE(request.has_value());
+  const auto started = Clock::now() - std::chrono::milliseconds(2);
+  const auto observation = ronfire::make_request_observation(
+      request.value(), request.value().version, 200, started);
+  routes.observe(observation);
+
+  ASSERT_EQ(observer->observations.size(), 1u);
+  const auto& seen = observer->observations.front();
+  EXPECT_EQ(seen.method, "GET");
+  EXPECT_EQ(seen.path, "/file");
+  EXPECT_EQ(seen.host, "example.com");
+  EXPECT_EQ(seen.protocol, "HTTP/1.1");
+  EXPECT_EQ(seen.status, 200);
+  EXPECT_FALSE(seen.upgrade);
+  EXPECT_GE(seen.elapsed, std::chrono::milliseconds(2));
+  EXPECT_GT(seen.timestamp.time_since_epoch().count(), 0);
+}
+
+/** @brief Checks unparsed-request placeholders and status-line parsing. */
+TEST(Plugins, ObservationFallbacksAndStatusParsing) {
+  const auto unparsed = ronfire::make_request_observation(
+      "", "", "", "", 400, Clock::now());
+  EXPECT_EQ(unparsed.method, "-");
+  EXPECT_EQ(unparsed.path, "-");
+  EXPECT_EQ(unparsed.host, "");
+  EXPECT_EQ(unparsed.protocol, "-");
+  EXPECT_EQ(unparsed.status, 400);
+
+  EXPECT_EQ(ronfire::response_status_code("HTTP/1.1 200 OK\r\n"), 200);
+  EXPECT_EQ(ronfire::response_status_code("HTTP/1.0 101 Switching Protocols"),
+            101);
+  EXPECT_EQ(ronfire::response_status_code("HTTP/1.1 404"), 404);
+  EXPECT_EQ(ronfire::response_status_code("HTTP/1.1 2001"), 0);
+  EXPECT_EQ(ronfire::response_status_code("HTTP/1.1 20"), 0);
+  EXPECT_EQ(ronfire::response_status_code(""), 0);
+}
+
+/** @brief Checks observer factory rejection and contained observer failures. */
+TEST(Plugins, ObserverValidationAndFailureContainment) {
+  auto recording = std::make_shared<RecordingObserver>();
+  ronfire::PluginRegistry registry;
+  registry.register_plugin(
+      "observer", std::make_shared<ObserverFactory>(
+                      [recording](const std::map<std::string, std::string>&) {
+                        return recording;
+                      }));
+  registry.register_plugin(
+      "throwing", std::make_shared<ObserverFactory>(
+                      [](const std::map<std::string, std::string>&) {
+                        return std::make_shared<ThrowingObserver>();
+                      }));
+  registry.register_plugin(
+      "empty", std::make_shared<ObserverFactory>(
+                   [](const std::map<std::string, std::string>&)
+                       -> std::shared_ptr<ronfire::RequestObserver> {
+                     return nullptr;
+                   }));
+  registry.register_plugin(
+      "rejecting", std::make_shared<ObserverFactory>(
+                       [](const std::map<std::string, std::string>&)
+                           -> std::shared_ptr<ronfire::RequestObserver> {
+                         throw ronfire::ConfigError("bad observer field");
+                       }));
+
+  const auto bad = [&registry](const std::string& contents) {
+    try {
+      ronfire::RouteConfig::parse_with_registry(contents, registry);
+      return false;
+    } catch (const ronfire::ConfigError&) {
+      return true;
+    }
+  };
+  EXPECT_TRUE(bad("[plugin.observer.main]\n[plugin.observer.main]\n"));
+  EXPECT_TRUE(bad("[plugin.empty.main]\n"));
+  EXPECT_TRUE(bad("[plugin.rejecting.main]\n"));
+
+  auto routes = ronfire::RouteConfig::parse_with_registry(
+      "[plugin.throwing.main]\n[plugin.observer.main]\n", registry);
+  EXPECT_EQ(routes.observer_count(), 2);
+  EXPECT_NO_THROW(routes.observe(ronfire::make_request_observation(
+      "GET", "/", "", "HTTP/1.1", 200, Clock::now())));
+  ASSERT_EQ(recording->observations.size(), 1u);
+  EXPECT_EQ(recording->observations.front().status, 200);
+}
+
+/** @brief Records one static HTTP/1 response with a sanitized host and path. */
+TEST(Plugins, ObservesHttp1StaticResponse) {
+  TempDirectory base("h1-static");
+  WriteFile(base.path() / "hello.txt", "hi");
+  auto root = ronfire::DocumentRoot::make(base.path().string(), std::nullopt);
+  ASSERT_TRUE(root.has_value()) << root.error();
+  auto observer = std::make_shared<RecordingObserver>();
+  ronfire::PluginRegistry registry;
+  registry.register_plugin(
+      "observer", std::make_shared<ObserverFactory>(
+                      [observer](const std::map<std::string, std::string>&) {
+                        return observer;
+                      }));
+  auto routes = ronfire::RouteConfig::parse_with_registry(
+      "[plugin.observer.main]\n", registry);
+  ronfire::TtlCache cache;
+  const ronfire::AsyncLogger logger;
+  SocketPair pair;
+  const int server_fd = pair.release_first();
+  const int client_fd = pair.second();
+  bool server_done = false;
+  std::string response;
+
+  auto scenario = [&]() -> Task<void> {
+    EventLoop::current()->spawn(RunHttp1(server_fd, &routes, &root.value(),
+                                         &cache, &logger, nullptr,
+                                         &server_done));
+    response = co_await ExchangeHttp1(
+        client_fd,
+        "GET /hello.txt?secret=1 HTTP/1.1\r\nHost: EXAMPLE.com:8443\r\n"
+        "Authorization: Bearer secret\r\nConnection: close\r\n\r\n");
+    co_await WaitUntil(&server_done);
+  };
+  block_on(scenario());
+
+  EXPECT_EQ(response.rfind("HTTP/1.1 200", 0), 0);
+  ASSERT_EQ(observer->observations.size(), 1u);
+  const auto& seen = observer->observations.front();
+  EXPECT_EQ(seen.method, "GET");
+  EXPECT_EQ(seen.path, "/hello.txt");
+  EXPECT_EQ(seen.host, "example.com");
+  EXPECT_EQ(seen.protocol, "HTTP/1.1");
+  EXPECT_EQ(seen.status, 200);
+  EXPECT_FALSE(seen.upgrade);
+}
+
+/** @brief Records an early method rejection before handler dispatch. */
+TEST(Plugins, ObservesHttp1MethodRejection) {
+  TempDirectory base("h1-method");
+  auto root = ronfire::DocumentRoot::make(base.path().string(),
+                                          std::nullopt);
+  ASSERT_TRUE(root.has_value()) << root.error();
+  auto observer = std::make_shared<RecordingObserver>();
+  ronfire::PluginRegistry registry;
+  registry.register_plugin(
+      "observer", std::make_shared<ObserverFactory>(
+                      [observer](const std::map<std::string, std::string>&) {
+                        return observer;
+                      }));
+  auto routes = ronfire::RouteConfig::parse_with_registry(
+      "[plugin.observer.main]\n", registry);
+  ronfire::TtlCache cache;
+  const ronfire::AsyncLogger logger;
+  SocketPair pair;
+  const int server_fd = pair.release_first();
+  const int client_fd = pair.second();
+  bool server_done = false;
+  std::string response;
+
+  auto scenario = [&]() -> Task<void> {
+    EventLoop::current()->spawn(RunHttp1(server_fd, &routes, &root.value(),
+                                         &cache, &logger, nullptr,
+                                         &server_done));
+    response = co_await ExchangeHttp1(
+        client_fd,
+        "POST /missing HTTP/1.1\r\nHost: h.example\r\n"
+        "Connection: close\r\n\r\n");
+    co_await WaitUntil(&server_done);
+  };
+  block_on(scenario());
+
+  EXPECT_EQ(response.rfind("HTTP/1.1 405", 0), 0);
+  ASSERT_EQ(observer->observations.size(), 1u);
+  EXPECT_EQ(observer->observations.front().method, "POST");
+  EXPECT_EQ(observer->observations.front().path, "/missing");
+  EXPECT_EQ(observer->observations.front().host, "h.example");
+  EXPECT_EQ(observer->observations.front().status, 405);
+}
+
+/** @brief Records a plaintext HTTP-to-HTTPS redirect for an allowed host. */
+TEST(Plugins, ObservesHttp1Redirect) {
+  TempDirectory base("h1-redirect");
+  auto root = ronfire::DocumentRoot::make(base.path().string(),
+                                          std::nullopt);
+  ASSERT_TRUE(root.has_value()) << root.error();
+  auto observer = std::make_shared<RecordingObserver>();
+  ronfire::PluginRegistry registry;
+  registry.register_plugin(
+      "observer", std::make_shared<ObserverFactory>(
+                      [observer](const std::map<std::string, std::string>&) {
+                        return observer;
+                      }));
+  auto routes = ronfire::RouteConfig::parse_with_registry(
+      "[plugin.observer.main]\n", registry);
+  const ronfire::RedirectPolicy policy{{"example.test"}, 8443};
+  ronfire::TtlCache cache;
+  const ronfire::AsyncLogger logger;
+  SocketPair pair;
+  const int server_fd = pair.release_first();
+  const int client_fd = pair.second();
+  bool server_done = false;
+  std::string response;
+
+  auto scenario = [&]() -> Task<void> {
+    EventLoop::current()->spawn(RunHttp1(server_fd, &routes, &root.value(),
+                                         &cache, &logger, &policy,
+                                         &server_done));
+    response = co_await ExchangeHttp1(
+        client_fd,
+        "GET /old?x=1 HTTP/1.1\r\nHost: example.test\r\n"
+        "Connection: close\r\n\r\n");
+    co_await WaitUntil(&server_done);
+  };
+  block_on(scenario());
+
+  EXPECT_EQ(response.rfind("HTTP/1.1 308", 0), 0);
+  ASSERT_EQ(observer->observations.size(), 1u);
+  EXPECT_EQ(observer->observations.front().path, "/old");
+  EXPECT_EQ(observer->observations.front().host, "example.test");
+  EXPECT_EQ(observer->observations.front().status, 308);
+}
+
+/** @brief Records a malformed request that never produced a parsed request. */
+TEST(Plugins, ObservesHttp1MalformedRequest) {
+  TempDirectory base("h1-malformed");
+  auto root = ronfire::DocumentRoot::make(base.path().string(),
+                                          std::nullopt);
+  ASSERT_TRUE(root.has_value()) << root.error();
+  auto observer = std::make_shared<RecordingObserver>();
+  ronfire::PluginRegistry registry;
+  registry.register_plugin(
+      "observer", std::make_shared<ObserverFactory>(
+                      [observer](const std::map<std::string, std::string>&) {
+                        return observer;
+                      }));
+  auto routes = ronfire::RouteConfig::parse_with_registry(
+      "[plugin.observer.main]\n", registry);
+  ronfire::TtlCache cache;
+  const ronfire::AsyncLogger logger;
+  SocketPair pair;
+  const int server_fd = pair.release_first();
+  const int client_fd = pair.second();
+  bool server_done = false;
+  std::string response;
+
+  auto scenario = [&]() -> Task<void> {
+    EventLoop::current()->spawn(RunHttp1(server_fd, &routes, &root.value(),
+                                         &cache, &logger, nullptr,
+                                         &server_done));
+    response =
+        co_await ExchangeHttp1(client_fd, "GET / HTTP/9.9\r\n\r\n");
+    co_await WaitUntil(&server_done);
+  };
+  block_on(scenario());
+
+  EXPECT_EQ(response.rfind("HTTP/1.1 400", 0), 0);
+  ASSERT_EQ(observer->observations.size(), 1u);
+  EXPECT_EQ(observer->observations.front().method, "-");
+  EXPECT_EQ(observer->observations.front().path, "-");
+  EXPECT_EQ(observer->observations.front().host, "");
+  EXPECT_EQ(observer->observations.front().status, 400);
+}
+
+/** @brief Records one translated HTTP/2 static response exactly once. */
+TEST(Plugins, ObservesHttp2StaticResponse) {
+  TempDirectory base("h2-static");
+  auto root = ronfire::DocumentRoot::make(base.path().string(),
+                                          std::nullopt);
+  ASSERT_TRUE(root.has_value()) << root.error();
+  auto observer = std::make_shared<RecordingObserver>();
+  ronfire::PluginRegistry registry;
+  registry.register_plugin(
+      "observer", std::make_shared<ObserverFactory>(
+                      [observer](const std::map<std::string, std::string>&) {
+                        return observer;
+                      }));
+  auto routes = ronfire::RouteConfig::parse_with_registry(
+      "[plugin.observer.main]\n", registry);
+  ronfire::TtlCache cache;
+  const ronfire::AsyncLogger logger;
+  SocketPair pair;
+  const int server_fd = pair.release_first();
+  const int client_fd = pair.second();
+  bool server_done = false;
+  H2Result result;
+
+  auto scenario = [&]() -> Task<void> {
+    EventLoop::current()->spawn(RunHttp2(server_fd, &routes, &root.value(),
+                                         &cache, &logger, &server_done));
+    const ronfire::HpackHeaders fields = {
+        {":method", "GET"},
+        {":scheme", "https"},
+        {":authority", "H2.Example"},
+        {":path", "/missing?secret=1"}};
+    result = co_await ExchangeHttp2(client_fd, fields);
+    ::shutdown(client_fd, SHUT_RDWR);
+    co_await WaitUntil(&server_done);
+  };
+  block_on(scenario());
+
+  EXPECT_EQ(result.status, 404);
+  ASSERT_EQ(observer->observations.size(), 1u);
+  const auto& seen = observer->observations.front();
+  EXPECT_EQ(seen.method, "GET");
+  EXPECT_EQ(seen.path, "/missing");
+  EXPECT_EQ(seen.host, "h2.example");
+  EXPECT_EQ(seen.protocol, "HTTP/2");
+  EXPECT_EQ(seen.status, 404);
+  EXPECT_FALSE(seen.upgrade);
+}
 
 /** @brief Checks that a missing config is allowed only when requested. */
 TEST(Plugins, MissingConfigPolicy) {
