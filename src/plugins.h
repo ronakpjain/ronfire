@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "cache_config.h"
 #include "http.h"
 #include "runtime/io.h"
 #include "runtime/loop.h"
@@ -429,6 +430,8 @@ class RouteConfig {
   }
   /** @return Number of configured request observers. */
   std::size_t observer_count() const { return observers_.size(); }
+  /** @return Static-file cache policy parsed from @c [cache.static] sections. */
+  const StaticCacheConfig& static_cache() const { return static_cache_; }
   /**
    * @brief Reports one final request decision to every configured observer.
    *
@@ -446,6 +449,7 @@ class RouteConfig {
   std::vector<RegisteredRoute> exact_routes_;
   std::vector<RegisteredRoute> prefix_routes_;
   std::vector<std::shared_ptr<RequestObserver>> observers_;
+  StaticCacheConfig static_cache_;
   friend runtime::Task<std::optional<HttpResponse>> dispatch_request(
       RouteConfig&, const HttpRequest&, TtlCache&);
 };

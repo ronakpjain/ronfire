@@ -2,7 +2,9 @@
 
 #include "plugins.h"
 
+#include <algorithm>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <set>
 #include <utility>
@@ -89,11 +91,217 @@ std::string ReferrerHost(const std::string& referer) {
 
 /** @brief Parsed section with its source line, before factory validation. */
 struct RawSection {
+  /** @brief Which configuration family owns the section. */
+  enum class Kind {
+    Plugin,       ///< @c [plugin.NAME.INSTANCE]
+    CacheDefault, ///< @c [cache.static]
+    CacheRule     ///< @c [cache.static.INSTANCE]
+  };
+  Kind kind = Kind::Plugin;                  ///< Section family.
   std::string plugin;                        ///< Registry lookup name.
-  std::string instance;                      ///< Name distinguishing instances of the plugin.
+  std::string instance;                      ///< Name distinguishing sections.
   std::size_t line;                           ///< One-based line of the section header.
   std::map<std::string, std::string> fields;  ///< Parsed keys and their trimmed values.
 };
+
+/**
+ * @param value Text to fold.
+ * @return A copy with ASCII uppercase letters mapped to lowercase.
+ */
+std::string LowerAscii(std::string value) {
+  for (char& c : value) {
+    if (c >= 'A' && c <= 'Z') {
+      c = static_cast<char>(c + ('a' - 'A'));
+    }
+  }
+  return value;
+}
+
+/**
+ * @brief Reads one optional boolean cache field.
+ * @param fields Section fields.
+ * @param name Field to read.
+ * @param fallback Value used when the field is absent.
+ * @return The configured boolean.
+ * @throws ConfigError If the value is not @c true or @c false.
+ */
+bool ParseCacheBool(const std::map<std::string, std::string>& fields,
+                    const std::string& name, bool fallback) {
+  const auto it = fields.find(name);
+  if (it == fields.end()) {
+    return fallback;
+  }
+  if (it->second == "true") {
+    return true;
+  }
+  if (it->second == "false") {
+    return false;
+  }
+  throw ConfigError("cache field " + name + " must be true or false");
+}
+
+/**
+ * @brief Reads one optional non-negative decimal cache field.
+ * @param fields Section fields.
+ * @param name Field to read.
+ * @return The parsed value, or @c nullopt when the field is absent.
+ * @throws ConfigError If the value is malformed or too large.
+ */
+std::optional<std::uint64_t> ParseCacheInteger(
+    const std::map<std::string, std::string>& fields, const std::string& name) {
+  const auto it = fields.find(name);
+  if (it == fields.end()) {
+    return std::nullopt;
+  }
+  const std::string& text = it->second;
+  if (text.empty() ||
+      text.find_first_not_of("0123456789") != std::string::npos) {
+    throw ConfigError("cache field " + name +
+                      " must be a non-negative integer");
+  }
+  std::uint64_t value = 0;
+  for (char c : text) {
+    const std::uint64_t digit = static_cast<std::uint64_t>(c - '0');
+    if (value > (std::numeric_limits<std::uint64_t>::max() - digit) / 10) {
+      throw ConfigError("cache field " + name + " is too large");
+    }
+    value = value * 10 + digit;
+  }
+  return value;
+}
+
+/**
+ * @brief Parses the Cache-Control directives shared by static and plugin rules.
+ * @param fields Section fields.
+ * @return The parsed policy.
+ * @throws ConfigError If a directive value is malformed or contradictory.
+ */
+CachePolicy ParseCachePolicy(
+    const std::map<std::string, std::string>& fields) {
+  CachePolicy policy;
+  policy.max_age = ParseCacheInteger(fields, "max_age");
+  policy.s_maxage = ParseCacheInteger(fields, "s_maxage");
+  policy.stale_while_revalidate =
+      ParseCacheInteger(fields, "stale_while_revalidate");
+  policy.stale_if_error = ParseCacheInteger(fields, "stale_if_error");
+  policy.public_cache = ParseCacheBool(fields, "public", false);
+  policy.private_cache = ParseCacheBool(fields, "private", false);
+  policy.no_cache = ParseCacheBool(fields, "no_cache", false);
+  policy.no_store = ParseCacheBool(fields, "no_store", false);
+  policy.must_revalidate = ParseCacheBool(fields, "must_revalidate", false);
+  policy.proxy_revalidate = ParseCacheBool(fields, "proxy_revalidate", false);
+  policy.immutable = ParseCacheBool(fields, "immutable", false);
+  if (policy.public_cache && policy.private_cache) {
+    throw ConfigError("cache policy cannot be both public and private");
+  }
+  return policy;
+}
+
+/**
+ * @brief Parses one comma-separated extension list for a static cache rule.
+ * @param value Raw field value.
+ * @return Unique lowercase suffixes without a leading dot.
+ * @throws ConfigError If a suffix is empty or contains invalid characters.
+ */
+std::vector<std::string> ParseExtensions(const std::string& value) {
+  std::vector<std::string> extensions;
+  std::size_t at = 0;
+  while (at <= value.size()) {
+    const std::size_t comma = value.find(',', at);
+    std::string piece = TrimAscii(value.substr(
+        at, comma == std::string::npos ? comma : comma - at));
+    if (piece.empty()) {
+      if (comma == std::string::npos) break;
+      throw ConfigError("cache extensions must not contain empty entries");
+    }
+    while (!piece.empty() && piece.front() == '.') {
+      piece.erase(piece.begin());
+    }
+    if (piece.empty()) {
+      throw ConfigError("cache extension must not be empty");
+    }
+    for (char c : piece) {
+      const bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                      (c >= 'a' && c <= 'z') || c == '+' || c == '-' ||
+                      c == '_' || c == '.';
+      if (!ok) {
+        throw ConfigError("invalid cache extension: " + piece);
+      }
+    }
+    piece = LowerAscii(std::move(piece));
+    if (std::find(extensions.begin(), extensions.end(), piece) ==
+        extensions.end()) {
+      extensions.push_back(std::move(piece));
+    }
+    if (comma == std::string::npos) break;
+    at = comma + 1;
+  }
+  return extensions;
+}
+
+/**
+ * @brief Builds a static cache rule from one @c [cache.static.*] section.
+ * @param fields Section fields.
+ * @param is_default Whether this is the selector-free default section.
+ * @return The validated rule.
+ * @throws ConfigError If a field is unknown, malformed, or has no selector.
+ */
+StaticCacheRule ParseStaticCacheRule(
+    const std::map<std::string, std::string>& fields, bool is_default) {
+  static const std::set<std::string> kPolicyFields = {
+      "max_age", "s_maxage", "stale_while_revalidate", "stale_if_error",
+      "public", "private", "no_cache", "no_store", "must_revalidate",
+      "proxy_revalidate", "immutable"};
+  static const std::set<std::string> kRuleOnly = {"prefix", "extensions"};
+  for (const auto& [field, value] : fields) {
+    (void)value;
+    if (kPolicyFields.contains(field)) continue;
+    if (field == "etag" || field == "last_modified" || field == "memory" ||
+        field == "memory_max_bytes") {
+      continue;
+    }
+    if (kRuleOnly.contains(field)) {
+      if (is_default) {
+        throw ConfigError("cache default must not define " + field);
+      }
+      continue;
+    }
+    throw ConfigError("unknown cache field: " + field);
+  }
+  StaticCacheRule rule;
+  rule.policy = ParseCachePolicy(fields);
+  rule.etag = ParseCacheBool(fields, "etag", rule.etag);
+  rule.last_modified =
+      ParseCacheBool(fields, "last_modified", rule.last_modified);
+  rule.memory = ParseCacheBool(fields, "memory", rule.memory);
+  if (const auto limit = ParseCacheInteger(fields, "memory_max_bytes");
+      limit.has_value()) {
+    if (*limit >
+        static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+      throw ConfigError("cache field memory_max_bytes is too large");
+    }
+    rule.memory_max_bytes = static_cast<std::size_t>(*limit);
+  }
+  if (is_default) {
+    return rule;
+  }
+  if (const auto it = fields.find("prefix"); it != fields.end()) {
+    const std::string& prefix = it->second;
+    validate_route_path(prefix);
+    rule.prefix = prefix;
+    while (rule.prefix->size() > 1 && rule.prefix->back() == '/') {
+      rule.prefix->pop_back();
+    }
+  }
+  if (const auto it = fields.find("extensions"); it != fields.end()) {
+    rule.extensions = ParseExtensions(it->second);
+  }
+  if (!rule.prefix.has_value() && rule.extensions.empty()) {
+    throw ConfigError("cache rule requires prefix or extensions");
+  }
+  return rule;
+}
+
 
 /**
  * @param a First string.
@@ -409,11 +617,35 @@ RouteConfig RouteConfig::parse_with_registry(
         current.reset();
       }
       const std::string section = trimmed.substr(1, trimmed.size() - 2);
-      constexpr std::string_view kPrefix = "plugin.";
-      if (section.rfind(kPrefix, 0) != 0) {
-        ThrowLine(line_number, "section must use [plugin.NAME.INSTANCE]");
+      constexpr std::string_view kPluginPrefix = "plugin.";
+      constexpr std::string_view kCacheSection = "cache.static";
+      if (section == kCacheSection) {
+        RawSection cache;
+        cache.kind = RawSection::Kind::CacheDefault;
+        cache.instance = "static";
+        cache.line = line_number;
+        current = std::move(cache);
+        continue;
       }
-      const std::string rest = section.substr(kPrefix.size());
+      if (section.rfind("cache.static.", 0) == 0) {
+        const std::string name = section.substr(kCacheSection.size() + 1);
+        if (!ValidIdentifier(name)) {
+          ThrowLine(line_number,
+                    "cache rule names must be simple identifiers");
+        }
+        RawSection cache;
+        cache.kind = RawSection::Kind::CacheRule;
+        cache.instance = name;
+        cache.line = line_number;
+        current = std::move(cache);
+        continue;
+      }
+      if (section.rfind(kPluginPrefix, 0) != 0) {
+        ThrowLine(line_number,
+                  "section must use [plugin.NAME.INSTANCE] or "
+                  "[cache.static[.NAME]]");
+      }
+      const std::string rest = section.substr(kPluginPrefix.size());
       std::vector<std::string> names;
       std::size_t p = 0;
       for (;;) {
@@ -439,11 +671,16 @@ RouteConfig RouteConfig::parse_with_registry(
         ThrowLine(line_number,
                   "plugin and instance names must be simple identifiers");
       }
-      current = RawSection{names[0], names[1], line_number, {}};
+      RawSection plugin;
+      plugin.kind = RawSection::Kind::Plugin;
+      plugin.plugin = names[0];
+      plugin.instance = names[1];
+      plugin.line = line_number;
+      current = std::move(plugin);
       continue;
     }
     if (!current.has_value()) {
-      ThrowLine(line_number, "key/value appears before a plugin section");
+      ThrowLine(line_number, "key/value appears before a section header");
     }
     const std::size_t equals = raw.find('=');
     if (equals == std::string::npos) {
@@ -465,7 +702,35 @@ RouteConfig RouteConfig::parse_with_registry(
 
   RouteConfig result;
   std::set<std::pair<std::string, std::string>> instances;
+  bool have_cache_default = false;
+  std::set<std::string> cache_rules;
   for (auto& section : sections) {
+    if (section.kind != RawSection::Kind::Plugin) {
+      if (section.kind == RawSection::Kind::CacheDefault) {
+        if (have_cache_default) {
+          ThrowLine(section.line, "duplicate [cache.static] section");
+        }
+        have_cache_default = true;
+        try {
+          result.static_cache_.defaults =
+              ParseStaticCacheRule(section.fields, /*is_default=*/true);
+        } catch (const ConfigError& error) {
+          ThrowLine(section.line, error.what());
+        }
+      } else {
+        if (!cache_rules.insert(section.instance).second) {
+          ThrowLine(section.line,
+                    "duplicate cache rule: " + section.instance);
+        }
+        try {
+          result.static_cache_.rules.push_back(
+              ParseStaticCacheRule(section.fields, /*is_default=*/false));
+        } catch (const ConfigError& error) {
+          ThrowLine(section.line, error.what());
+        }
+      }
+      continue;
+    }
     if (!instances.insert({section.plugin, section.instance}).second) {
       ThrowLine(section.line, "duplicate plugin instance");
     }

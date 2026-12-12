@@ -314,7 +314,78 @@ TEST(Plugins, ParseAndExactDispatch) {
   EXPECT_FALSE(miss.has_value());
 }
 
-/** @brief Checks longest-prefix, host, and exact-route precedence. */
+/** @brief Checks static cache defaults, ordered rules, and policy rendering. */
+TEST(Plugins, StaticCacheConfiguration) {
+  const std::string contents =
+      "[cache.static]\n"
+      "max_age = 60\n"
+      "etag = true\n"
+      "[cache.static.assets]\n"
+      "prefix = /assets/\n"
+      "extensions = CSS, .js\n"
+      "max_age = 31536000\n"
+      "public = true\n"
+      "immutable = true\n"
+      "[cache.static.images]\n"
+      "extensions = png, jpg\n"
+      "max_age = 300\n"
+      "stale_while_revalidate = 30\n"
+      "[cache.static.private]\n"
+      "prefix = /account\n"
+      "private = true\n"
+      "no_cache = true\n";
+  auto parsed = ronfire::RouteConfig::parse(contents);
+  const auto& config = parsed.static_cache();
+  EXPECT_EQ(config.defaults.policy.max_age, std::optional<std::uint64_t>(60));
+  EXPECT_TRUE(config.defaults.etag);
+  EXPECT_FALSE(config.defaults.last_modified);
+
+  const auto& assets = config.Match("/assets/app.css");
+  ASSERT_TRUE(assets.prefix.has_value());
+  EXPECT_EQ(*assets.prefix, "/assets");
+  EXPECT_EQ(assets.policy.CacheControlValue(),
+            "public, max-age=31536000, immutable");
+  EXPECT_EQ(config.Match("/assets/app.js").policy.CacheControlValue(),
+            "public, max-age=31536000, immutable");
+
+  const auto& image = config.Match("/pictures/photo.JPG");
+  EXPECT_EQ(image.extensions.size(), 2u);
+  EXPECT_EQ(image.policy.CacheControlValue(),
+            "max-age=300, stale-while-revalidate=30");
+
+  const auto& account = config.Match("/account/secret");
+  EXPECT_EQ(account.policy.CacheControlValue(), "private, no-cache");
+
+  const auto& fallback = config.Match("/notes.txt");
+  EXPECT_EQ(fallback.policy.CacheControlValue(), "max-age=60");
+  EXPECT_TRUE(fallback.etag);
+}
+
+/** @brief Rejects contradictory or ambiguous static cache configuration. */
+TEST(Plugins, StaticCacheConfigurationRejections) {
+  const auto rejects = [](const std::string& contents) {
+    EXPECT_THROW(ronfire::RouteConfig::parse(contents), ronfire::ConfigError)
+        << contents;
+  };
+  rejects("[cache.static]\npublic = true\nprivate = true\n");
+  rejects("[cache.static]\nunknown = 1\n");
+  rejects("[cache.static]\nmax_age = -1\n");
+  rejects("[cache.static]\nmax_age = 1.5\n");
+  rejects("[cache.static]\netag = yes\n");
+  rejects("[cache.static]\nprefix = /assets\n");
+  rejects("[cache.static.one]\nmax_age = 60\n");
+  rejects("[cache.static.one]\nextensions = css,,js\n");
+  rejects("[cache.static.one]\nprefix = relative\n");
+  rejects(
+      "[cache.static]\nmax_age = 1\n"
+      "[cache.static]\nmax_age = 2\n");
+  rejects(
+      "[cache.static.one]\nprefix = /a\n"
+      "[cache.static.one]\nprefix = /b\n");
+  rejects("[cache.other]\nmax_age = 1\n");
+}
+
+
 TEST(Plugins, PrefixAndHostSelection) {
   ronfire::PluginRegistry registry;
   registry.register_plugin("test", std::make_shared<TestFactory>());
