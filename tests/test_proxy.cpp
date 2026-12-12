@@ -139,6 +139,18 @@ TEST(Proxy, FactoryValidation) {
   EXPECT_TRUE(bad("[plugin.proxy.one]\nroute=relative\nurl=http://x/\n"
                   "content_type=text/plain\ncache_seconds=0\n"
                   "timeout_seconds=1\nmax_bytes=10\n"));
+  EXPECT_TRUE(bad("[plugin.proxy.one]\nroute=/a\nurl=http://x/\n"
+                  "content_type=text/plain\ncache_seconds=0\n"
+                  "validators=true\ntimeout_seconds=1\nmax_bytes=10\n"));
+  EXPECT_TRUE(bad("[plugin.proxy.one]\nroute=/a\nurl=http://x/\n"
+                  "content_type=text/plain\ncache_seconds=10\n"
+                  "validators=yes\ntimeout_seconds=1\nmax_bytes=10\n"));
+  EXPECT_TRUE(bad("[plugin.proxy.one]\nroute=/a\nurl=http://x/\n"
+                  "content_type=text/plain\ncache_seconds=0\n"
+                  "cache_control=\ntimeout_seconds=1\nmax_bytes=10\n"));
+  EXPECT_TRUE(bad("[plugin.proxy.one]\nroute=/a\nurl=http://x/\n"
+                  "content_type=text/plain\ncache_seconds=0\n"
+                  "vary=\ntimeout_seconds=1\nmax_bytes=10\n"));
 }
 
 /** @brief Requires configured credentials before cache use or an upstream fetch. */
@@ -231,6 +243,75 @@ TEST(Proxy, LoopbackFetchCacheAndErrors) {
   };
   EXPECT_TRUE(block_on(missing_scenario()));
 
+}
+
+/** @brief Serves configured cache headers and local conditional 304s. */
+TEST(Proxy, DownstreamCacheControlsAndValidators) {
+  UpstreamServer server;
+  const std::string url =
+      "http://127.0.0.1:" + std::to_string(server.port) + "/item";
+  const std::string contents =
+      "[plugin.proxy.one]\nroute = /api/item\nurl = " + url +
+      "\ncontent_type = text/plain\ncache_seconds = 60\n"
+      "cache_control = public, max-age=60\nvary = Accept-Encoding\n"
+      "validators = true\ntimeout_seconds = 5\nmax_bytes = 1024\n";
+  const std::string date = "Wed, 21 Oct 2015 07:28:00 GMT";
+  auto scenario = [&]() -> Task<bool> {
+    EventLoop::current()->spawn(ServeMany(
+        server.listener,
+        {"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nLast-Modified: " + date +
+         "\r\nContent-Length: 3\r\n\r\nold"},
+        &server.accepted));
+    auto routes = ronfire::RouteConfig::parse(contents);
+    ronfire::TtlCache cache;
+    auto first = co_await ronfire::dispatch_request(
+        routes, parse_http_request("GET /api/item HTTP/1.1\r\n\r\n").value(),
+        cache);
+    if (!first || first->status != "HTTP/1.1 200 OK\r\n") co_return false;
+    if (first->headers.find("Cache-Control: public, max-age=60\r\n") ==
+            std::string::npos ||
+        first->headers.find("Vary: Accept-Encoding\r\n") == std::string::npos ||
+        first->headers.find("ETag: \"v1\"\r\n") == std::string::npos ||
+        first->headers.find("Last-Modified: " + date + "\r\n") ==
+            std::string::npos) {
+      co_return false;
+    }
+
+    auto etag_hit = co_await ronfire::dispatch_request(
+        routes,
+        parse_http_request("GET /api/item HTTP/1.1\r\nIf-None-Match: \"v1\""
+                           "\r\n\r\n")
+            .value(),
+        cache);
+    if (!etag_hit || etag_hit->status != "HTTP/1.1 304 Not Modified\r\n" ||
+        !etag_hit->body.empty() ||
+        etag_hit->headers.find("ETag: \"v1\"\r\n") == std::string::npos ||
+        etag_hit->headers.find("Cache-Control: public, max-age=60\r\n") ==
+            std::string::npos) {
+      co_return false;
+    }
+
+    auto date_hit = co_await ronfire::dispatch_request(
+        routes,
+        parse_http_request("GET /api/item HTTP/1.1\r\nIf-Modified-Since: " +
+                           date + "\r\n\r\n")
+            .value(),
+        cache);
+    if (!date_hit || date_hit->status != "HTTP/1.1 304 Not Modified\r\n") {
+      co_return false;
+    }
+
+    auto miss = co_await ronfire::dispatch_request(
+        routes,
+        parse_http_request("GET /api/item HTTP/1.1\r\nIf-None-Match: \"v0\""
+                           "\r\n\r\n")
+            .value(),
+        cache);
+    co_return miss && miss->status == "HTTP/1.1 200 OK\r\n" &&
+              std::string(miss->body.begin(), miss->body.end()) == "old" &&
+              server.accepted.load() == 1;
+  };
+  EXPECT_TRUE(block_on(scenario()));
 }
 
 /** @brief Simulate TTL expiry without sleeping or losing validators. */

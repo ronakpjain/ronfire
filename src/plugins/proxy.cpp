@@ -49,6 +49,47 @@ bool EqIgnoreCase(const std::string& a, const std::string& b) {
   return ToLower(a) == ToLower(b);
 }
 
+/**
+ * @param value Header value to trim.
+ * @return The value without leading or trailing ASCII whitespace.
+ */
+std::string TrimAscii(const std::string& value) {
+  const std::size_t start = value.find_first_not_of(" \t");
+  if (start == std::string::npos) {
+    return {};
+  }
+  const std::size_t end = value.find_last_not_of(" \t");
+  return value.substr(start, end - start + 1);
+}
+
+/**
+ * @param value One If-None-Match field value.
+ * @param etag Current entity tag including quotes.
+ * @return Whether a weak comparison matches the current representation.
+ */
+bool EtagListMatches(const std::string& value, const std::string& etag) {
+  std::size_t at = 0;
+  while (at <= value.size()) {
+    const std::size_t comma = value.find(',', at);
+    std::string token = TrimAscii(value.substr(
+        at, comma == std::string::npos ? comma : comma - at));
+    if (token == "*") {
+      return true;
+    }
+    if (token.rfind("W/", 0) == 0 || token.rfind("w/", 0) == 0) {
+      token.erase(0, 2);
+    }
+    if (token == etag) {
+      return true;
+    }
+    if (comma == std::string::npos) {
+      break;
+    }
+    at = comma + 1;
+  }
+  return false;
+}
+
 /** @brief The pieces of an upstream URL used for connection setup and GET. */
 struct UrlParts {
   std::string scheme;   ///< Lowercase HTTP or HTTPS scheme.
@@ -920,7 +961,7 @@ class ProxyPlugin final : public PluginHandler {
     auto cached = cache.lookup(config_.route);
     const bool fresh = cached && runtime::Clock::now() < cached->expires_at;
     if (config_.cache_seconds && fresh) {
-      co_return ProxyResponse(config_, cached->body);
+      co_return CachedResponse(config_, request, *cached);
     }
     auto deadline = runtime::Clock::now() +
                     std::chrono::seconds(config_.timeout_seconds);
@@ -931,7 +972,7 @@ class ProxyPlugin final : public PluginHandler {
         co_await runtime::sleep(std::chrono::milliseconds(10));
       }
       if (auto current = cache.lookup(config_.route)) {
-        co_return ProxyResponse(config_, current->body);
+        co_return CachedResponse(config_, request, *current);
       }
       co_return ErrorResponse("HTTP/1.1 502 Bad Gateway\r\n", "upstream refresh failed");
     }
@@ -963,7 +1004,7 @@ class ProxyPlugin final : public PluginHandler {
       entry->expires_at = runtime::Clock::now() +
                           std::chrono::seconds(config_.cache_seconds);
       auto current = cache.replace(config_.route, cached, std::move(entry));
-      if (current) co_return ProxyResponse(config_, current->body);
+      if (current) co_return CachedResponse(config_, request, *current);
       co_return ErrorResponse("HTTP/1.1 502 Bad Gateway\r\n", "upstream resource removed");
     }
     const auto& error = fetched.error();
@@ -971,7 +1012,7 @@ class ProxyPlugin final : public PluginHandler {
         (error.status_code == 404 || error.status_code == 410)) {
       cache.replace(config_.route, cached, nullptr);
     } else if (auto stale = cache.lookup(config_.route)) {
-      co_return ProxyResponse(config_, stale->body);
+      co_return ProxyResponse(config_, stale->body, stale.get());
     }
     if (fetched.error().kind == ProxyError::Kind::Timeout) {
       co_return ErrorResponse("HTTP/1.1 504 Gateway Timeout\r\n",
@@ -982,8 +1023,99 @@ class ProxyPlugin final : public PluginHandler {
   }
 
  private:
+  /**
+   * @brief Builds cache-related response headers for a configured proxy route.
+   * @param config Validated route settings.
+   * @param entry Cached representation validators, or @c nullptr when absent.
+   * @return Header lines without a terminating blank line.
+   */
+  static std::string CacheHeaders(const ProxyConfig& config,
+                                  const TtlCache::Entry* entry) {
+    std::string headers;
+    if (config.cache_control.has_value()) {
+      headers += "Cache-Control: " + *config.cache_control + "\r\n";
+    } else if (config.revalidate) {
+      headers += "Cache-Control: no-cache\r\n";
+    }
+    if (config.vary.has_value()) {
+      headers += "Vary: " + *config.vary + "\r\n";
+    }
+    if (config.validators && entry != nullptr) {
+      if (!entry->etag.empty()) {
+        headers += "ETag: " + entry->etag + "\r\n";
+      }
+      if (!entry->last_modified.empty()) {
+        headers += "Last-Modified: " + entry->last_modified + "\r\n";
+      }
+    }
+    return headers;
+  }
+
+  /**
+   * @brief Checks client validators against one cached representation.
+   * @param request Local request carrying conditional headers.
+   * @param entry Cached body metadata.
+   * @return Whether the client already holds this representation.
+   */
+  static bool ClientValidatorsMatch(const PluginRequest& request,
+                                    const TtlCache::Entry& entry) {
+    if (!entry.etag.empty()) {
+      bool saw_if_none_match = false;
+      for (const auto& [name, value] : request.headers) {
+        if (!EqIgnoreCase(name, "if-none-match")) continue;
+        saw_if_none_match = true;
+        if (EtagListMatches(value, entry.etag)) {
+          return true;
+        }
+      }
+      if (saw_if_none_match) {
+        return false;
+      }
+    }
+    if (!entry.last_modified.empty()) {
+      for (const auto& [name, value] : request.headers) {
+        if (!EqIgnoreCase(name, "if-modified-since")) continue;
+        if (TrimAscii(value) == TrimAscii(entry.last_modified)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * @brief Builds a bodyless 304 for a fresh cached representation.
+   * @param config Validated route settings.
+   * @param entry Cached body metadata.
+   * @return A final 304 response.
+   */
+  static HttpResponse NotModifiedResponse(const ProxyConfig& config,
+                                          const TtlCache::Entry& entry) {
+    HttpResponse response;
+    response.status = "HTTP/1.1 304 Not Modified\r\n";
+    response.headers = CacheHeaders(config, &entry) + "\r\n";
+    return response;
+  }
+
+  /**
+   * @brief Serves one fresh cache entry, or a 304 when the client matches.
+   * @param config Validated route settings.
+   * @param request Local request carrying conditional headers.
+   * @param entry Fresh cached representation.
+   * @return A 200 or 304 response.
+   */
+  static HttpResponse CachedResponse(const ProxyConfig& config,
+                                     const PluginRequest& request,
+                                     const TtlCache::Entry& entry) {
+    if (config.validators && ClientValidatorsMatch(request, entry)) {
+      return NotModifiedResponse(config, entry);
+    }
+    return ProxyResponse(config, entry.body, &entry);
+  }
+
   static HttpResponse ProxyResponse(const ProxyConfig& config,
-                                    const std::vector<std::uint8_t>& body) {
+                                    const std::vector<std::uint8_t>& body,
+                                    const TtlCache::Entry* entry = nullptr) {
     HttpResponse response;
     response.status = "HTTP/1.1 200 OK\r\n";
     std::string headers = "Content-Length: " + std::to_string(body.size()) +
@@ -991,7 +1123,7 @@ class ProxyPlugin final : public PluginHandler {
     if (config.content_disposition.has_value()) {
       headers += "Content-Disposition: " + *config.content_disposition + "\r\n";
     }
-    if (config.revalidate) headers += "Cache-Control: no-cache\r\n";
+    headers += CacheHeaders(config, entry);
     headers += "\r\n";
     response.headers = std::move(headers);
     response.body = body;
@@ -1116,7 +1248,7 @@ std::shared_ptr<PluginHandler> ProxyFactory::build(
       "route",          "url",                "content_type",
       "content_disposition", "redirect_hosts", "cache_seconds",
       "timeout_seconds", "max_bytes",         "auth_sha256",
-      "auth_realm", "revalidate"};
+      "auth_realm", "revalidate", "cache_control", "vary", "validators"};
   for (const auto& [field, value] : fields) {
     (void)value;
     if (!kAllowed.contains(field)) {
@@ -1170,6 +1302,29 @@ std::shared_ptr<PluginHandler> ProxyFactory::build(
     config.revalidate = it->second == "true";
     if (config.revalidate && !config.cache_seconds) {
       throw ConfigError("revalidate requires a positive cache_seconds");
+    }
+  }
+  if (const auto it = fields.find("cache_control"); it != fields.end()) {
+    if (it->second.empty()) {
+      throw ConfigError("proxy cache_control must not be empty");
+    }
+    validate_header_value(it->second);
+    config.cache_control = it->second;
+  }
+  if (const auto it = fields.find("vary"); it != fields.end()) {
+    if (it->second.empty()) {
+      throw ConfigError("proxy vary must not be empty");
+    }
+    validate_header_value(it->second);
+    config.vary = it->second;
+  }
+  if (const auto it = fields.find("validators"); it != fields.end()) {
+    if (it->second != "true" && it->second != "false") {
+      throw ConfigError("validators must be true or false");
+    }
+    config.validators = it->second == "true";
+    if (config.validators && !config.cache_seconds) {
+      throw ConfigError("validators requires a positive cache_seconds");
     }
   }
   config.timeout_seconds = ParseInteger(fields, "timeout_seconds", false);

@@ -27,6 +27,9 @@ struct ProxyConfig {
   std::vector<std::string> redirect_hosts; ///< Allowed redirect hostnames.
   std::uint64_t cache_seconds = 0;         ///< Fresh body lifetime; zero disables caching.
   bool revalidate = false;                 ///< Conditionally refresh expired entries.
+  std::optional<std::string> cache_control; ///< Downstream Cache-Control override.
+  std::optional<std::string> vary;          ///< Downstream Vary value.
+  bool validators = false;                 ///< Expose cached ETag/Last-Modified.
   std::uint64_t timeout_seconds = 0;       ///< Readiness deadline budget shared across hops.
   std::size_t max_bytes = 0;               ///< Maximum bytes in a successful upstream body.
   std::optional<auth::BasicConfig> auth;   ///< Optional HTTP Basic protection.
