@@ -612,10 +612,14 @@ context/
 ```sh
 docker build -f context/ronfire/docker/plugins.Dockerfile \
   --build-arg RONFIRE_PLUGIN_DIRS=/src/plugins \
+  --build-arg BUILD_JOBS=2 \
   --build-arg RONFIRE_VERSION="$(git -C ronfire describe --tags --always)" \
   --build-arg RONFIRE_REVISION="$(git -C ronfire rev-parse HEAD)" \
   -t ronfire:with-plugins context
 ```
+
+`BUILD_JOBS` bounds compile parallelism and defaults to `1`, which keeps the
+build inside small hosts; raise it on machines with more memory.
 
 Paths are relative to the context root: `/src/plugins` is the whole plugin
 directory, `/src/plugins/name` selects one entry inside it. The build fails

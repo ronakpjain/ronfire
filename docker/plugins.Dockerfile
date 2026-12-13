@@ -17,6 +17,7 @@ COPY ronfire /src/ronfire
 COPY plugins /src/plugins
 
 ARG RONFIRE_PLUGIN_DIRS=""
+ARG BUILD_JOBS="1"
 RUN test -n "$RONFIRE_PLUGIN_DIRS"
 
 WORKDIR /src/ronfire
@@ -24,7 +25,7 @@ RUN cmake -S . -B /build \
       -DCMAKE_BUILD_TYPE=Release \
       -DBUILD_TESTING=OFF \
       -DRONFIRE_PLUGIN_DIRS="$RONFIRE_PLUGIN_DIRS" && \
-    cmake --build /build --parallel
+    cmake --build /build --parallel "$BUILD_JOBS"
 
 FROM alpine:3.22
 
