@@ -27,12 +27,12 @@ namespace {
 
 /** @brief Client connection preface bytes required before the first frame. */
 constexpr std::string_view kClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-constexpr std::size_t kFrameHeaderBytes = 9;
-constexpr std::uint32_t kMaxInboundFrameBytes = 16384;
-constexpr std::size_t kMaxHeaderBlockBytes = 64 * 1024;
-constexpr std::size_t kMaxOutputBytes = 256 * 1024;
-constexpr std::size_t kMaxConcurrentStreams = 100;
-constexpr std::int64_t kMaxFlowWindow = 0x7fffffff;
+constexpr std::size_t kFrameHeaderBytes = 9; ///< Fixed frame prefix excluding payload.
+constexpr std::uint32_t kMaxInboundFrameBytes = 16384; ///< Largest accepted payload per frame.
+constexpr std::size_t kMaxHeaderBlockBytes = 64 * 1024; ///< Compressed HEADERS and CONTINUATION budget.
+constexpr std::size_t kMaxOutputBytes = 256 * 1024; ///< Stop scheduling DATA once the output queue reaches this threshold.
+constexpr std::size_t kMaxConcurrentStreams = 100; ///< Advertised concurrent client stream limit.
+constexpr std::int64_t kMaxFlowWindow = 0x7fffffff; ///< Largest legal flow-control window.
 
 /** @brief HTTP/2 frame types used by the connection owner. */
 enum FrameType : std::uint8_t {
@@ -141,7 +141,7 @@ void AppendFrame(std::string& out, std::uint8_t type, std::uint8_t flags,
 }
 
 /**
- * @param headers Wire header block.
+ * @param text ASCII text to fold.
  * @return Lowercased ASCII text.
  */
 std::string LowerAscii(std::string text) {
@@ -214,7 +214,7 @@ HttpResponse SimpleResponse(const std::string& status, const std::string& body) 
 
 /** @brief Bounded per-stream queue between a producer task and the owner. */
 struct StreamSink {
-  static constexpr std::size_t kMaxBufferedBytes = 64 * 1024;
+  static constexpr std::size_t kMaxBufferedBytes = 64 * 1024; ///< Pause the producer when queued bytes reach this threshold.
 
   std::deque<std::vector<std::uint8_t>> chunks; ///< Buffered decoded chunk bytes.
   std::size_t buffered = 0; ///< Sum of @ref chunks sizes.
@@ -354,10 +354,10 @@ class CompletionQueue {
   std::deque<Completion>& items() noexcept { return items_; }
 
  private:
-  int read_fd_ = -1;
-  int write_fd_ = -1;
-  bool open_ = true;
-  std::deque<Completion> items_;
+  int read_fd_ = -1; ///< Read end watched by the connection owner.
+  int write_fd_ = -1; ///< Wake-up pipe used by handlers.
+  bool open_ = true; ///< Whether the owner still accepts completions.
+  std::deque<Completion> items_; ///< Pending handler results.
 };
 
 /**
@@ -544,6 +544,7 @@ class Http2Connection {
   }
 
  private:
+  /** @return True after consuming the client preface, retaining any following frames. */
   runtime::Task<bool> ReadPreface() {
     while (in_.size() < kClientPreface.size()) {
       char chunk[4096];
@@ -560,6 +561,11 @@ class Http2Connection {
     co_return true;
   }
 
+  /**
+   * @param[out] buffer Storage for plaintext request bytes.
+   * @param capacity Writable bytes available.
+   * @return Bytes read, zero on EOF, or a transport error.
+   */
   runtime::Task<runtime::Expected<ssize_t>> ReadSome(char* buffer,
                                                      std::size_t capacity) {
     if (ssl_ != nullptr) {
@@ -568,6 +574,10 @@ class Http2Connection {
     co_return co_await runtime::read_once(fd_, buffer, capacity, std::nullopt);
   }
 
+  /**
+   * @param bytes Serialized frames kept alive until the write completes.
+   * @return Success after all bytes are sent, or a transport error.
+   */
   runtime::Task<runtime::Expected<bool>> WriteAll(const std::string& bytes) {
     if (ssl_ != nullptr) {
       co_return co_await tls_write_all(ssl_, fd_, bytes.data(), bytes.size(),
@@ -577,6 +587,7 @@ class Http2Connection {
                                           std::nullopt);
   }
 
+  /** @return True if one read appended bytes to the frame parser input. */
   runtime::Task<bool> FillInput() {
     char chunk[16384];
     auto got = co_await ReadSome(chunk, sizeof(chunk));
@@ -587,6 +598,7 @@ class Http2Connection {
     co_return true;
   }
 
+  /** @brief Consume wake-up bytes without removing queued handler results. */
   void DrainNotifications() {
     char bytes[256];
     for (;;) {
@@ -734,7 +746,7 @@ class Http2Connection {
     }
   }
 
-  /** @brief Parses and dispatches all complete frames currently buffered. */
+  /** @return False on a connection error; partial frames stay buffered. */
   bool ProcessFrames() {
     while (in_.size() >= kFrameHeaderBytes) {
       const std::uint32_t length =
@@ -764,6 +776,14 @@ class Http2Connection {
     return true;
   }
 
+  /**
+   * @brief Dispatch a complete frame, ignoring unknown frame types.
+   * @param type Frame type byte.
+   * @param flags Frame flags from the wire.
+   * @param stream_id Stream identifier with the reserved bit removed.
+   * @param payload Frame bytes following the nine-byte header.
+   * @return False on a connection error; stream-local errors allow processing to continue.
+   */
   bool HandleFrame(std::uint8_t type, std::uint8_t flags,
                    std::uint32_t stream_id, std::string payload) {
     switch (type) {
@@ -818,6 +838,13 @@ class Http2Connection {
     }
   }
 
+  /**
+   * @brief Validate SETTINGS, update peer limits and acknowledge non-ACK frames.
+   * @param flags Frame flags from the wire.
+   * @param stream_id Stream identifier with the reserved bit removed.
+   * @param payload Frame bytes following the nine-byte header.
+   * @return False on a connection error; stream-local errors allow processing to continue.
+   */
   bool HandleSettings(std::uint8_t flags, std::uint32_t stream_id,
                       std::string payload) {
     if (stream_id != 0) {
@@ -866,6 +893,12 @@ class Http2Connection {
     return true;
   }
 
+  /**
+   * @brief Apply send credit to the connection or a single stream.
+   * @param stream_id Stream identifier with the reserved bit removed.
+   * @param payload Frame bytes following the nine-byte header.
+   * @return False on a connection error; stream-local errors allow processing to continue.
+   */
   bool HandleWindowUpdate(std::uint32_t stream_id, std::string payload) {
     if (payload.size() != 4) {
       FailConnection(kFrameSizeError, "malformed WINDOW_UPDATE frame");
@@ -899,6 +932,13 @@ class Http2Connection {
     return true;
   }
 
+  /**
+   * @brief Account for padding and buffer decoded bytes under the route limit.
+   * @param flags Frame flags from the wire.
+   * @param stream_id Stream identifier with the reserved bit removed.
+   * @param payload Frame bytes following the nine-byte header.
+   * @return False on a connection error; stream-local errors allow processing to continue.
+   */
   bool HandleData(std::uint8_t flags, std::uint32_t stream_id,
                   std::string payload) {
     if (stream_id == 0) {
@@ -999,6 +1039,13 @@ class Http2Connection {
     return true;
   }
 
+  /**
+   * @brief Start a client stream and decode or retain its first header fragment.
+   * @param flags Frame flags from the wire.
+   * @param stream_id Stream identifier with the reserved bit removed.
+   * @param payload Frame bytes following the nine-byte header.
+   * @return False on a connection error; stream-local errors allow processing to continue.
+   */
   bool HandleHeaders(std::uint8_t flags, std::uint32_t stream_id,
                      std::string payload) {
     if (stream_id == 0 || (stream_id & 1u) == 0 ||
@@ -1063,6 +1110,13 @@ class Http2Connection {
                               payload.substr(offset, end - offset));
   }
 
+  /**
+   * @brief Append to the pending header block and decode it on END_HEADERS.
+   * @param flags Frame flags from the wire.
+   * @param stream_id Stream identifier with the reserved bit removed.
+   * @param payload Frame bytes following the nine-byte header.
+   * @return False on a connection error; stream-local errors allow processing to continue.
+   */
   bool HandleContinuation(std::uint8_t flags, std::uint32_t stream_id,
                           std::string payload) {
     if (!continuation_active_ || stream_id != continuation_stream_) {
@@ -1083,6 +1137,13 @@ class Http2Connection {
                               std::move(header_block_));
   }
 
+  /**
+   * @brief Decode HPACK and prepare the request for upload or dispatch.
+   * @param stream_id Client stream owning the block.
+   * @param end_stream END_STREAM from the initial HEADERS frame.
+   * @param block Complete compressed header block.
+   * @return False on a connection error, true for stream-local responses.
+   */
   bool ProcessHeaderBlock(std::uint32_t stream_id, bool end_stream,
                           std::string block) {
     HpackHeaders headers;
@@ -1342,6 +1403,11 @@ class Http2Connection {
     } while (offset < encoded.size());
   }
 
+  /**
+   * @brief Report the first final response decision to configured observers.
+   * @param[in,out] stream Stream carrying request facts and the observation guard.
+   * @param status Numeric HTTP response status.
+   */
   void ObserveStream(Stream& stream, int status) {
     if (stream.observed || routes_->observer_count() == 0) {
       return;
@@ -1525,31 +1591,31 @@ class Http2Connection {
     }
   }
 
-  int fd_;
-  SSL* ssl_;
-  const AsyncLogger& logger_;
-  std::shared_ptr<CompletionQueue> completions_;
-  RouteConfig* routes_ = nullptr;
-  const DocumentRoot* document_root_ = nullptr;
-  TtlCache* cache_ = nullptr;
-  int notify_fd_ = -1;
+  int fd_; ///< Client socket owned by serve_http2 for this connection.
+  SSL* ssl_; ///< Borrowed session, null on plaintext test transports.
+  const AsyncLogger& logger_; ///< Request diagnostics.
+  std::shared_ptr<CompletionQueue> completions_; ///< Completion queue shared with detached handlers.
+  RouteConfig* routes_ = nullptr; ///< Route table used for matching and observation.
+  const DocumentRoot* document_root_ = nullptr; ///< Static fallback for this connection.
+  TtlCache* cache_ = nullptr; ///< Shared plugin body cache.
+  int notify_fd_ = -1; ///< Completion notification descriptor.
   std::string peer_ip_; ///< Numeric peer address, or empty without observers.
 
-  HpackDecoder decoder_;
-  std::string in_;
-  std::string out_;
-  std::unordered_map<std::uint32_t, Stream> streams_;
-  std::uint32_t last_stream_id_ = 0;
-  std::int64_t connection_window_ = 65535;
-  std::int64_t peer_initial_window_ = 65535;
-  std::uint32_t peer_max_frame_size_ = 16384;
-  bool fatal_ = false;
-  bool close_after_flush_ = false;
-  bool continuation_active_ = false;
-  std::uint32_t continuation_stream_ = 0;
-  bool continuation_end_stream_ = false;
-  std::optional<runtime::TimePoint> header_deadline_;
-  std::string header_block_;
+  HpackDecoder decoder_; ///< Connection-wide dynamic header table.
+  std::string in_; ///< Unconsumed wire bytes.
+  std::string out_; ///< Frames waiting for transport writes.
+  std::unordered_map<std::uint32_t, Stream> streams_; ///< Live streams keyed by client ID.
+  std::uint32_t last_stream_id_ = 0; ///< Highest accepted client stream ID.
+  std::int64_t connection_window_ = 65535; ///< Remaining connection-wide send credit.
+  std::int64_t peer_initial_window_ = 65535; ///< Starting send credit from peer SETTINGS.
+  std::uint32_t peer_max_frame_size_ = 16384; ///< Peer limit on outbound frame payloads.
+  bool fatal_ = false; ///< Connection failure recorded.
+  bool close_after_flush_ = false; ///< Stop after sending pending frames.
+  bool continuation_active_ = false; ///< A split header block awaits CONTINUATION.
+  std::uint32_t continuation_stream_ = 0; ///< Stream that started the pending block.
+  bool continuation_end_stream_ = false; ///< END_STREAM bit saved from HEADERS.
+  std::optional<runtime::TimePoint> header_deadline_; ///< Deadline for completing a split block.
+  std::string header_block_; ///< Compressed fragments awaiting END_HEADERS.
 };
 
 }  // namespace

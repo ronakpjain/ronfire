@@ -5,9 +5,9 @@ HTTP/2 library: framing, stream state, flow-control accounting, and connection
 management live in [`src/http2.cpp`](../src/http2.cpp). Header compression is a
 separate in-tree HPACK implementation in [`src/hpack.cpp`](../src/hpack.cpp).
 
-HTTP/2 is available only on TLS listeners created with `--port` and
-`--tls-cert`/`--tls-key`. The `h2` protocol is advertised through ALPN after
-TLS 1.2 or newer; clients that offer `http/1.1` instead keep the existing
+HTTP/2 is available only on [TLS listeners](deployment.md#https) created with
+`--port` and `--tls-cert`/`--tls-key`. ALPN selects `h2` during the TLS
+handshake (TLS 1.2 or newer); clients that offer `http/1.1` instead keep the
 HTTP/1.x path. Cleartext `h2c` and the HTTP/2 prior-knowledge preface on the
 Unix socket are not advertised, although the connection owner itself is
 transport-agnostic and is exercised over a socket pair in tests.
@@ -51,7 +51,7 @@ Not supported:
 
 The server accepts frames whose length is at most 16 KiB, matching the initial
 HTTP/2 maximum frame size. SETTINGS may raise the peer's receive frame size up
-to 16 MiB; response HEADERS, CONTINUATION, and DATA frames are split at that
+to 16,777,215 bytes; response HEADERS, CONTINUATION, and DATA frames are split at that
 limit. Header blocks are capped at 64 KiB on the wire and 16 KiB after HPACK
 accounting (`name + value + 32` per field), mirroring the HTTP/1.x limit.
 
@@ -85,9 +85,10 @@ Response headers are encoded immediately. Buffered response bodies are retained
 by stream, while streamed bodies are pulled through a bounded per-stream sink by
 a detached producer task. DATA is emitted as flow-control windows allow. Each
 pump pass gives every ready stream at most one frame, so a large response
-cannot starve a smaller concurrent response. The pending output buffer is
-capped at 256 KiB and each streaming sink is capped at 64 KiB, refilled after
-socket writes and flow-control progress. A blocked write suspends only the
+cannot starve a smaller concurrent response. DATA scheduling pauses when
+pending output reaches 256 KiB. A producer pauses before reading another
+chunk when its sink holds at least 64 KiB. These are thresholds, so the
+last frame or chunk can take a queue over the threshold. A blocked write suspends only the
 connection coroutine; other connections continue on the event loop. A stream
 reset or connection close cancels its producer and releases the upstream
 connection.
@@ -99,7 +100,7 @@ peer WINDOW_UPDATE frames. Each stream starts at the peer's
 SETTINGS_INITIAL_WINDOW_SIZE; later SETTINGS changes adjust every open stream by
 the delta, including into a negative window. DATA frames respect the
 connection window, the stream window, the peer's maximum frame size, and the
-output cap.
+output scheduling threshold.
 
 Received DATA is consumed immediately and replenished with connection and
 stream WINDOW_UPDATE frames, including padding bytes and the pad-length byte.
@@ -130,8 +131,9 @@ blocks, and encoder round trips.
 
 The ALPN and encrypted transport path is covered by
 [`tests/test_tls.cpp`](../tests/test_tls.cpp), and `curl --http2` can exercise a
-running TLS listener:
+running listener using the [local certificate](deployment.md#https):
 
 ```sh
-curl --fail --insecure --http2 https://localhost:8443/
+curl --fail --cacert cert.pem --http2 -o /dev/null \
+  -w 'HTTP/%{http_version} %{http_code}\n' https://localhost:8443/
 ```

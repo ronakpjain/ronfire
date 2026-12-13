@@ -1,8 +1,9 @@
 # WebSocket upgrades
 
-`src/websocket.{h,cpp}` provides the RFC 6455 handshake checks and
-`src/tunnel.{h,cpp}` provides the bounded byte relay. The built-in
-`reverse_proxy` plugin connects them to the HTTP/1.x connection loop, so a
+Use a [reverse proxy route](reverse-proxy.md#example) with a WebSocket
+backend. The client must send an HTTP/1.1 `GET` with WebSocket version `13`.
+There is no separate upgrade flag. [Handshake validation](../src/websocket.cpp)
+and the [byte relay](../src/tunnel.cpp) run on the HTTP/1.x connection loop, so a
 valid upgrade becomes a two-way byte tunnel after authentication and both
 handshakes succeed.
 
@@ -99,7 +100,7 @@ The route `timeout_seconds` value is both the handshake/probe budget and the
 relay's no-progress idle timeout. A relay timeout closes the connection without
 injecting a WebSocket Close frame.
 
-The downstream scope is HTTP/1.x only. HTTP/2 rejects `Connection` and
+Upgrades require HTTP/1.1. HTTP/2 rejects `Connection` and
 `Upgrade` fields before dispatch; HTTP/2 extended `CONNECT` is not implemented.
 
 ## Framing and relay limits

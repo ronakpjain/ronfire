@@ -432,8 +432,8 @@ class ExtensionListParser {
     return false;
   }
 
-  std::string_view text_;
-  std::size_t position_ = 0;
+  std::string_view text_; ///< Extension list under validation.
+  std::size_t position_ = 0; ///< Offset of the next unconsumed byte.
 };
 
 }  // namespace

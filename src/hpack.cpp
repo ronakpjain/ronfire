@@ -13,15 +13,15 @@
 namespace ronfire {
 namespace {
 
-constexpr std::size_t kEntryOverhead = 32;
-constexpr std::size_t kDefaultDynamicTableSize = 4096;
-constexpr int kHuffmanEos = 256;
-constexpr int kMaxHuffmanBits = 30;
+constexpr std::size_t kEntryOverhead = 32; ///< RFC 7541 per-entry cost beyond name and value bytes.
+constexpr std::size_t kDefaultDynamicTableSize = 4096; ///< Initial decoder table budget in bytes.
+constexpr int kHuffmanEos = 256; ///< Reserved symbol forbidden within a string.
+constexpr int kMaxHuffmanBits = 30; ///< Longest code in the HPACK alphabet.
 
 /** @brief One row of the RFC 7541 Appendix A static table. */
 struct StaticTableEntry {
-  std::string_view name;
-  std::string_view value;
+  std::string_view name; ///< Lowercase field name.
+  std::string_view value; ///< Preset value, possibly empty.
 };
 
 /**

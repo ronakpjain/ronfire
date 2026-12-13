@@ -317,9 +317,9 @@ class BufferedReader {
       std::uint64_t count, std::vector<std::uint8_t>& out,
       std::optional<runtime::TimePoint> deadline);
 
-  int fd_;
-  struct ssl_st* ssl_ = nullptr;
-  std::string buffer_;
+  int fd_; ///< Borrowed downstream socket.
+  struct ssl_st* ssl_ = nullptr; ///< Borrowed TLS session, null for plaintext.
+  std::string buffer_; ///< Unread bytes retained across pipelined requests.
 };
 
 /**
