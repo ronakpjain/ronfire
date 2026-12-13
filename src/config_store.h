@@ -36,8 +36,8 @@ class ConfigSnapshot {
   const DocumentRoot& document_root() const { return document_root_; }
 
  private:
-  RouteConfig routes_;
-  DocumentRoot document_root_;
+  RouteConfig routes_; ///< Routes and observers for this generation.
+  DocumentRoot document_root_; ///< Root and path cache shared by connections using this generation.
 };
 
 /**

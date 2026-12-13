@@ -101,24 +101,25 @@ class EventLoop {
   static void set_current(EventLoop* loop) noexcept;
 
  private:
+  /** @brief One suspended coroutine and its alternative wake-up conditions. */
   struct Waiter {
-    std::vector<int> fds;
-    std::vector<short> events;
-    std::coroutine_handle<> handle{};
-    std::optional<TimePoint> deadline{};
-    std::shared_ptr<WaiterState> state;
+    std::vector<int> fds; ///< Watched descriptors, empty for timers.
+    std::vector<short> events; ///< Requested poll masks parallel to fds.
+    std::coroutine_handle<> handle{}; ///< Borrowed continuation resumed at most once.
+    std::optional<TimePoint> deadline{}; ///< Optional monotonic timeout.
+    std::shared_ptr<WaiterState> state; ///< Shared wake-up result read by the awaiter.
   };
 
   /** @brief Destroys finished detached frames. */
   void sweep_finished();
 
-  std::vector<Waiter> waiters_;
-  std::vector<std::unique_ptr<Task<void>>> detached_;
-  std::vector<std::coroutine_handle<>> finished_;
+  std::vector<Waiter> waiters_; ///< Active registrations for the next poll.
+  std::vector<std::unique_ptr<Task<void>>> detached_; ///< Owners of tasks started by spawn.
+  std::vector<std::coroutine_handle<>> finished_; ///< Completed frames awaiting reclamation.
   // Reuse storage for poll descriptors and the next batch of waiters.
-  std::vector<struct pollfd> pollfds_;
-  std::vector<Waiter> settled_;
-  std::vector<Waiter> pending_;
+  std::vector<struct pollfd> pollfds_; ///< Flattened descriptor sets for poll.
+  std::vector<Waiter> settled_; ///< Batch selected for resumption.
+  std::vector<Waiter> pending_; ///< Registrations carried into the next cycle.
 };
 
 /**

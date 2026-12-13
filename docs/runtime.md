@@ -14,10 +14,11 @@ their sockets become ready. There is no thread per connection or worker pool.
    plaintext listener, before accepting any connection. It then awaits
    `accept_once()` independently for each listener. If a listener has no
    queued connection, that loop suspends until the listener becomes readable.
-3. For each accepted socket, the server calls `EventLoop::spawn()` with a
+3. For each accepted socket, the server takes the current
+   [configuration snapshot](plugins.md#live-reload) and calls `EventLoop::spawn()` with a
    connection task. `spawn()` starts it immediately on the same thread. When
    the task suspends or finishes, the accept loop can continue.
-4. The connection task reads one request, dispatches it to a plugin or the
+4. For HTTP/1.x the connection task reads one request, dispatches it to a plugin or the
    static file handler, and sends the response. Requests on a persistent
    connection are handled in order. While a socket operation waits for
    readiness, the event loop can resume the listener or other connections.
@@ -51,9 +52,8 @@ TCP connections and for OpenSSL operations waiting on a socket.
 With `--redirect-to-https`, the plaintext listener validates the single Host
 header against its allow-list before routing and returns either a `308` with an
 absolute HTTPS `Location` or a `400`. The TLS listener and plaintext listeners
-without the flag continue through the normal request dispatcher unchanged. A
-future ACME HTTP-01 handler would bypass the redirect only for the exact
-`/.well-known/acme-challenge/` prefix; no challenge path is special-cased now.
+without the flag continue through the normal request dispatcher. The
+[HTTP-01 responder](acme.md#challenge-registry-and-disk-state) is not installed.
 
 ## Tasks and ownership
 

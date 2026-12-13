@@ -24,7 +24,7 @@ class AsyncLogger {
   void log(const std::string& message) const;
 
  private:
-  mutable std::mutex mutex_;
+  mutable std::mutex mutex_; ///< Serializes log writes.
 };
 
 /**

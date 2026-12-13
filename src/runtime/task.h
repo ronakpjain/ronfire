@@ -99,6 +99,7 @@ struct Task {
     }
     return *this;
   }
+  /** @brief Destroys the owned frame without unregistering outstanding I/O waits. */
   ~Task() { destroy(); }
 
   /** @return A borrowed handle, or an empty handle if the task owns no frame. */
@@ -173,7 +174,7 @@ struct Task {
   Awaiter operator co_await() && noexcept { return Awaiter{this}; }
 
  private:
-  handle_type handle_ = nullptr;
+  handle_type handle_ = nullptr; ///< Owned coroutine frame, empty after a move.
 };
 
 template <typename T>
@@ -262,6 +263,7 @@ struct Task<void> {
     }
     return *this;
   }
+  /** @brief Destroys the owned frame without unregistering outstanding I/O waits. */
   ~Task() { destroy(); }
 
   /** @return A borrowed handle, or an empty handle if the task owns no frame. */
@@ -330,7 +332,7 @@ struct Task<void> {
   Awaiter operator co_await() && noexcept { return Awaiter{this}; }
 
  private:
-  handle_type handle_ = nullptr;
+  handle_type handle_ = nullptr; ///< Owned coroutine frame, empty after a move.
 };
 
 inline Task<void> Task<void>::promise_type::get_return_object() {

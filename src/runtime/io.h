@@ -75,8 +75,8 @@ class Expected {
   E error() const { return error_; }
 
  private:
-  std::optional<T> value_{};
-  E error_{};
+  std::optional<T> value_{}; ///< Present on success.
+  E error_{}; ///< Diagnostic on failure.
 };
 
 /**

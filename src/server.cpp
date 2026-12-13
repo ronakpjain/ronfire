@@ -81,6 +81,16 @@ runtime::Task<bool> SendContinue(int fd, SSL* ssl) {
   co_return sent.has_value();
 }
 
+/**
+ * @brief Publish the final HTTP/1.x decision when observers are installed.
+ * @param routes Configuration retained by this connection.
+ * @param request Parsed request, or null on parse failure.
+ * @param protocol Wire protocol label.
+ * @param status Numeric response status.
+ * @param started Monotonic request start time.
+ * @param peer_ip Numeric peer address when available.
+ * @param upgrade Whether the connection is switching protocols.
+ */
 void ObserveResponse(RouteConfig& routes, const HttpRequest* request,
                      const std::string& protocol, int status,
                      runtime::TimePoint started, const std::string& peer_ip,
