@@ -803,8 +803,8 @@ class ReverseProxyHandler final : public PluginHandler {
     co_return result;
   }
 
-  ReverseProxyConfig config_;
-  upstream::Url origin_;
+  ReverseProxyConfig config_; ///< Validated route policy and limits.
+  upstream::Url origin_; ///< Parsed upstream destination independent of client headers.
 };
 
 }  // namespace

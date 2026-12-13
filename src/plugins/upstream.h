@@ -286,7 +286,7 @@ class ConnectionPool {
 
  private:
   struct Impl;
-  std::unique_ptr<Impl> impl_;
+  std::unique_ptr<Impl> impl_; ///< Idle connections and per-origin bookkeeping.
 };
 
 /**
@@ -348,7 +348,7 @@ class BodyStream final : public HttpResponse::BodyProducer {
   void cancel() override;
 
  private:
-  std::unique_ptr<Impl> impl_;
+  std::unique_ptr<Impl> impl_; ///< Transport, cancellation state and body decoder.
 };
 
 /**

@@ -37,7 +37,7 @@ class ConfigError : public std::exception {
   const char* what() const noexcept override { return message_.c_str(); }
 
  private:
-  std::string message_;
+  std::string message_; ///< Diagnostic retained for what().
 };
 
 /**
@@ -153,18 +153,30 @@ struct PluginDispatchResult {
  */
 class TtlCache {
  public:
+  /** @brief One representation and the validators supplied by its final origin. */
   struct Entry {
-    std::vector<std::uint8_t> body;
-    runtime::TimePoint expires_at;
-    std::string source_url;
-    std::string etag;
-    std::string last_modified;
+    std::vector<std::uint8_t> body; ///< Decoded response bytes.
+    runtime::TimePoint expires_at; ///< Monotonic freshness cutoff.
+    std::string source_url; ///< Final URL eligible for a conditional GET.
+    std::string etag; ///< Upstream entity tag, if present.
+    std::string last_modified; ///< Upstream modification date, if present.
   };
+  /** @brief Pins an immutable entry across suspension and cache replacement. */
   using Snapshot = std::shared_ptr<const Entry>;
 
-  /** @brief Hold an immutable body and its validators across upstream I/O. */
+  /**
+   * @param key Route whose current entry is needed.
+   * @return A snapshot even if stale, or null on a miss.
+   */
   Snapshot lookup(const std::string& key) const;
-  /** @brief Replace or evict only if the initiating snapshot is still current. */
+
+  /**
+   * @brief Publish a refresh only if the entry has not changed during I/O.
+   * @param key Route to update.
+   * @param expected Snapshot seen before fetching, or null for a miss.
+   * @param updated Replacement, or null to evict.
+   * @return Current snapshot after the attempt, including a competing update.
+   */
   Snapshot replace(const std::string& key, const Snapshot& expected,
                    Snapshot updated);
   /**
@@ -191,8 +203,8 @@ class TtlCache {
   void clear();
 
  private:
-  mutable std::mutex mutex_;
-  std::map<std::string, Snapshot> entries_;
+  mutable std::mutex mutex_; ///< Protects the entry map, never held across upstream I/O.
+  std::map<std::string, Snapshot> entries_; ///< Current snapshot per cache key.
 };
 
 /**
@@ -334,7 +346,7 @@ class PluginRegistry {
       const std::string& name) const;
 
  private:
-  std::map<std::string, std::shared_ptr<PluginFactory>> factories_;
+  std::map<std::string, std::shared_ptr<PluginFactory>> factories_; ///< Factories keyed by plugin type.
 };
 
 /**
@@ -443,15 +455,16 @@ class RouteConfig {
   void observe(const RequestObservation& observation) const;
 
  private:
+  /** @brief Validated routing selectors and their shared handler. */
   struct RegisteredRoute {
-    std::string path;
-    std::optional<std::string> host;
-    std::shared_ptr<PluginHandler> handler;
+    std::string path; ///< Exact path or segment prefix.
+    std::optional<std::string> host; ///< Optional normalized host constraint.
+    std::shared_ptr<PluginHandler> handler; ///< Handler retained for this configuration.
   };
-  std::vector<RegisteredRoute> exact_routes_;
-  std::vector<RegisteredRoute> prefix_routes_;
-  std::vector<std::shared_ptr<RequestObserver>> observers_;
-  StaticCacheConfig static_cache_;
+  std::vector<RegisteredRoute> exact_routes_; ///< Paths checked before prefix selection.
+  std::vector<RegisteredRoute> prefix_routes_; ///< Candidates for longest segment-prefix matching.
+  std::vector<std::shared_ptr<RequestObserver>> observers_; ///< Recipients of final request decisions.
+  StaticCacheConfig static_cache_; ///< Static defaults and ordered overrides.
   friend runtime::Task<std::optional<HttpResponse>> dispatch_request(
       RouteConfig&, const HttpRequest&, TtlCache&);
 };
@@ -474,7 +487,7 @@ int response_status_code(const std::string& status);
  * are discarded, and other schemes or malformed values yield an empty host.
  *
  * @param request Parsed request whose headers are still available.
- * @param peer_ip Numeric TCP peer address from @ref peer_ip_address.
+ * @param peer_ip Numeric TCP peer address from @ref ronfire::peer_ip_address().
  * @return Sanitized source facts; missing or invalid values stay empty.
  */
 RequestSource make_request_source(const HttpRequest& request,
@@ -504,11 +517,11 @@ RequestObservation make_request_observation(
  *
  * Extracts the source hints from @p request before the caller can move it.
  *
- * @param request Parsed request. Its @ref HttpRequest::path excludes the query.
+ * @param request Parsed request. Its @ref ronfire::HttpRequest::path excludes the query.
  * @param protocol Wire protocol label, e.g. @c HTTP/2 for translated requests.
  * @param status Numeric final response status.
  * @param started Monotonic time at which request handling began.
- * @param peer_ip Numeric TCP peer address from @ref peer_ip_address.
+ * @param peer_ip Numeric TCP peer address from @ref ronfire::peer_ip_address().
  * @param upgrade Whether the final decision accepted a protocol upgrade.
  * @return Observation with an immutable timestamp and non-negative elapsed time.
  */

@@ -6,7 +6,7 @@
 #   context/plugins/   one directory per plugin, each with a CMakeLists.txt
 #
 #   docker build -f context/ronfire/docker/plugins.Dockerfile \
-#     --build-arg RONFIRE_PLUGIN_DIRS=/src/plugins \
+#     --build-arg RONFIRE_PLUGIN_DIRS=/src/plugins/hello \
 #     -t ronfire:with-plugins context
 
 FROM alpine:3.22 AS builder

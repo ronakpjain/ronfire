@@ -147,6 +147,7 @@ struct TlsChannel {
   SSL_CTX* ctx = nullptr; ///< OpenSSL client configuration.
   SSL* ssl = nullptr;     ///< TLS state for this connection.
 
+  /** @brief Shut down the TLS session and release both OpenSSL handles. */
   ~TlsChannel() {
     if (ssl != nullptr) {
       SSL_shutdown(ssl);
@@ -162,6 +163,7 @@ struct TlsChannel {
   TlsChannel() = default;
   TlsChannel(const TlsChannel&) = delete;
   TlsChannel& operator=(const TlsChannel&) = delete;
+  /** @param other Channel transferring its session and context. */
   TlsChannel(TlsChannel&& other) noexcept
       : fd(std::exchange(other.fd, -1)),
         ctx(std::exchange(other.ctx, nullptr)),
@@ -1410,6 +1412,7 @@ struct BodyStream::Impl {
     }
   }
 
+  /** @brief Try to recycle a finished connection and close cancellation descriptors. */
   ~Impl() {
     TryReturnToPool();
     if (cancel_pipe[0] >= 0) {

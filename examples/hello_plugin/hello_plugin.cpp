@@ -1,3 +1,7 @@
+/**
+ * @file hello_plugin.cpp
+ * @brief Minimal external plugin with an exact route and a fixed response.
+ */
 #include <map>
 #include <memory>
 #include <string>
@@ -7,12 +11,17 @@
 
 namespace {
 
-constexpr const char* kDefaultRoute = "/hello";
-constexpr const char* kDefaultMessage = "hello from an external plugin\n";
-constexpr const char* kContentType = "text/plain; charset=utf-8";
+constexpr const char* kDefaultRoute = "/hello"; ///< Path when route is omitted.
+constexpr const char* kDefaultMessage = "hello from an external plugin\n"; ///< Fallback response including a newline.
+constexpr const char* kContentType = "text/plain; charset=utf-8"; ///< Media type sent for every greeting.
 
+/** @brief Serves the configured greeting without consulting the shared cache. */
 class HelloHandler final : public ronfire::PluginHandler {
  public:
+  /**
+   * @param route Validated exact path.
+   * @param message UTF-8 response bytes.
+   */
   HelloHandler(std::string route, std::string message)
       : route_(std::move(route)), message_(std::move(message)) {}
 
@@ -30,10 +39,11 @@ class HelloHandler final : public ronfire::PluginHandler {
   }
 
  private:
-  std::string route_;
-  std::string message_;
+  std::string route_; ///< Exact local path.
+  std::string message_; ///< Response bytes before HEAD or range handling.
 };
 
+/** @brief Validates hello fields and builds one handler per instance. */
 class HelloFactory final : public ronfire::PluginFactory {
  public:
   std::shared_ptr<ronfire::PluginHandler> build(
@@ -63,6 +73,7 @@ class HelloFactory final : public ronfire::PluginFactory {
 
 }  // namespace
 
+/** @param registry Destination for the hello factory at server startup. */
 extern "C" void ronfire_plugin_register_hello(
     ronfire::PluginRegistry& registry) {
   registry.register_plugin("hello", std::make_shared<HelloFactory>());

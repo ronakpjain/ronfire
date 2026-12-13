@@ -64,10 +64,10 @@ class DocumentRoot {
   const StaticCacheConfig& cache_config() const { return cache_config_; }
 
  private:
-  std::string canonical_root_;
-  std::vector<std::string> denied_;
-  StaticCacheConfig cache_config_;
-  mutable std::unordered_map<std::string, std::string> cache_;
+  std::string canonical_root_; ///< Resolved boundary for static lookups.
+  std::vector<std::string> denied_; ///< Canonical files excluded from serving.
+  StaticCacheConfig cache_config_; ///< Ordered policies for request paths.
+  mutable std::unordered_map<std::string, std::string> cache_; ///< Successful URL to canonical file mappings.
   /**
    * @brief Checks candidates without consulting or updating the cache.
    * @param path Query-free request path.

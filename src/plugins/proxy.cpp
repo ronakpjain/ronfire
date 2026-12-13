@@ -346,9 +346,9 @@ struct FetchResult {
   int status = 0;                 ///< HTTP status code from the upstream.
   std::string location;          ///< Location header value, if present.
   std::vector<std::uint8_t> body; ///< Buffered body for a 2xx response.
-  std::string source_url;
-  std::string etag;
-  std::string last_modified;
+  std::string source_url; ///< Final URL after allowed redirects.
+  std::string etag; ///< Entity tag for conditional requests.
+  std::string last_modified; ///< Fallback validator if the tag is absent.
 };
 
 /**
@@ -358,6 +358,7 @@ struct TlsChannel {
   int fd = -1;            ///< Adopted descriptor, or -1 before adoption.
   SSL_CTX* ctx = nullptr; ///< OpenSSL client configuration.
   SSL* ssl = nullptr;     ///< TLS state for this connection.
+  /** @brief Release the client session and its TLS context. */
   ~TlsChannel() {
     if (ssl != nullptr) {
       SSL_shutdown(ssl);
@@ -1113,6 +1114,12 @@ class ProxyPlugin final : public PluginHandler {
     return ProxyResponse(config, entry.body, &entry);
   }
 
+  /**
+   * @param config Local response metadata and cache policy.
+   * @param body Representation to copy into the response.
+   * @param entry Optional upstream validators.
+   * @return Local 200 response before range and HEAD processing.
+   */
   static HttpResponse ProxyResponse(const ProxyConfig& config,
                                     const std::vector<std::uint8_t>& body,
                                     const TtlCache::Entry* entry = nullptr) {
@@ -1130,6 +1137,11 @@ class ProxyPlugin final : public PluginHandler {
     return response;
   }
 
+  /**
+   * @param status HTTP status line including CRLF.
+   * @param message Local diagnostic for the response body.
+   * @return A buffered error with an explicit content length.
+   */
   static HttpResponse ErrorResponse(const std::string& status,
                                     const std::string& message) {
     const std::string body = "<h1>" + message + "</h1>";
@@ -1141,8 +1153,8 @@ class ProxyPlugin final : public PluginHandler {
     return response;
   }
 
-  ProxyConfig config_;
-  std::atomic_flag refreshing_{};
+  ProxyConfig config_; ///< Fixed URL and route-specific policy.
+  std::atomic_flag refreshing_{}; ///< Serializes concurrent refresh attempts for this instance.
 };
 
 }  // namespace
@@ -1163,6 +1175,15 @@ std::string ProxyError::message() const {
 }
 
 namespace {
+/**
+ * @brief Fetch a resource, sending validators only to their original URL.
+ * @param url Initial absolute URL.
+ * @param redirect_hosts Allowed destination hosts for redirects.
+ * @param max_bytes Maximum accepted body size.
+ * @param deadline Absolute timeout shared by all hops.
+ * @param cached Optional representation eligible for revalidation.
+ * @return Final response including a conditional 304, or an upstream error.
+ */
 runtime::Task<runtime::Expected<FetchResult, ProxyError>> FetchResource(
     const std::string& url, const std::vector<std::string>& redirect_hosts,
     std::size_t max_bytes, runtime::TimePoint deadline, const TtlCache::Entry* cached) {

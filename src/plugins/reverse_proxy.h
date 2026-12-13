@@ -22,7 +22,7 @@ struct ReverseProxyConfig {
   std::string origin_url; ///< Validated fixed http(s) origin URL.
   std::uint64_t timeout_seconds = 0; ///< Positive readiness/idle budget for one request.
   std::size_t max_request_body_bytes = 0; ///< Maximum buffered request body.
-  std::size_t max_response_bytes = 0; ///< Maximum buffered upstream body; ignored when streaming.
+  std::size_t max_response_bytes = 0; ///< Buffered body limit, including declined upgrades.
   bool streaming = false; ///< Whether to stream response bodies instead of buffering.
   std::optional<std::string> cache_control; ///< Downstream Cache-Control override.
   std::optional<std::string> vary;          ///< Downstream Vary override.
