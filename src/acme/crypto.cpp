@@ -22,10 +22,13 @@
 namespace ronfire::acme {
 namespace {
 
-using BytesResult = runtime::Expected<std::vector<std::uint8_t>, std::string>;
-using StringResult = runtime::Expected<std::string, std::string>;
+using BytesResult = runtime::Expected<std::vector<std::uint8_t>, std::string>; ///< Binary output or a diagnostic.
+using StringResult = runtime::Expected<std::string, std::string>; ///< Encoded text or a diagnostic.
 
-/** @return The first queued OpenSSL error appended to @p prefix. */
+/**
+ * @param prefix Context for the failed operation.
+ * @return The first queued OpenSSL error appended to @p prefix.
+ */
 std::string CryptoError(const std::string& prefix) {
   const unsigned long code = ERR_get_error();
   if (code == 0) {
@@ -84,17 +87,22 @@ StringResult Sha256(std::string_view data) {
 
 /** @brief Frees a buffer returned by an OpenSSL DER encoder. */
 struct OpenSslBufferDeleter {
+  /** @param data OpenSSL-allocated byte buffer to free. */
   void operator()(unsigned char* data) const noexcept { OPENSSL_free(data); }
 };
 
 /** @brief Frees a stack of X.509 extensions and each extension it owns. */
 struct ExtensionStackDeleter {
+  /** @param extensions Stack to free including each X.509 extension. */
   void operator()(STACK_OF(X509_EXTENSION) * extensions) const {
     sk_X509_EXTENSION_pop_free(extensions, X509_EXTENSION_free);
   }
 };
 
-/** @return Whether @p character is an ASCII letter or digit. */
+/**
+ * @param character Candidate identifier byte.
+ * @return Whether @p character is an ASCII letter or digit.
+ */
 bool IsAsciiAlphanumeric(char character) {
   return (character >= 'a' && character <= 'z') ||
          (character >= 'A' && character <= 'Z') ||

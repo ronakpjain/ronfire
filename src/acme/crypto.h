@@ -185,7 +185,7 @@ class Es256Key {
   friend runtime::Expected<std::string, std::string> make_csr_der(
       const Es256Key& key, const std::vector<std::string>& dns_names);
 
-  std::shared_ptr<EVP_PKEY> key_;
+  std::shared_ptr<EVP_PKEY> key_; ///< Account or certificate signing key reference.
 };
 
 /**

@@ -236,7 +236,7 @@ class Client {
       const Order& order, std::string_view csr_der);
 
   /**
-   * @brief Downloads a PEM certificate chain with GET.
+   * @brief Downloads a PEM certificate chain with signed POST-as-GET.
    * @param url Absolute same-origin certificate URL.
    * @return PEM chain text, or a diagnostic.
    */
@@ -244,18 +244,50 @@ class Client {
       std::string_view url);
 
  private:
+  /**
+   * @brief Issue an unsigned GET after origin validation.
+   * @param url Absolute same-origin endpoint.
+   * @param accept Requested media type.
+   * @param max_body Response byte limit.
+   * @param deadline Absolute operation deadline.
+   * @return Buffered response or a diagnostic.
+   */
   runtime::Task<runtime::Expected<HttpResponse, Error>> get(
       std::string_view url, std::string_view accept, std::size_t max_body,
       runtime::TimePoint deadline);
+  /**
+   * @brief Issue an unsigned HEAD after origin validation.
+   * @param url Absolute same-origin endpoint.
+   * @param deadline Absolute operation deadline.
+   * @return Buffered response or a diagnostic.
+   */
   runtime::Task<runtime::Expected<HttpResponse, Error>> head(
       std::string_view url, runtime::TimePoint deadline);
+  /**
+   * @brief Sign a POST and retry badNonce within the configured budget.
+   * @param url Absolute same-origin endpoint.
+   * @param payload JSON to sign, empty for POST-as-GET.
+   * @param use_jwk Embed the public key instead of the account URL.
+   * @param deadline Absolute operation deadline.
+   * @param accept Requested response media type.
+   * @param max_response_bytes Body limit, or zero for the JSON limit.
+   * @return Buffered response or a diagnostic.
+   */
   runtime::Task<runtime::Expected<HttpResponse, Error>> post(
       std::string_view url, std::string_view payload, bool use_jwk,
       runtime::TimePoint deadline,
       std::string_view accept = "application/json",
       std::size_t max_response_bytes = 0);
+  /**
+   * @param request Prepared request for the injected transport.
+   * @return Transport result after saving any usable replay nonce.
+   */
   runtime::Task<runtime::Expected<HttpResponse, Error>> send(
       HttpRequest request);
+  /**
+   * @param deadline Absolute deadline for the newNonce request.
+   * @return Fresh replay nonce saved for the next POST, or a diagnostic.
+   */
   runtime::Task<runtime::Expected<std::string, Error>> fetch_nonce(
       runtime::TimePoint deadline);
 
@@ -265,14 +297,24 @@ class Client {
    * @return Whether @p url is HTTPS and shares the directory origin.
    */
   bool validate_endpoint(std::string_view url, std::string& error) const;
+  /**
+   * @param order Parsed resource containing endpoint URLs.
+   * @param[out] error Diagnostic for the first rejected URL.
+   * @return Whether all supplied endpoints pass the directory origin policy.
+   */
   bool validate_order_urls(const Order& order, std::string& error) const;
+  /**
+   * @param authorization Parsed resource containing endpoint URLs.
+   * @param[out] error Diagnostic for the first rejected URL.
+   * @return Whether all supplied endpoints pass the directory origin policy.
+   */
   bool validate_authorization_urls(const Authorization& authorization,
                                    std::string& error) const;
 
-  ClientOptions options_;
-  Es256Key key_;
-  HttpTransport* transport_ = nullptr;
-  Http01Publisher* publisher_ = nullptr;
+  ClientOptions options_; ///< Directory URL and operation limits.
+  Es256Key key_; ///< Account key used for JWS signatures.
+  HttpTransport* transport_ = nullptr; ///< Borrowed HTTP adapter.
+  Http01Publisher* publisher_ = nullptr; ///< Borrowed challenge publisher when configured.
   std::string origin_;       ///< Canonical directory origin.
   Directory directory_;      ///< Last discovered directory.
   std::string account_url_;  ///< Account kid from newAccount.

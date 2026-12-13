@@ -1,11 +1,10 @@
 # ACME protocol client
 
-This document describes the in-tree ACME building blocks. The code is an
-RFC 8555 client library with an injected HTTP transport and an injected
-HTTP-01 publisher. It does not contact a certificate authority on its own,
-store account state on disk, run a renewal scheduler, or expose a CLI.
+The `ronfire` executable [loads PEM files](deployment.md#https). It does not
+request or renew certificates. The RFC 8555 client is a library: callers
+supply an HTTP transport and HTTP-01 publisher and drive each operation.
 
-The implementation is split into four layers:
+## Library map
 
 - [`src/acme/json.h`](../src/acme/json.h): a bounded JSON parser for ACME
   control messages.
@@ -50,13 +49,11 @@ Implemented:
 
 Not implemented here:
 
-- Account key persistence, account lookup by external account binding, or
-  external account binding itself.
+- External account binding.
 - DNS-01, TLS-ALPN-01, or other challenge types.
 - Revocation, key rollover, orders with `notBefore`/`notAfter`, or
   authorization deactivation.
-- Renewal scheduling, certificate storage, deployment, CLI integration, or
-  live server state.
+- Renewal scheduling, automatic installation, or CLI integration.
 - Automatic redirect following. Redirects are intentionally left to a future
   layer because following them blindly would bypass the endpoint origin policy.
 
@@ -111,6 +108,22 @@ The token alphabet and length are validated before publication so a hostile
 server cannot inject path components or oversized values. The client revokes
 the token after the authorization becomes valid or invalid, and on timeout or
 transport failure.
+
+## Challenge registry and disk state
+
+[`ChallengeRegistry`](../src/acme/challenges.h) stores up to 64 live entries
+by default. The responder recognizes the exact `/.well-known/acme-challenge/`
+prefix. A valid target has a single token of at most 128 bytes with no query,
+fragment, or additional slash. The server does not consult this registry
+before redirecting plaintext requests.
+
+[`StateDirectory`](../src/acme/state.h) requires an existing directory with
+mode `0700` outside the canonical document root. It scopes each account key
+to a SHA-256 fingerprint of the exact directory URL and atomically installs
+`certificate.bundle` (leaf-first chain and matching unencrypted key, at most
+1 MiB). The protocol client does not read or write this state automatically.
+See the [challenge](../tests/test_acme_challenges.cpp) and
+[storage](../tests/test_acme_state.cpp) tests for examples.
 
 ## Bounds
 

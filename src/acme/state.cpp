@@ -45,12 +45,14 @@ constexpr std::size_t kMaxAccountKeyBytes = 16 * 1024;
 
 /** @brief Prefix and suffix for directory-URL-scoped account key files. */
 constexpr std::string_view kAccountKeyPrefix = "account-";
-constexpr std::string_view kAccountKeySuffix = ".key";
+constexpr std::string_view kAccountKeySuffix = ".key"; ///< Filename suffix for per-directory account keys.
 
 /** @brief Owns a file descriptor and closes it on scope exit. */
 class ScopedFd {
  public:
+  /** @param fd Descriptor to own, or -1 for an empty handle. */
   explicit ScopedFd(int fd = -1) noexcept : fd_(fd) {}
+  /** @brief Close the owned descriptor, if any. */
   ~ScopedFd() { reset(); }
   ScopedFd(const ScopedFd&) = delete;
   ScopedFd& operator=(const ScopedFd&) = delete;
@@ -74,27 +76,30 @@ class ScopedFd {
   }
 
  private:
-  int fd_;
+  int fd_; ///< Owned descriptor or -1.
 };
 
 /** @brief Frees an OpenSSL BIO. */
 struct BioDeleter {
+  /** @param bio BIO chain to release. */
   void operator()(BIO* bio) const noexcept { BIO_free(bio); }
 };
 
 /** @brief Frees an OpenSSL X.509 certificate. */
 struct X509Deleter {
+  /** @param certificate Certificate reference to release. */
   void operator()(X509* certificate) const noexcept { X509_free(certificate); }
 };
 
 /** @brief Frees an OpenSSL private key. */
 struct PkeyDeleter {
+  /** @param key Private key reference to release. */
   void operator()(EVP_PKEY* key) const noexcept { EVP_PKEY_free(key); }
 };
 
-using BioPtr = std::unique_ptr<BIO, BioDeleter>;
-using X509Ptr = std::unique_ptr<X509, X509Deleter>;
-using PkeyPtr = std::unique_ptr<EVP_PKEY, PkeyDeleter>;
+using BioPtr = std::unique_ptr<BIO, BioDeleter>; ///< Owned memory BIO.
+using X509Ptr = std::unique_ptr<X509, X509Deleter>; ///< Owned certificate reference.
+using PkeyPtr = std::unique_ptr<EVP_PKEY, PkeyDeleter>; ///< Owned key reference.
 
 /**
  * @param prefix Operation description for the diagnostic.

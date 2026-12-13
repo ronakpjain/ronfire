@@ -40,7 +40,10 @@ Error MakeError(Error::Kind kind, std::string detail) {
   return error;
 }
 
-/** @return A fold of one ASCII letter to lowercase. */
+/**
+ * @param character Byte to fold.
+ * @return A fold of one ASCII letter to lowercase.
+ */
 char ToLowerAscii(char character) {
   return (character >= 'A' && character <= 'Z')
              ? static_cast<char>(character + ('a' - 'A'))
@@ -466,7 +469,10 @@ runtime::Expected<std::string, Error> RequiredString(const JsonValue& object,
   return Result::ok(std::string(member->string().value()));
 }
 
-/** @return Whether @p character is an ASCII letter or digit. */
+/**
+ * @param character Candidate identifier byte.
+ * @return Whether @p character is an ASCII letter or digit.
+ */
 bool IsAsciiAlphanumeric(char character) {
   return (character >= 'a' && character <= 'z') ||
          (character >= 'A' && character <= 'Z') ||

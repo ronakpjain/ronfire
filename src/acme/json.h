@@ -98,12 +98,12 @@ class JsonValue {
  private:
   friend class JsonParser;
 
-  Type type_ = Type::Null;
-  bool boolean_ = false;
+  Type type_ = Type::Null; ///< Active JSON value kind.
+  bool boolean_ = false; ///< Literal value for a boolean.
   std::string text_; ///< String value or number token.
-  std::vector<JsonValue> array_;
-  std::vector<std::string> keys_;
-  std::vector<JsonValue> object_values_;
+  std::vector<JsonValue> array_; ///< Elements in document order.
+  std::vector<std::string> keys_; ///< Object keys parallel to object_values_.
+  std::vector<JsonValue> object_values_; ///< Values at the corresponding key indices.
 };
 
 /**

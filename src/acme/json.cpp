@@ -118,7 +118,10 @@ class JsonParser {
     return false;
   }
 
-  /** @return Whether the current byte equals @p expected. */
+  /**
+   * @param expected Byte to test without advancing.
+   * @return Whether the current byte equals @p expected.
+   */
   bool Peek(char expected) const noexcept {
     return position_ < input_.size() && input_[position_] == expected;
   }

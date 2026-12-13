@@ -58,6 +58,7 @@ class StateDirectory {
   static runtime::Expected<std::shared_ptr<StateDirectory>, std::string> open(
       const std::string& state_path, const std::string& document_root);
 
+  /** @brief Close the directory descriptor without deleting persisted keys or bundles. */
   ~StateDirectory();
   StateDirectory(const StateDirectory&) = delete;
   StateDirectory& operator=(const StateDirectory&) = delete;

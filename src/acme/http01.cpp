@@ -11,7 +11,10 @@ namespace {
 /** @brief Maximum accepted ACME challenge token length. */
 constexpr std::size_t kMaxTokenBytes = 1024;
 
-/** @return Whether @p character belongs to the unpadded base64url alphabet. */
+/**
+ * @param character Candidate token byte.
+ * @return Whether @p character belongs to the unpadded base64url alphabet.
+ */
 bool IsBase64UrlCharacter(char character) {
   return (character >= 'A' && character <= 'Z') ||
          (character >= 'a' && character <= 'z') ||
