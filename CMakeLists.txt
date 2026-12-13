@@ -95,6 +95,7 @@ add_library(ronfire_lib STATIC
   src/acme/upstream_transport.cpp
   src/acme/state.cpp
   src/cli.cpp
+  src/config_store.cpp
   src/handler.cpp
   src/http2.cpp
   src/redirect.cpp
@@ -123,6 +124,7 @@ if(BUILD_TESTING)
       tests/test_runtime.cpp
       tests/test_cli.cpp
       tests/test_auth.cpp
+      tests/test_config_store.cpp
       tests/test_hpack.cpp
       tests/test_http.cpp
       tests/test_http2.cpp

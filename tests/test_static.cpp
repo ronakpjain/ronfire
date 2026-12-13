@@ -233,6 +233,10 @@ TEST(Static, MemoryCachePolicy) {
       ronfire::generate_response(limited_path.string(), limited_rule);
   EXPECT_EQ(std::string(limited_after.body.begin(), limited_after.body.end()),
             "other");
+  ronfire::clear_static_cache();
+  const auto cleared =
+      ronfire::generate_response(cached_path.string(), cached_rule);
+  EXPECT_EQ(std::string(cleared.body.begin(), cleared.body.end()), "other");
   fs::remove_all(base);
 }
 

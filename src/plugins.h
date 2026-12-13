@@ -187,6 +187,8 @@ class TtlCache {
    */
   void put(std::string key, std::vector<std::uint8_t> body,
            std::chrono::seconds ttl);
+  /** @brief Drops every cached body, for example after a config reload. */
+  void clear();
 
  private:
   mutable std::mutex mutex_;

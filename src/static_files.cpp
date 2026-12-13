@@ -541,6 +541,8 @@ HttpResponse generate_response(const std::string& full_path) {
   return generate_response(full_path, StaticCacheRule{});
 }
 
+void clear_static_cache() { ResponseCache().clear(); }
+
 HttpResponse serve_static_request(const HttpRequest& request,
                                   const DocumentRoot& document_root) {
   const auto full_path = document_root.resolve(request.path);

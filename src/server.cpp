@@ -4,6 +4,7 @@
 
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -15,6 +16,7 @@
 #include <vector>
 
 #include "cli.h"
+#include "config_store.h"
 #include "handler.h"
 #include "http.h"
 #include "http2.h"
@@ -94,6 +96,40 @@ void ObserveResponse(RouteConfig& routes, const HttpRequest* request,
     source.peer_ip = peer_ip;
     routes.observe(make_request_observation("-", "-", "", protocol, status,
                                             started, upgrade, source));
+  }
+}
+
+/**
+ * @brief Polls the configuration file and publishes valid replacements.
+ *
+ * Polling keeps reload independent of signals and works on every supported
+ * platform. Invalid files leave the previous snapshot active and are reported
+ * once per observed file version.
+ *
+ * @param config_store Store owning the active snapshot.
+ * @param cache Plugin body cache shared by every generation.
+ * @param logger Logger for successful and rejected reloads.
+ * @return A task that only finishes when cancelled.
+ */
+runtime::Task<void> WatchConfig(ConfigStore& config_store, TtlCache& cache,
+                                const AsyncLogger& logger) {
+  for (;;) {
+    co_await runtime::sleep(std::chrono::seconds(1));
+    std::string error;
+    switch (config_store.ReloadIfChanged(&error)) {
+      case ConfigStore::ReloadStatus::Reloaded:
+        // Handler identities and cache policy may have changed. Old entries
+        // could otherwise leak bodies or headers across generations.
+        cache.clear();
+        clear_static_cache();
+        logger.log("Reloaded configuration");
+        break;
+      case ConfigStore::ReloadStatus::Failed:
+        logger.log("Configuration reload failed: " + error);
+        break;
+      case ConfigStore::ReloadStatus::Unchanged:
+        break;
+    }
   }
 }
 
@@ -354,22 +390,19 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
  *
  * @param fd Accepted non-blocking descriptor, closed on every path.
  * @param tls Shared identity store, or @c nullptr for plain TCP/Unix.
- * @param routes Plugin route table.
- * @param document_root Shared document root.
+ * @param config Configuration snapshot held for the connection lifetime.
  * @param cache Shared cache.
  * @param redirect Plaintext-to-HTTPS policy, or @c nullptr to serve normally.
  * @param logger Logger for handshake and request failures.
  * @return A task that finishes when the connection closes.
  */
-runtime::Task<void> ServeConnection(int fd, const TlsContextStore* tls,
-                                    RouteConfig& routes,
-                                    const DocumentRoot& document_root,
-                                    TtlCache& cache,
-                                    const RedirectPolicy* redirect,
-                                    const AsyncLogger& logger) {
+runtime::Task<void> ServeConnection(
+    int fd, const TlsContextStore* tls,
+    std::shared_ptr<ConfigSnapshot> config, TtlCache& cache,
+    const RedirectPolicy* redirect, const AsyncLogger& logger) {
   if (tls == nullptr) {
-    co_await HandleConnection(fd, nullptr, routes, document_root, cache,
-                              redirect, logger);
+    co_await HandleConnection(fd, nullptr, config->routes(),
+                              config->document_root(), cache, redirect, logger);
     co_return;
   }
   SSL* ssl = SSL_new(tls->initial_context()->context());
@@ -389,10 +422,11 @@ runtime::Task<void> ServeConnection(int fd, const TlsContextStore* tls,
     co_return;
   }
   if (tls_selected_protocol(ssl) == "h2") {
-    co_await serve_http2(fd, ssl, routes, document_root, cache, logger);
+    co_await serve_http2(fd, ssl, config->routes(), config->document_root(),
+                         cache, logger);
   } else {
-    co_await HandleConnection(fd, ssl, routes, document_root, cache, nullptr,
-                              logger);
+    co_await HandleConnection(fd, ssl, config->routes(),
+                              config->document_root(), cache, nullptr, logger);
   }
   SSL_free(ssl);
 }
@@ -407,17 +441,14 @@ runtime::Task<void> ServeConnection(int fd, const TlsContextStore* tls,
  *
  * @param listener Borrowed listening descriptor.
  * @param tls Identity store for HTTPS, or @c nullptr for plain HTTP.
- * @param routes Plugin route table.
- * @param document_root Shared document root.
+ * @param config_store Store providing the snapshot for each new connection.
  * @param cache Shared cache.
  * @param redirect Plaintext-to-HTTPS policy, or @c nullptr to serve normally.
  * @param logger Logger for connection failures.
  * @return A task that only finishes when accepting fails.
  */
 runtime::Task<void> AcceptLoop(int listener, const TlsContextStore* tls,
-                               RouteConfig& routes,
-                               const DocumentRoot& document_root,
-                               TtlCache& cache,
+                               ConfigStore& config_store, TtlCache& cache,
                                const RedirectPolicy* redirect,
                                const AsyncLogger& logger) {
   for (;;) {
@@ -428,8 +459,9 @@ runtime::Task<void> AcceptLoop(int listener, const TlsContextStore* tls,
       }
       throw std::runtime_error(std::strerror(accepted.error().err));
     }
+    std::shared_ptr<ConfigSnapshot> config = config_store.current();
     runtime::EventLoop::current()->spawn(
-        ServeConnection(accepted.value(), tls, routes, document_root, cache,
+        ServeConnection(accepted.value(), tls, std::move(config), cache,
                         redirect, logger));
   }
 }
@@ -507,15 +539,6 @@ runtime::Task<void> run(std::vector<std::string> args) {
     redirect = RedirectPolicy{
         options.redirect_hosts, static_cast<std::uint16_t>(*options.port)};
   }
-  const PluginRegistry registry = PluginRegistry::with_builtins();
-  RouteConfig routes;
-  try {
-    routes = RouteConfig::load(options.config_path, registry,
-                               !options.config_explicit);
-  } catch (const ConfigError& error) {
-    throw std::runtime_error(error.what());
-  }
-  TtlCache cache;
   std::vector<std::string> denied{options.config_path};
   if (options.tls_key_path.has_value()) {
     denied.push_back(*options.tls_key_path);
@@ -523,11 +546,15 @@ runtime::Task<void> run(std::vector<std::string> args) {
   for (const auto& identity : options.tls_identities) {
     denied.push_back(identity.key_path);
   }
-  auto document_root = DocumentRoot::make(options.root_path, denied,
-                                          routes.static_cache());
-  if (!document_root.has_value()) {
-    throw std::runtime_error(document_root.error());
+  ConfigStore config_store(options.config_path,
+                           PluginRegistry::with_builtins(),
+                           !options.config_explicit, options.root_path, denied);
+  try {
+    config_store.LoadInitial();
+  } catch (const ConfigError& error) {
+    throw std::runtime_error(error.what());
   }
+  TtlCache cache;
   const AsyncLogger logger;
   auto listener = options.port.has_value()
                       ? create_tcp_socket(*options.port)
@@ -549,13 +576,14 @@ runtime::Task<void> run(std::vector<std::string> args) {
     }
     http_listener = plain.value();
   }
+  runtime::EventLoop::current()->spawn(WatchConfig(config_store, cache, logger));
   if (http_listener >= 0) {
     runtime::EventLoop::current()->spawn(
-        AcceptLoop(http_listener, nullptr, routes, document_root.value(), cache,
+        AcceptLoop(http_listener, nullptr, config_store, cache,
                    redirect ? &*redirect : nullptr, logger));
   }
-  co_await AcceptLoop(listener.value(), tls.get(), routes,
-                      document_root.value(), cache, nullptr, logger);
+  co_await AcceptLoop(listener.value(), tls.get(), config_store, cache, nullptr,
+                      logger);
 }
 
 }  // namespace ronfire

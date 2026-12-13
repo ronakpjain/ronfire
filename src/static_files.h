@@ -100,6 +100,14 @@ HttpResponse generate_response(const std::string& full_path,
 HttpResponse generate_response(const std::string& full_path);
 
 /**
+ * @brief Drops every response retained by the process-wide static cache.
+ *
+ * Cache policy and request handlers can change on a configuration reload.
+ * Clearing avoids serving headers or bytes selected by the previous policy.
+ */
+void clear_static_cache();
+
+/**
  * @brief Serves a static website request after routing and method checks.
  * @param request Parsed GET or HEAD request.
  * @param document_root Root used to resolve the request path.

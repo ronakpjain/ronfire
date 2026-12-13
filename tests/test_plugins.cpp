@@ -500,6 +500,8 @@ TEST(Plugins, TtlCacheFreshAndStale) {
   EXPECT_EQ(cache.replace("/r", previous, nullptr)->body.front(), 3);
   EXPECT_FALSE(cache.fresh("/r").has_value());
   EXPECT_TRUE(cache.stale("/r").has_value());
+  cache.clear();
+  EXPECT_FALSE(cache.stale("/r").has_value());
 }
 
 

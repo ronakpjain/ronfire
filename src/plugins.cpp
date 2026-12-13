@@ -411,6 +411,11 @@ void TtlCache::put(std::string key, std::vector<std::uint8_t> body,
   entries_[std::move(key)] = std::move(entry);
 }
 
+void TtlCache::clear() {
+  std::lock_guard<std::mutex> guard(mutex_);
+  entries_.clear();
+}
+
 // --- registry ----------------------------------------------------------------
 
 void PluginRegistry::register_plugin(
