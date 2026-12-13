@@ -10,7 +10,21 @@ static cache defaults, `[cache.static.NAME]` for ordered overrides, and
 with `#` or `;` are allowed. Names and keys can contain ASCII letters, digits,
 underscores, and hyphens. Unknown plugins, fields, or cache keys and duplicate
 instances, routes, fields, cache rules, or defaults are configuration errors.
-Restart ronfire to apply changes.
+
+## Live reload
+
+ronfire checks the configuration file once per second. A changed file is
+parsed and validated completely before it replaces the active configuration,
+so a syntax error or invalid route leaves the previous configuration serving.
+Successful reloads apply to new connections and clear both the static response
+cache and the plugin body cache, so no body or header from the previous
+generation survives. Existing keep-alive connections finish with the snapshot
+they started with.
+
+Command-line settings are fixed at startup: listeners, TLS identities,
+redirect policy, and the document root still require a restart. On startup an
+explicitly supplied file must be readable; the default `./ronfire.conf` may be
+missing and is picked up if it appears later.
 
 ## Configure static caching
 

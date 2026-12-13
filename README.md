@@ -30,6 +30,8 @@ Caddy in front.
 - **Upstream routes:** a cached fixed-destination plugin and a host/path
   reverse proxy for ordinary HTTP methods, with bounded bodies, HTTPS
   upstream verification, and opt-in per-route HTTP Basic authentication.
+- **Live reload:** route, plugin, and static cache changes are detected and
+  applied atomically to new connections without restarting.
 
 ## Quick start
 
@@ -193,7 +195,7 @@ ronfire [socket-path] [--port PORT [--http-port PORT]]
 | `--tls-key PATH` | Off | Unencrypted PEM private key matching the certificate. Keep it outside the document root. |
 | `--tls-host NAME` | Off | Starts a repeatable named identity selected by exact SNI. Names are lowercased and one trailing dot is removed; wildcards and malformed names are rejected. |
 | `--root PATH` | Current directory | Document root for static files. Use a directory containing only files intended for serving. |
-| `--config PATH` | `./ronfire.conf` | Plugin and static cache configuration loaded at startup. The default file is optional; an explicitly supplied file must be readable. |
+| `--config PATH` | `./ronfire.conf` | Plugin and static cache configuration loaded at startup and watched for live reload. The default file is optional; an explicitly supplied file must be readable. |
 
 Path and port options also accept `--option=VALUE`. A positional socket path
 and `--port` are mutually exclusive. The default TLS pair must be supplied
@@ -234,7 +236,9 @@ immutable = true
 ```
 
 `ETag` and `Last-Modified` enable conditional `304` responses. `memory = false`
-or `memory_max_bytes` limits only server-side reuse. See the
+or `memory_max_bytes` limits only server-side reuse. Cache sections are hot
+reloaded along with plugin routes; a successful reload clears both response
+caches. See the
 [plugin guide](docs/plugins.md#configure-static-caching) for every field,
 selector, and precedence rule.
 
