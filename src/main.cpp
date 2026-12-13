@@ -1,6 +1,6 @@
 /**
  * @file main.cpp
- * @brief Process entry point for the ronfire Unix socket server.
+ * @brief Process entry point for the ronfire web server.
  *
  * Ignores SIGPIPE so writes to a closed socket report an error instead of
  * terminating the process. The main coroutine runs on a single event loop.

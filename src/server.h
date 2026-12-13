@@ -41,11 +41,13 @@ runtime::Task<void> serve_http1(int fd, struct ssl_st* ssl,
                                 const AsyncLogger& logger);
 
 /**
- * @brief Starts the server and dispatches accepted Unix socket connections.
+ * @brief Starts the Unix or TCP listeners and dispatches accepted connections.
  *
- * Loads the plugin configuration and initializes the document root before
- * binding. Accepted connections run as detached tasks on the current loop,
- * sharing the route table, caches, and logger.
+ * Validates TLS identities, redirect policy, routes and the document root
+ * before accepting connections. Both TCP listeners must bind when a separate
+ * plaintext port is requested. Each detached connection retains the route
+ * and document-root snapshot current at accept time. The configuration
+ * watcher publishes successful reloads for subsequent connections.
  *
  * @param args Process arguments including the program name.
  * @return The main server task, which normally runs for the process lifetime.

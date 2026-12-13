@@ -14,9 +14,9 @@ namespace {
 
 /** @brief A named identity still waiting for its certificate and key. */
 struct PendingTlsIdentity {
-  std::string hostname;
-  std::optional<std::string> cert_path;
-  std::optional<std::string> key_path;
+  std::string hostname; ///< Exact SNI name being assembled.
+  std::optional<std::string> cert_path; ///< Chain supplied after the host flag.
+  std::optional<std::string> key_path; ///< Matching key supplied after the host flag.
 };
 
 /**

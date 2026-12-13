@@ -97,6 +97,7 @@ class TlsContext {
   make_from_pem(const std::string& cert_chain_pem,
                 const std::string& private_key_pem, bool enable_http2);
 
+  /** @brief Releases the OpenSSL context if ownership was retained. */
   ~TlsContext();
   TlsContext(const TlsContext&) = delete;
   TlsContext& operator=(const TlsContext&) = delete;
@@ -129,7 +130,7 @@ class TlsContext {
   static runtime::Expected<std::shared_ptr<TlsContext>, std::string> create(
       bool enable_http2);
 
-  SSL_CTX* context_ = nullptr;
+  SSL_CTX* context_ = nullptr; ///< Owned OpenSSL server context.
   std::string alpn_wire_; ///< Length-prefixed protocol list for OpenSSL.
 };
 

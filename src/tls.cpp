@@ -24,16 +24,19 @@ using internal::TlsError;
 
 /** @brief Frees an OpenSSL BIO. */
 struct BioDeleter {
+  /** @param bio BIO to free. */
   void operator()(BIO* bio) const noexcept { BIO_free(bio); }
 };
 
 /** @brief Frees an OpenSSL private key. */
 struct PkeyDeleter {
+  /** @param key Private key reference to release. */
   void operator()(EVP_PKEY* key) const noexcept { EVP_PKEY_free(key); }
 };
 
 /** @brief Frees a stack of X509_INFO objects and their contents. */
 struct X509InfoStackDeleter {
+  /** @param infos Stack to free together with its entries. */
   void operator()(STACK_OF(X509_INFO) * infos) const noexcept {
     if (infos != nullptr) {
       sk_X509_INFO_pop_free(infos, X509_INFO_free);
@@ -41,10 +44,10 @@ struct X509InfoStackDeleter {
   }
 };
 
-using BioPtr = std::unique_ptr<BIO, BioDeleter>;
-using PkeyPtr = std::unique_ptr<EVP_PKEY, PkeyDeleter>;
+using BioPtr = std::unique_ptr<BIO, BioDeleter>; ///< Owned PEM input buffer.
+using PkeyPtr = std::unique_ptr<EVP_PKEY, PkeyDeleter>; ///< Owned private key reference.
 using X509InfoStackPtr =
-    std::unique_ptr<STACK_OF(X509_INFO), X509InfoStackDeleter>;
+    std::unique_ptr<STACK_OF(X509_INFO), X509InfoStackDeleter>; ///< Parsed chain and its OpenSSL entries.
 
 /**
  * @brief Rejects encrypted PEM input instead of prompting for a password.
@@ -227,6 +230,12 @@ bool SelectAlpn(const unsigned char** selected, unsigned char* selected_length,
 
 /**
  * @brief OpenSSL ALPN callback that leaves an unsupported client list alone.
+ * @param[out] out Selected protocol bytes on success.
+ * @param[out] outlen Length of the selection in bytes.
+ * @param in Client protocol list in ALPN wire format.
+ * @param inlen Byte length of the client list.
+ * @param arg Borrowed server protocol list in preference order.
+ * @return SSL_TLSEXT_ERR_OK on overlap, otherwise SSL_TLSEXT_ERR_NOACK.
  */
 int AlpnSelect(SSL* /*ssl*/, const unsigned char** out,
                unsigned char* outlen, const unsigned char* in,
@@ -245,10 +254,9 @@ int AlpnSelect(SSL* /*ssl*/, const unsigned char** out,
  * Every named context carries the same ALPN list, so a context change does not
  * alter protocol negotiation. Unknown names fall back to the default identity
  * when one is configured; otherwise the handshake is rejected rather than
- * presenting an unrelated certificate.
+ * presenting an unrelated certificate. The optional alert output is unused.
  *
  * @param ssl Session whose ClientHello is being processed.
- * @param alert Receives an optional alert code when returning a fatal error.
  * @param arg Borrowed #TlsContextStore that owns the configured contexts.
  * @return An OpenSSL extension result.
  */

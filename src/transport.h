@@ -1,4 +1,4 @@
-/** @file transport.h @brief Unix socket setup, response writes, and logging. */
+/** @file transport.h @brief Unix and TCP listeners, response writes, and logging. */
 
 #pragma once
 

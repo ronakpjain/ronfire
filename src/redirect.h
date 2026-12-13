@@ -38,11 +38,8 @@ struct RedirectResult {
  * redirect cannot be steered to an arbitrary authority. The original
  * origin-form target, including its query, is appended unchanged.
  *
- * Missing, repeated, malformed, unknown, and legacy HTTP/1.0 authority values
- * are rejected rather than copied into @c Location. A future ACME HTTP-01
- * integration should bypass this function only for the exact
- * @c /.well-known/acme-challenge/ prefix; no challenge path is special-cased
- * today.
+ * Missing, repeated, malformed and unlisted hosts are rejected even for
+ * HTTP/1.0. The same policy applies to HTTP-01 challenge paths.
  *
  * @param request Parsed plaintext request.
  * @param policy Allowed exact hostnames and the public HTTPS port.
