@@ -13,10 +13,13 @@ takes precedence over a file, even if the upstream fails.
 | `/assets/site.css` | `assets/site.css` |
 
 Routing ignores the query string. Static resolution excludes dot-prefixed
-request components, `app.log`, and the configuration file when it resolves
-at startup. File contents refresh when the file's modification time or size
-changes. Successful URL-to-file mappings belong to a configuration snapshot. Restart
-ronfire after moving files or changing which file a URL should resolve to.
+request components and `app.log`. When loading a configuration snapshot,
+ronfire also excludes the canonical paths it can resolve for the config
+file and configured private keys.
+
+File contents refresh when the modification time or size changes. Successful
+URL-to-file mappings live for the lifetime of the snapshot. Restart ronfire
+after moving files or changing which file a URL should resolve to.
 
 With the [sample site](../static/) on the default socket, try a header-only
 request and then fetch the first 16 bytes:
