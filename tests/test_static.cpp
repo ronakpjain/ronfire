@@ -279,6 +279,7 @@ TEST(Static, DocumentRootContainment) {
   EXPECT_NE(response.headers.find("Content-Type: text/html"),
             std::string::npos);
   EXPECT_EQ(ronfire::guess_mime_type("/x/Resume.pdf"), "application/pdf");
+  EXPECT_EQ(ronfire::guess_mime_type("/x/sitemap.xml"), "application/xml");
 
   // Every configured deny path is excluded, including a TLS key under the root.
   WriteFile(root / "tls-key.pem", "private");

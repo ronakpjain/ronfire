@@ -577,6 +577,7 @@ std::string guess_mime_type(const std::string& path) {
   if (ext == "css") return "text/css";
   if (ext == "js") return "application/javascript";
   if (ext == "json") return "application/json";
+  if (ext == "xml") return "application/xml";
   if (ext == "pdf") return "application/pdf";
   if (ext == "png") return "image/png";
   if (ext == "jpg" || ext == "jpeg") return "image/jpeg";
