@@ -2,6 +2,8 @@ name: CI
 
 on:
   push:
+    branches:
+      - '**'
   pull_request:
 
 permissions:
@@ -19,35 +21,46 @@ jobs:
         os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    env:
+      CCACHE_MAXSIZE: 500M
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev libgtest-dev curl
+        run: sudo apt-get update && sudo apt-get install -y ccache libssl-dev libgtest-dev curl
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install googletest openssl
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: brew install ccache googletest openssl
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.os == 'macOS' && '~/Library/Caches/ccache' || '~/.cache/ccache' }}
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+        run: >-
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=ON
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build server and tests
-        run: cmake --build build --target ronfire ronfire_tests --parallel
+        run: cmake --build build --target ronfire ronfire_tests --parallel 4
       - name: Test
-        run: ctest --test-dir build --output-on-failure --no-tests=error
-
-  example-plugin:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev curl
+        run: ctest --test-dir build --output-on-failure --no-tests=error --parallel 4
       - name: Configure with example plugin
+        if: runner.os == 'Linux'
         run: >-
           cmake -S . -B build-plugins
           -DCMAKE_BUILD_TYPE=Release
           -DBUILD_TESTING=OFF
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DRONFIRE_PLUGIN_DIRS=examples/hello_plugin
       - name: Build server with example plugin
-        run: cmake --build build-plugins --target ronfire --parallel
+        if: runner.os == 'Linux'
+        run: cmake --build build-plugins --target ronfire --parallel 4
       - name: Smoke test example plugin
+        if: runner.os == 'Linux'
         run: bash tests/plugin_smoke.sh ./build-plugins/ronfire
