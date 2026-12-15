@@ -44,6 +44,28 @@ See [`tests/`](../tests/) for test and benchmark code, the
 and the [ACME protocol guide](acme.md) for the client layers and
 their current limits.
 
+## Release
+
+Run the tests and strict Doxygen check from a clean checkout, then bump the
+version, commit the bump, and create and push the annotated tag:
+
+```sh
+scripts/bump-version.sh patch --push # or minor, major, X.Y.Z
+```
+
+The script updates `project(ronfire VERSION ...)` in `CMakeLists.txt`, commits
+`chore(build): bump version to X.Y.Z`, and tags `vX.Y.Z`. On a host with Docker
+and Docker Hub credentials (the deployment VPS uses `~/src/ronfire`):
+
+```sh
+scripts/publish-image.sh
+```
+
+That builds the public image from the standard `Dockerfile`, pushes
+`ironic06/ronfire:vX.Y.Z` and `:latest`, checks their manifests, and prints the
+pushed digest. Use `--build-only` to verify the build without pushing, or
+`--cleanup` to remove the local image tags after publishing.
+
 ## Commits
 
 Use a single-line commit message in the form `type(scope): describe the change`,

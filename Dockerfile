@@ -11,4 +11,9 @@ FROM alpine:latest
 RUN apk add --no-cache libstdc++ libssl3 libcrypto3
 WORKDIR /app
 COPY --from=builder /build/build/ronfire /usr/local/bin/ronfire
+ARG RONFIRE_VERSION=unknown
+ARG RONFIRE_REVISION=unknown
+LABEL org.opencontainers.image.title="ronfire" \
+      org.opencontainers.image.version="${RONFIRE_VERSION}" \
+      org.opencontainers.image.revision="${RONFIRE_REVISION}"
 ENTRYPOINT ["ronfire"]
