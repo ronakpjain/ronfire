@@ -14,7 +14,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  guard:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - name: Check for identical commit already tested on master
+        id: check
+        env:
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+          SHA: ${{ github.sha }}
+        run: |
+          master=$(git ls-remote "$REPO_URL" refs/heads/master | cut -f1 || true)
+          if [ "$master" = "$SHA" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "master already points at $SHA; skipping duplicate CI run"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: guard
+    if: ${{ !cancelled() && needs.guard.outputs.skip != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -27,13 +50,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ccache libssl-dev libgtest-dev curl
-      - name: Install dependencies (macOS)
-        if: runner.os == 'macOS'
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: 1
-        run: brew install ccache googletest openssl
+        uses: ./.github/actions/install-deps
       - name: Cache ccache
         uses: actions/cache@v4
         with:

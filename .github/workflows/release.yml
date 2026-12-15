@@ -22,7 +22,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y ccache libssl-dev libgtest-dev curl
+        uses: ./.github/actions/install-deps
       - name: Cache ccache
         uses: actions/cache@v4
         with:

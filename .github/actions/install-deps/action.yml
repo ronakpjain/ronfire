@@ -1,0 +1,44 @@
+name: Install dependencies
+description: Install missing Ronfire build and test dependencies on Linux or macOS.
+
+runs:
+  using: composite
+  steps:
+    - name: Install missing packages (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        missing=()
+        for pkg in ccache libssl-dev libgtest-dev curl; do
+          if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q '^install ok installed$'; then
+            missing+=("$pkg")
+          fi
+        done
+        if [ "${#missing[@]}" -eq 0 ]; then
+          echo "Build dependencies already installed."
+          exit 0
+        fi
+        echo "Installing missing packages: ${missing[*]}"
+        if ! sudo apt-get install -y --no-install-recommends "${missing[@]}"; then
+          echo "Install from existing package lists failed; refreshing and retrying."
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "${missing[@]}"
+        fi
+
+    - name: Install missing packages (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: 1
+      run: |
+        missing=()
+        for pkg in ccache googletest openssl; do
+          if ! brew list --versions "$pkg" >/dev/null 2>&1; then
+            missing+=("$pkg")
+          fi
+        done
+        if [ "${#missing[@]}" -eq 0 ]; then
+          echo "Build dependencies already installed."
+          exit 0
+        fi
+        brew install "${missing[@]}"
