@@ -9,35 +9,36 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev libgtest-dev curl
-      - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-      - name: Build server and tests
-        run: cmake --build build --target ronfire ronfire_tests --parallel
-      - name: Test
-        run: ctest --test-dir build --output-on-failure --no-tests=error
-
   release:
-    needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: write
+    env:
+      CCACHE_MAXSIZE: 500M
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev curl
-      - name: Build
-        run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
-          cmake --build build --target ronfire --parallel
-          cp build/ronfire ronfire-linux-amd64
+        run: sudo apt-get update && sudo apt-get install -y ccache libssl-dev libgtest-dev curl
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-
+      - name: Configure
+        run: >-
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=ON
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      - name: Build server and tests
+        run: cmake --build build --target ronfire ronfire_tests --parallel 4
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --no-tests=error --parallel 4
+      - name: Package release binary
+        run: cp build/ronfire ronfire-linux-amd64
       - name: Smoke test release binary
         run: bash tests/smoke.sh ./ronfire-linux-amd64
       - name: Release
