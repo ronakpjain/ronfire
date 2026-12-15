@@ -4,19 +4,18 @@ set -eu
 
 usage() {
   cat <<'EOF'
-usage: scripts/publish-image.sh [--repo OWNER/NAME] [--no-latest] [--build-only] [--cleanup]
+usage: scripts/publish-image.sh [--repo OWNER/NAME] [--no-latest] [--build-only]
 
 Requires a clean checkout whose HEAD is tagged vX.Y.Z and a logged-in Docker
 CLI. Builds the standard image without private plugins, pushes vX.Y.Z and
-:latest, and verifies the pushed digest. --build-only skips the push;
---cleanup removes the local tags after a successful push.
+:latest, verifies the pushed digest, and removes the local tags afterwards.
+--build-only skips the push.
 EOF
 }
 
 repo=ironic06/ronfire
 latest=1
 build_only=0
-cleanup=0
 while [ "$#" -gt 0 ]; do
   case $1 in
     --repo)
@@ -26,7 +25,6 @@ while [ "$#" -gt 0 ]; do
       ;;
     --no-latest) latest=0; shift ;;
     --build-only) build_only=1; shift ;;
-    --cleanup) cleanup=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *)
       echo "unknown option: $1" >&2
@@ -98,9 +96,7 @@ if [ "$latest" = 1 ]; then
   echo "Tagged $repo:latest"
 fi
 
-if [ "$cleanup" = 1 ]; then
-  docker image rm "$image" >/dev/null 2>&1 || true
-  if [ "$latest" = 1 ]; then
-    docker image rm "$repo:latest" >/dev/null 2>&1 || true
-  fi
+docker image rm "$image" >/dev/null 2>&1 || true
+if [ "$latest" = 1 ]; then
+  docker image rm "$repo:latest" >/dev/null 2>&1 || true
 fi

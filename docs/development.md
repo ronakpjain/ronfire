@@ -63,8 +63,8 @@ scripts/publish-image.sh
 
 That builds the public image from the standard `Dockerfile`, pushes
 `ironic06/ronfire:vX.Y.Z` and `:latest`, checks their manifests, and prints the
-pushed digest. Use `--build-only` to verify the build without pushing, or
-`--cleanup` to remove the local image tags after publishing.
+pushed digest. It removes the local image tags after publishing. Use
+`--build-only` to verify the build without pushing.
 
 ## Commits
 
