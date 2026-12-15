@@ -100,3 +100,4 @@ docker image rm "$image" >/dev/null 2>&1 || true
 if [ "$latest" = 1 ]; then
   docker image rm "$repo:latest" >/dev/null 2>&1 || true
 fi
+docker image prune -f >/dev/null 2>&1 || true
