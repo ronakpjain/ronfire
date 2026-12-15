@@ -4,6 +4,13 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     strategy:
@@ -11,17 +18,36 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev libgtest-dev
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev libgtest-dev curl
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
         run: brew install googletest openssl
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-      - name: Build
-        run: cmake --build build
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+      - name: Build server and tests
+        run: cmake --build build --target ronfire ronfire_tests --parallel
       - name: Test
         run: ctest --test-dir build --output-on-failure --no-tests=error
+
+  example-plugin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev curl
+      - name: Configure with example plugin
+        run: >-
+          cmake -S . -B build-plugins
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=OFF
+          -DRONFIRE_PLUGIN_DIRS=examples/hello_plugin
+      - name: Build server with example plugin
+        run: cmake --build build-plugins --target ronfire --parallel
+      - name: Smoke test example plugin
+        run: bash tests/plugin_smoke.sh ./build-plugins/ronfire
