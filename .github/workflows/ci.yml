@@ -2,8 +2,7 @@ name: CI
 
 on:
   push:
-    branches:
-      - '**'
+    branches: [master]
     paths-ignore:
       - 'README.md'
       - 'Doxyfile'
@@ -13,12 +12,13 @@ on:
       - 'README.md'
       - 'Doxyfile'
       - 'docs/**'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && format('refs/heads/{0}', github.head_ref) || github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -40,7 +40,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**', 'tests/**', 'examples/hello_plugin/**') }}
           restore-keys: |
             ccache-${{ runner.os }}-${{ runner.arch }}-
       - name: Configure
@@ -56,14 +56,12 @@ jobs:
       - name: Configure with example plugin
         if: runner.os == 'Linux'
         run: >-
-          cmake -S . -B build-plugins
-          -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build
           -DBUILD_TESTING=OFF
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DRONFIRE_PLUGIN_DIRS=examples/hello_plugin
       - name: Build server with example plugin
         if: runner.os == 'Linux'
-        run: cmake --build build-plugins --target ronfire --parallel 4
+        run: cmake --build build --target ronfire --parallel 4
       - name: Smoke test example plugin
         if: runner.os == 'Linux'
-        run: bash tests/plugin_smoke.sh ./build-plugins/ronfire
+        run: bash tests/plugin_smoke.sh ./build/ronfire
