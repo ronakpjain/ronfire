@@ -513,9 +513,13 @@ void EventLoop::wait_uring(int timeout_ms) {
     uring_ops_.emplace(wake_id, UringOp{});
     wake_timeout_id_ = wake_id;
   }
-  uring_->wait(1, [this](std::uint64_t id, int res) {
+  const int reaped = uring_->wait(1, [this](std::uint64_t id, int res) {
     on_uring_complete(id, res);
   });
+  if (reaped == 0) {
+    // No CQE arrived (e.g. stale wake timer): re-arm on the next cycle.
+    wake_timeout_id_ = 0;
+  }
   if (uring_ops_.find(wake_timeout_id_) == uring_ops_.end()) {
     wake_timeout_id_ = 0;
   }
