@@ -54,7 +54,10 @@ struct FdWatch {
  */
 class EventLoop {
  public:
-  EventLoop();
+  /**
+   * @param enable_uring Opt in to the experimental Linux io_uring backend.
+   */
+  explicit EventLoop(bool enable_uring = false);
   ~EventLoop();
   EventLoop(const EventLoop&) = delete;
   EventLoop& operator=(const EventLoop&) = delete;

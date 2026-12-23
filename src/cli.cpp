@@ -111,6 +111,13 @@ runtime::Expected<Args, std::string> parse_args(
       parsed.redirect_to_https = true;
       continue;
     }
+    if (flag == "--io-uring") {
+      if (equals != std::string::npos) {
+        return Result::fail("--io-uring does not take a value");
+      }
+      parsed.io_uring = true;
+      continue;
+    }
     if (is_config || is_root || is_port || is_http_port || is_cert || is_key ||
         is_host || is_redirect_host || is_threads) {
       std::string value;

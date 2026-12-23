@@ -682,7 +682,7 @@ runtime::Task<void> run(std::vector<std::string> args) {
     const unsigned detected = std::thread::hardware_concurrency();
     workers = detected == 0 ? 1 : std::min<unsigned>(detected, 32);
   }
-  runtime::EventLoopPool pool(workers);
+  runtime::EventLoopPool pool(workers, options.io_uring);
   auto listener = options.port.has_value()
                       ? create_tcp_socket(*options.port)
                       : create_socket(options.socket_path);

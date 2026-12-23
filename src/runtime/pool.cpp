@@ -6,12 +6,12 @@
 
 namespace ronfire::runtime {
 
-EventLoopPool::EventLoopPool(std::size_t threads) {
+EventLoopPool::EventLoopPool(std::size_t threads, bool enable_uring) {
   if (threads == 0) threads = 1;
   workers_.reserve(threads);
   for (std::size_t i = 0; i < threads; ++i) {
     auto worker = std::make_unique<Worker>();
-    worker->loop = std::make_unique<EventLoop>();
+    worker->loop = std::make_unique<EventLoop>(enable_uring);
     EventLoop* loop = worker->loop.get();
     worker->thread = std::thread([loop] {
       EventLoop::set_current(loop);

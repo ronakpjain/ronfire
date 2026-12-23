@@ -28,7 +28,7 @@ class EventLoopPool {
    * @brief Starts @p threads worker threads immediately.
    * @param threads Desired worker count; zero or fewer starts one worker.
    */
-  explicit EventLoopPool(std::size_t threads);
+  explicit EventLoopPool(std::size_t threads, bool enable_uring = false);
   ~EventLoopPool();
   EventLoopPool(const EventLoopPool&) = delete;
   EventLoopPool& operator=(const EventLoopPool&) = delete;

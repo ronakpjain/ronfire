@@ -36,6 +36,7 @@ struct Args {
   std::optional<std::string> tls_key_path;       ///< PEM private key for HTTPS.
   std::vector<TlsIdentityArgs> tls_identities;   ///< Explicit SNI identities.
   int threads = 2;                               ///< Worker count, 0 = auto.
+  bool io_uring = false;                         ///< Experimental Linux io_uring backend.
 };
 
 /**

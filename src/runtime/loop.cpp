@@ -59,9 +59,11 @@ void WakePipe(int fd) {
 
 }  // namespace
 
-EventLoop::EventLoop() {
+EventLoop::EventLoop(bool enable_uring) {
 #if defined(__linux__)
-  uring_ = UringQueue::create();
+  if (enable_uring) uring_ = UringQueue::create();
+#else
+  (void)enable_uring;
 #endif
   int fds[2] = {-1, -1};
   if (::pipe(fds) == 0) {
