@@ -581,6 +581,122 @@ TEST(Tunnel, TlsEndpointRelay) {
   EXPECT_EQ(upstream_out.received, client_send);
 }
 
+/** @brief Exercises ring growth and wrapping under the default buffer bound. */
+TEST(Tunnel, DefaultBufferLargeTransfer) {
+  SocketPair client;
+  SocketPair upstream;
+  PeerOutcome client_out;
+  PeerOutcome upstream_out;
+  std::string payload(300 * 1024, 'd');
+  for (std::size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<char>('a' + (i % 23));
+  }
+
+  RelayOptions options;
+  options.client = PlainEndpoint(client);
+  options.upstream = PlainEndpoint(upstream);
+  options.idle_timeout = std::chrono::seconds(5);
+
+  auto scenario = [&]() -> Task<RelayResult> {
+    EventLoop::current()->spawn(WritePeer(client.second(), payload, &client_out));
+    EventLoop::current()->spawn(
+        ReadPeer(upstream.second(), payload.size(), &upstream_out));
+    auto result = co_await ronfire::tunnel::Relay(std::move(options));
+    co_await WaitForPeers(&client_out.done, &upstream_out.done);
+    co_return result;
+  };
+
+  const RelayResult result = block_on(scenario());
+  EXPECT_EQ(result.status, RelayStatus::Completed);
+  EXPECT_EQ(result.client_to_upstream_bytes, payload.size());
+  EXPECT_EQ(result.upstream_to_client_bytes, 0U);
+  EXPECT_TRUE(result.client_eof);
+  EXPECT_TRUE(result.upstream_eof);
+  EXPECT_TRUE(client_out.write_ok);
+  EXPECT_TRUE(upstream_out.read_ok);
+  EXPECT_EQ(upstream_out.received, payload);
+}
+
+/** @brief Forwards already-buffered bytes even when they exceed the cap. */
+TEST(Tunnel, InitialBytesAboveBufferBound) {
+  SocketPair client;
+  SocketPair upstream;
+  PeerOutcome client_out;
+  PeerOutcome upstream_out;
+  std::string client_initial(20 * 1024, 'c');
+  std::string upstream_initial(12 * 1024, 'u');
+  for (std::size_t i = 0; i < client_initial.size(); ++i) {
+    client_initial[i] = static_cast<char>('A' + (i % 19));
+  }
+  for (std::size_t i = 0; i < upstream_initial.size(); ++i) {
+    upstream_initial[i] = static_cast<char>('a' + (i % 17));
+  }
+
+  RelayOptions options;
+  options.client = PlainEndpoint(client);
+  options.upstream = PlainEndpoint(upstream);
+  options.client_initial_bytes = client_initial;
+  options.upstream_initial_bytes = upstream_initial;
+  options.max_buffered_bytes = 1024;
+  options.idle_timeout = std::chrono::seconds(2);
+
+  auto scenario = [&]() -> Task<RelayResult> {
+    EventLoop::current()->spawn(Exchange(client.second(), std::string(),
+                                         upstream_initial, &client_out));
+    EventLoop::current()->spawn(Exchange(upstream.second(), std::string(),
+                                         client_initial, &upstream_out));
+    auto result = co_await ronfire::tunnel::Relay(std::move(options));
+    co_await WaitForPeers(&client_out.done, &upstream_out.done);
+    co_return result;
+  };
+
+  const RelayResult result = block_on(scenario());
+  EXPECT_EQ(result.status, RelayStatus::Completed);
+  EXPECT_EQ(result.client_to_upstream_bytes, client_initial.size());
+  EXPECT_EQ(result.upstream_to_client_bytes, upstream_initial.size());
+  EXPECT_TRUE(result.client_eof);
+  EXPECT_TRUE(result.upstream_eof);
+  EXPECT_TRUE(client_out.read_ok);
+  EXPECT_TRUE(upstream_out.read_ok);
+  EXPECT_EQ(client_out.received, upstream_initial);
+  EXPECT_EQ(upstream_out.received, client_initial);
+}
+
+/** @brief Wraps a one-byte ring without dropping or reordering bytes. */
+TEST(Tunnel, TinyBufferForwarding) {
+  SocketPair client;
+  SocketPair upstream;
+  PeerOutcome client_out;
+  PeerOutcome upstream_out;
+  std::string payload(512, 't');
+  for (std::size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<char>(i % 251);
+  }
+
+  RelayOptions options;
+  options.client = PlainEndpoint(client);
+  options.upstream = PlainEndpoint(upstream);
+  options.max_buffered_bytes = 1;
+  options.idle_timeout = std::chrono::seconds(2);
+
+  auto scenario = [&]() -> Task<RelayResult> {
+    EventLoop::current()->spawn(WritePeer(client.second(), payload, &client_out));
+    EventLoop::current()->spawn(
+        ReadPeer(upstream.second(), payload.size(), &upstream_out));
+    auto result = co_await ronfire::tunnel::Relay(std::move(options));
+    co_await WaitForPeers(&client_out.done, &upstream_out.done);
+    co_return result;
+  };
+
+  const RelayResult result = block_on(scenario());
+  EXPECT_EQ(result.status, RelayStatus::Completed);
+  EXPECT_EQ(result.client_to_upstream_bytes, payload.size());
+  EXPECT_EQ(result.upstream_to_client_bytes, 0U);
+  EXPECT_TRUE(client_out.write_ok);
+  EXPECT_TRUE(upstream_out.read_ok);
+  EXPECT_EQ(upstream_out.received, payload);
+}
+
 /** @brief Rejects missing descriptors and unbounded or nonpositive options. */
 TEST(Tunnel, InvalidArguments) {
   const RelayOptions missing;

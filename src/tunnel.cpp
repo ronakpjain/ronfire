@@ -8,12 +8,13 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <array>
 #include <cerrno>
 #include <climits>
 #include <cstddef>
+#include <cstring>
+#include <optional>
+#include <string>
 #include <utility>
-#include <vector>
 
 #include "runtime/io.h"
 #include "runtime/loop.h"
@@ -22,10 +23,10 @@ namespace ronfire::tunnel {
 namespace {
 
 /** @brief Maximum bytes requested from one readiness-triggered read. */
-constexpr std::size_t kReadChunk = 16 * 1024;
+constexpr std::size_t kReadChunk = 64 * 1024;
 
-/** @brief Small prefix that is cheaper to retain than to erase every write. */
-constexpr std::size_t kCompactThreshold = 4 * 1024;
+/** @brief Initial ring capacity while ramping up to a larger configured cap. */
+constexpr std::size_t kInitialCapacity = 8 * 1024;
 
 /** @brief Result of one non-blocking attempt on one endpoint. */
 enum class IoState {
@@ -179,47 +180,115 @@ void PrepareTls(SSL* ssl) {
 
 /** @brief Retained bytes for one tunnel direction plus its read lifecycle. */
 struct Direction {
-  std::string buffer;    ///< Read bytes before the consumed prefix.
-  std::size_t offset = 0; ///< Consumed prefix length.
-  bool read_open = true; ///< Whether the source can still produce bytes.
+  std::string storage;       ///< Ring bytes; size() is the ring capacity.
+  std::size_t head = 0;      ///< Index of the next byte to write out.
+  std::size_t tail = 0;      ///< Index of the next free byte to read into.
+  std::size_t count = 0;     ///< Unwritten retained bytes.
+  bool read_open = true;     ///< Whether the source can still produce bytes.
   std::size_t delivered = 0; ///< Bytes successfully written to the destination.
 
+  /**
+   * @param initial Already-buffered bytes moved into the ring.
+   */
+  explicit Direction(std::string initial = {})
+      : storage(std::move(initial)) {
+    count = storage.size();
+    tail = count == storage.size() ? 0 : count;
+  }
+
   /** @return Unwritten retained bytes. */
-  std::size_t pending() const { return buffer.size() - offset; }
+  std::size_t pending() const { return count; }
 
   /** @return Pointer to the next unwritten byte. */
-  const char* data() const { return buffer.data() + offset; }
+  const char* data() const { return storage.data() + head; }
 
-  /** @brief Drops a fully consumed buffer or a sufficiently large prefix. */
-  void compact() {
-    if (offset == 0) {
-      return;
+  /** @return Contiguous unwritten bytes available at data(). */
+  std::size_t contiguous() const {
+    return std::min(count, storage.size() - head);
+  }
+
+  /** @return Contiguous free bytes available at write_data(). */
+  std::size_t free_contiguous() const {
+    const std::size_t capacity = storage.size();
+    if (count == 0) {
+      return capacity;
     }
-    if (offset == buffer.size()) {
-      buffer.clear();
-      offset = 0;
-    } else if (offset >= kCompactThreshold) {
-      buffer.erase(0, offset);
-      offset = 0;
+    if (head == tail) {
+      return 0;
     }
+    return head > tail ? head - tail : capacity - tail;
   }
 
   /**
-   * @param bytes Newly read bytes.
-   * @param length Byte count.
+   * @param room Desired bytes to read.
+   * @param max_buffered Per-direction cap for newly read bytes.
+   * @return Contiguous bytes writable at write_data().
    */
-  void append(const char* bytes, std::size_t length) {
-    buffer.append(bytes, length);
+  std::size_t prepare_read(std::size_t room, std::size_t max_buffered) {
+    if (room == 0) {
+      return 0;
+    }
+    const std::size_t capacity = storage.size();
+    if (capacity < max_buffered && count + room > capacity) {
+      const std::size_t doubled =
+          capacity == 0 ? kInitialCapacity : capacity * 2;
+      const std::size_t target =
+          std::min(max_buffered, std::max(kInitialCapacity, doubled));
+      grow(target);
+    }
+    return std::min(room, free_contiguous());
+  }
+
+  /** @return Pointer to the next contiguous free byte. */
+  char* write_data() { return storage.data() + tail; }
+
+  /**
+   * @param length Bytes read directly into write_data().
+   */
+  void wrote(std::size_t length) {
+    tail += length;
+    if (tail >= storage.size()) {
+      tail -= storage.size();
+    }
+    count += length;
+  }
+
+  /**
+   * @param capacity New ring capacity, at least pending().
+   */
+  void grow(std::size_t capacity) {
+    std::string grown;
+    grown.resize(capacity);
+    if (count > 0) {
+      const std::size_t first = std::min(count, storage.size() - head);
+      std::memcpy(grown.data(), storage.data() + head, first);
+      if (count > first) {
+        std::memcpy(grown.data() + first, storage.data(), count - first);
+      }
+    }
+    storage = std::move(grown);
+    head = 0;
+    tail = count == capacity ? 0 : count;
   }
 
   /**
    * @param length Bytes written successfully.
    */
   void consume(std::size_t length) {
-    const std::size_t taken = std::min(length, pending());
-    offset += taken;
+    const std::size_t taken = std::min(length, count);
+    if (taken == 0) {
+      return;
+    }
+    head += taken;
+    if (head >= storage.size()) {
+      head -= storage.size();
+    }
+    count -= taken;
     delivered += taken;
-    compact();
+    if (count == 0) {
+      head = 0;
+      tail = 0;
+    }
   }
 };
 
@@ -253,13 +322,10 @@ runtime::Task<RelayResult> Relay(RelayOptions options) {
   PrepareTls(options.client.ssl);
   PrepareTls(options.upstream.ssl);
 
-  Direction client_to_upstream;
-  client_to_upstream.buffer = std::move(options.client_initial_bytes);
-  Direction upstream_to_client;
-  upstream_to_client.buffer = std::move(options.upstream_initial_bytes);
+  Direction client_to_upstream(std::move(options.client_initial_bytes));
+  Direction upstream_to_client(std::move(options.upstream_initial_bytes));
 
-  std::array<char, kReadChunk> chunk;
-  auto idle_deadline = runtime::Clock::now() + options.idle_timeout;
+  std::optional<runtime::ReadyAnyAwaitable> multi_wait;
   for (;;) {
     if (!client_to_upstream.read_open && !upstream_to_client.read_open &&
         client_to_upstream.pending() == 0 &&
@@ -279,12 +345,16 @@ runtime::Task<RelayResult> Relay(RelayOptions options) {
       const std::size_t room =
           std::min(kReadChunk,
                    options.max_buffered_bytes - client_to_upstream.pending());
+      const std::size_t grant =
+          client_to_upstream.prepare_read(room, options.max_buffered_bytes);
       const IoAttempt attempt =
           options.client.ssl != nullptr
-              ? ReadTls(options.client.ssl, chunk.data(), room)
-              : ReadPlain(options.client.fd, chunk.data(), room);
+              ? ReadTls(options.client.ssl, client_to_upstream.write_data(),
+                        grant)
+              : ReadPlain(options.client.fd, client_to_upstream.write_data(),
+                          grant);
       if (attempt.state == IoState::Progress) {
-        client_to_upstream.append(chunk.data(), attempt.bytes);
+        client_to_upstream.wrote(attempt.bytes);
         progress = true;
       } else if (attempt.state == IoState::Eof) {
         client_to_upstream.read_open = false;
@@ -303,12 +373,16 @@ runtime::Task<RelayResult> Relay(RelayOptions options) {
       const std::size_t room =
           std::min(kReadChunk,
                    options.max_buffered_bytes - upstream_to_client.pending());
+      const std::size_t grant =
+          upstream_to_client.prepare_read(room, options.max_buffered_bytes);
       const IoAttempt attempt =
           options.upstream.ssl != nullptr
-              ? ReadTls(options.upstream.ssl, chunk.data(), room)
-              : ReadPlain(options.upstream.fd, chunk.data(), room);
+              ? ReadTls(options.upstream.ssl, upstream_to_client.write_data(),
+                        grant)
+              : ReadPlain(options.upstream.fd,
+                          upstream_to_client.write_data(), grant);
       if (attempt.state == IoState::Progress) {
-        upstream_to_client.append(chunk.data(), attempt.bytes);
+        upstream_to_client.wrote(attempt.bytes);
         progress = true;
       } else if (attempt.state == IoState::Eof) {
         upstream_to_client.read_open = false;
@@ -323,12 +397,13 @@ runtime::Task<RelayResult> Relay(RelayOptions options) {
     }
 
     if (client_to_upstream.pending() > 0) {
+      const std::size_t length = client_to_upstream.contiguous();
       const IoAttempt attempt =
           options.upstream.ssl != nullptr
               ? WriteTls(options.upstream.ssl, client_to_upstream.data(),
-                         client_to_upstream.pending())
+                         length)
               : WritePlain(options.upstream.fd, client_to_upstream.data(),
-                           client_to_upstream.pending());
+                           length);
       if (attempt.state == IoState::Progress) {
         client_to_upstream.consume(attempt.bytes);
         progress = true;
@@ -343,12 +418,13 @@ runtime::Task<RelayResult> Relay(RelayOptions options) {
     }
 
     if (upstream_to_client.pending() > 0) {
+      const std::size_t length = upstream_to_client.contiguous();
       const IoAttempt attempt =
           options.client.ssl != nullptr
               ? WriteTls(options.client.ssl, upstream_to_client.data(),
-                         upstream_to_client.pending())
+                         length)
               : WritePlain(options.client.fd, upstream_to_client.data(),
-                           upstream_to_client.pending());
+                           length);
       if (attempt.state == IoState::Progress) {
         upstream_to_client.consume(attempt.bytes);
         progress = true;
@@ -363,7 +439,6 @@ runtime::Task<RelayResult> Relay(RelayOptions options) {
     }
 
     if (progress) {
-      idle_deadline = runtime::Clock::now() + options.idle_timeout;
       continue;
     }
 
@@ -371,23 +446,37 @@ runtime::Task<RelayResult> Relay(RelayOptions options) {
         static_cast<short>(client_read_events | client_write_events);
     const short upstream_events =
         static_cast<short>(upstream_read_events | upstream_write_events);
-    std::vector<runtime::FdWatch> watches;
-    if (client_events != 0) {
-      watches.push_back(runtime::FdWatch{options.client.fd, client_events});
-    }
-    if (upstream_events != 0) {
-      watches.push_back(runtime::FdWatch{options.upstream.fd, upstream_events});
-    }
-    if (watches.empty()) {
+    if (client_events == 0 && upstream_events == 0) {
       result.status = RelayStatus::Error;
       result.error = EIO;
       break;
     }
 
-    runtime::ReadyAnyAwaitable wait;
-    wait.watches = std::move(watches);
-    wait.deadline = idle_deadline;
-    if (co_await wait) {
+    const auto deadline = runtime::Clock::now() + options.idle_timeout;
+    bool timed_out = false;
+    if (client_events != 0 && upstream_events != 0) {
+      if (!multi_wait.has_value()) {
+        multi_wait.emplace();
+        multi_wait->watches.reserve(2);
+      }
+      runtime::ReadyAnyAwaitable& wait = *multi_wait;
+      wait.watches.clear();
+      wait.watches.push_back(
+          runtime::FdWatch{options.client.fd, client_events});
+      wait.watches.push_back(
+          runtime::FdWatch{options.upstream.fd, upstream_events});
+      wait.deadline = deadline;
+      timed_out = co_await wait;
+    } else if (client_events != 0) {
+      timed_out =
+          co_await runtime::ReadyAwaitable{options.client.fd, client_events,
+                                           deadline};
+    } else {
+      timed_out =
+          co_await runtime::ReadyAwaitable{options.upstream.fd, upstream_events,
+                                           deadline};
+    }
+    if (timed_out) {
       result.status = RelayStatus::IdleTimeout;
       break;
     }
