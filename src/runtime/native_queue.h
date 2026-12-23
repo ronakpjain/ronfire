@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -49,6 +50,8 @@ class NativeQueue {
   /// @param fd Owned kernel queue descriptor.
   explicit NativeQueue(int fd);
   struct Storage;
+  /// Guards changes and kernel queue modifications across workers.
+  std::mutex mutex_;
   /// Reusable platform event buffers.
   std::unique_ptr<Storage> storage_;
   /// Notifications from the latest wait.
