@@ -143,11 +143,10 @@ bool UringQueue::submit_timeout(std::chrono::steady_clock::time_point deadline,
   const auto remaining = deadline - std::chrono::steady_clock::now();
   const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(remaining);
   struct timespec spec{};
-  spec.tv_sec = static_cast<time_t>(std::chrono::duration_cast<std::chrono::seconds>(ns).count());
-  spec.tv_nsec = static_cast<long>(ns.count() % 1000000000LL);
-  if (spec.tv_sec < 0) {
-    spec.tv_sec = 0;
-    spec.tv_nsec = 0;
+  if (ns.count() > 0) {
+    spec.tv_sec = static_cast<time_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(ns).count());
+    spec.tv_nsec = static_cast<long>(ns.count() % 1000000000LL);
   }
   auto& slot = timeout_specs_[user_data % kEntries];
   slot = spec;
