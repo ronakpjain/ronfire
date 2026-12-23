@@ -43,14 +43,14 @@ struct Task {
        * @brief Marks completion, runs the callback, then resumes the parent.
        * @param h Handle of the completing coroutine.
        */
-      void await_suspend(std::coroutine_handle<promise_type> h) const noexcept {
+      std::coroutine_handle<> await_suspend(
+          std::coroutine_handle<promise_type> h) const noexcept {
         h.promise().done = true;
         if (h.promise().on_done) {
           h.promise().on_done();
         }
-        if (auto parent = h.promise().parent) {
-          parent.resume();
-        }
+        const auto parent = h.promise().parent;
+        return parent ? parent : std::noop_coroutine();
       }
       /** @brief No operation; the frame is destroyed by its owner. */
       void await_resume() const noexcept {}
@@ -151,10 +151,9 @@ struct Task {
      * @param parent Handle to resume when the child completes.
      */
     template <typename P>
-    void await_suspend(std::coroutine_handle<P> parent) const noexcept {
-      task->handle_.promise().parent =
-          std::coroutine_handle<>::from_address(parent.address());
-      task->handle_.resume();
+    std::coroutine_handle<> await_suspend(std::coroutine_handle<P> parent) const noexcept {
+      task->handle_.promise().parent = parent;
+      return task->handle_;
     }
     /**
      * @return The value moved out of the child task.
@@ -210,14 +209,14 @@ struct Task<void> {
        * @brief Marks completion, runs the callback, then resumes the parent.
        * @param h Handle of the completing coroutine.
        */
-      void await_suspend(std::coroutine_handle<promise_type> h) const noexcept {
+      std::coroutine_handle<> await_suspend(
+          std::coroutine_handle<promise_type> h) const noexcept {
         h.promise().done = true;
         if (h.promise().on_done) {
           h.promise().on_done();
         }
-        if (auto parent = h.promise().parent) {
-          parent.resume();
-        }
+        const auto parent = h.promise().parent;
+        return parent ? parent : std::noop_coroutine();
       }
       /** @brief No operation; the frame is destroyed by its owner. */
       void await_resume() const noexcept {}
@@ -313,10 +312,9 @@ struct Task<void> {
      * @param parent Handle to resume when the child completes.
      */
     template <typename P>
-    void await_suspend(std::coroutine_handle<P> parent) const noexcept {
-      task->handle_.promise().parent =
-          std::coroutine_handle<>::from_address(parent.address());
-      task->handle_.resume();
+    std::coroutine_handle<> await_suspend(std::coroutine_handle<P> parent) const noexcept {
+      task->handle_.promise().parent = parent;
+      return task->handle_;
     }
     /** @brief Rethrows any exception captured by the child coroutine. */
     void await_resume() {

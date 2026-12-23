@@ -2,6 +2,8 @@
 
 #include "test_util.h"
 
+#include <array>
+
 using namespace testutil;
 
 /** @brief Checks return values from a main task and an awaited child. */
@@ -96,5 +98,80 @@ TEST(Runtime, DeadlineAndSleep) {
   EXPECT_GE(Clock::now() - start, std::chrono::milliseconds(50));
   EXPECT_LT(Clock::now() - start, std::chrono::seconds(5));
   EXPECT_NO_THROW(block_on(sleep(std::chrono::milliseconds(10))));
+}
+
+TEST(Runtime, LargeBatchRearmTimeoutAndReturnToSmallSet) {
+  // Cross both backend thresholds. Keep most descriptors idle while another
+  // coroutine repeatedly rearms a multi-fd wait, then drain all of them.
+  std::array<SocketPair, 72> sockets;
+  SocketPair first;
+  SocketPair second;
+  int completed = 0;
+  auto reader = [&](int fd) -> Task<void> {
+    char ch = 0;
+    auto result = co_await read_once(fd, &ch, 1, Clock::now() + std::chrono::seconds(5));
+    EXPECT_TRUE(result.has_value());
+    EXPECT_EQ(ch, 'x');
+    ++completed;
+  };
+  auto scenario = [&]() -> Task<void> {
+    for (auto& pair : sockets) EventLoop::current()->spawn(reader(pair.first()));
+    for (int i = 0; i < 12; ++i) {
+      ReadyAnyAwaitable wait;
+      wait.watches = {{first.first(), POLLIN}, {second.first(), POLLIN}};
+      wait.deadline = Clock::now() + std::chrono::milliseconds(10);
+      if (i % 3 == 0) {
+        EXPECT_TRUE(co_await wait);
+      } else {
+        auto& pair = i % 3 == 1 ? first : second;
+        EXPECT_EQ(::write(pair.second(), "y", 1), 1);
+        EXPECT_FALSE(co_await wait);
+        EXPECT_EQ(wait.state->ready_fd, pair.first());
+        char byte;
+        EXPECT_EQ(::read(pair.first(), &byte, 1), 1);
+      }
+    }
+    for (auto& pair : sockets) EXPECT_EQ(::write(pair.second(), "x", 1), 1);
+    const auto until = Clock::now() + std::chrono::seconds(2);
+    while (completed < static_cast<int>(sockets.size()) && Clock::now() < until)
+      co_await sleep(std::chrono::milliseconds(1));
+    EXPECT_EQ(completed, static_cast<int>(sockets.size()));
+    EXPECT_EQ(::write(first.second(), "x", 1), 1);
+    co_await reader(first.first());
+  };
+  block_on(scenario());
+  EXPECT_EQ(completed, 73);
+}
+
+TEST(Runtime, DeadlineHeapAndSimultaneousReadiness) {
+  SocketPair pair;
+  std::array<int, 96> seen{};
+  auto timer = [&](int i) -> Task<void> {
+    const auto delay = std::chrono::milliseconds((i * 17) % 13);
+    const auto due = Clock::now() + delay;
+    co_await sleep(delay);
+    EXPECT_GE(Clock::now(), due);
+    ++seen[i];
+  };
+  auto scenario = [&]() -> Task<void> {
+    for (int i = 0; i < static_cast<int>(seen.size()); ++i)
+      EventLoop::current()->spawn(timer(i));
+    EXPECT_EQ(::write(pair.second(), "x", 1), 1);
+    const bool expired = co_await ReadyAwaitable{pair.first(), POLLIN, Clock::now()};
+    EXPECT_FALSE(expired);
+    co_await sleep(std::chrono::milliseconds(25));
+  };
+  block_on(scenario());
+  for (int count : seen) EXPECT_EQ(count, 1);
+}
+
+TEST(Runtime, LongSynchronousTaskChain) {
+  auto one = []() -> Task<int> { co_return 1; };
+  auto scenario = [&]() -> Task<int> {
+    int sum = 0;
+    for (int i = 0; i < 100000; ++i) sum += co_await one();
+    co_return sum;
+  };
+  EXPECT_EQ(block_on(scenario()), 100000);
 }
 

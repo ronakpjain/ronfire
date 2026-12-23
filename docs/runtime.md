@@ -1,7 +1,7 @@
 # Coroutine runtime
 
 ronfire runs its server on a custom, **single-threaded C++20 coroutine runtime**
-in [`src/runtime/`](../src/runtime/). The main thread runs a POSIX `poll()` event
+in [`src/runtime/`](../src/runtime/). The main thread runs a readiness event
 loop that multiplexes socket I/O and timers. Each connection has its own
 coroutine, and several connections can make progress on the same thread as
 their sockets become ready. There is no thread per connection or worker pool.
@@ -84,8 +84,11 @@ been sent or an error occurs.
 
 When a call would block, `ReadyAwaitable` registers the descriptor, event
 mask, optional deadline, and suspended coroutine with the current loop.
-The [event loop](../src/runtime/loop.cpp) builds the `poll()` descriptor set,
-chooses a timeout from the nearest deadline, and resumes waiters whose
+The [event loop](../src/runtime/loop.cpp) uses `poll()` for small sets. At 64
+active waits it switches to a persistent kqueue on macOS or epoll on Linux.
+It switches back below 32 waits or falls back to `poll()` if registration
+fails. An indexed min-heap tracks deadlines. The loop chooses a timeout
+from the nearest deadline and resumes waiters whose
 descriptors are ready or whose deadlines have expired. It also wakes socket
 waiters for hangups and errors so the next system call can report the
 outcome. A descriptor event takes precedence when the same poll cycle also

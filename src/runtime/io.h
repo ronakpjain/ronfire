@@ -89,7 +89,7 @@ struct ReadyAwaitable {
   int fd;     ///< File descriptor to watch.
   short events; ///< poll() events to wait for.
   std::optional<TimePoint> deadline; ///< Absolute deadline, if any.
-  std::shared_ptr<WaiterState> state = std::make_shared<WaiterState>(); ///< Wait result.
+  WaiterState state{}; ///< Lives in the suspended coroutine frame.
 
   /** @return False; readiness is checked by the event loop after suspension. */
   bool await_ready() const noexcept { return false; }
@@ -103,13 +103,13 @@ struct ReadyAwaitable {
   }
 
   /** @return True if the wait expired before the loop reported a descriptor event. */
-  bool await_resume() const { return state->timed_out; }
+  bool await_resume() const { return state.timed_out; }
 };
 
 /** @brief Schedules a timer on the current EventLoop without watching a descriptor. */
 struct SleepAwaitable {
   std::chrono::steady_clock::duration duration; ///< Delay to wait.
-  std::shared_ptr<WaiterState> state = std::make_shared<WaiterState>(); ///< Timer result.
+  WaiterState state{}; ///< Lives in the suspended coroutine frame.
 
   /** @return False; the event loop handles even an already-due timer. */
   bool await_ready() const noexcept { return false; }
@@ -123,7 +123,7 @@ struct SleepAwaitable {
   }
 
   /** @return True when the timer expires. */
-  bool await_resume() const { return state->timed_out; }
+  bool await_resume() const { return state.timed_out; }
 };
 
 /**

@@ -1,4 +1,4 @@
-/** @file loop.h @brief Single-threaded event loop driven by @c poll. */
+/** @file loop.h @brief Single-threaded readiness and deadline dispatch. */
 
 #pragma once
 
@@ -9,12 +9,15 @@
 #include <memory>
 #include <optional>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "runtime/task.h"
 
 namespace ronfire::runtime {
+
+class NativeQueue;
 
 /** @brief Monotonic clock for I/O deadlines and timers. */
 using Clock = std::chrono::steady_clock;
@@ -42,7 +45,8 @@ struct FdWatch {
  */
 class EventLoop {
  public:
-  EventLoop() = default;
+  EventLoop();
+  ~EventLoop();
   EventLoop(const EventLoop&) = delete;
   EventLoop& operator=(const EventLoop&) = delete;
 
@@ -65,6 +69,10 @@ class EventLoop {
   void add_waiter(int fd, short events, std::coroutine_handle<> handle,
                   std::optional<TimePoint> deadline,
                   std::shared_ptr<WaiterState> state);
+
+  /// The suspended coroutine owns this result until resumption.
+  void add_waiter(int fd, short events, std::coroutine_handle<> handle,
+                  std::optional<TimePoint> deadline, WaiterState& state);
 
   /**
    * @brief Registers one suspension watching several descriptors at once.
@@ -101,26 +109,54 @@ class EventLoop {
   static void set_current(EventLoop* loop) noexcept;
 
  private:
+  static constexpr std::size_t kNone = static_cast<std::size_t>(-1);
+
   /** @brief One suspended coroutine and its alternative wake-up conditions. */
   struct Waiter {
     FdWatch first; ///< Single socket registrations require no vector allocation.
     std::vector<FdWatch> additional;
-    std::size_t poll_end = 0; ///< Exclusive end in this cycle's flattened poll array.
+    std::size_t position = kNone; ///< Index in active_, or next free slot.
+    std::size_t timer = kNone; ///< Index in the deadline heap.
     std::coroutine_handle<> handle{}; ///< Borrowed continuation resumed at most once.
     std::optional<TimePoint> deadline{}; ///< Optional monotonic timeout.
-    std::shared_ptr<WaiterState> state; ///< Shared wake-up result read by the awaiter.
+    WaiterState* state = nullptr;
+    std::shared_ptr<WaiterState> owner; ///< Only for shared result registrations.
+    bool ready = false;
+
+    template <typename F>
+    void each_watch(F visit) const {
+      if (first.fd >= 0) visit(first);
+      for (auto watch : additional) {
+        if (watch.fd >= 0) visit(watch);
+      }
+    }
   };
+
+  Waiter& acquire(std::coroutine_handle<> handle, std::optional<TimePoint> deadline,
+                  WaiterState& state);
+  void place_timer(std::size_t index, std::size_t slot);
+  void remove_timer(std::size_t index);
+  void mark_ready(std::size_t slot, int fd);
+  void settle(std::size_t slot);
+  void poll_once(int timeout_ms);
+  bool wait_native(int timeout_ms);
 
   /** @brief Destroys finished detached frames. */
   void sweep_finished();
 
-  std::vector<Waiter> waiters_; ///< Active registrations for the next poll.
-  std::vector<std::unique_ptr<Task<void>>> detached_; ///< Owners of tasks started by spawn.
+  std::vector<Waiter> waiters_; ///< Reusable slots; indices survive vector growth.
+  std::size_t free_ = kNone;
+  std::vector<std::size_t> active_;
+  std::vector<std::size_t> timers_;
+  std::unordered_map<void*, Task<void>> detached_;
   std::vector<std::coroutine_handle<>> finished_; ///< Completed frames awaiting reclamation.
-  // Reuse storage for poll descriptors and the next batch of waiters.
-  std::vector<struct pollfd> pollfds_; ///< Flattened descriptor sets for poll.
-  std::vector<Waiter> settled_; ///< Batch selected for resumption.
-  std::vector<Waiter> pending_; ///< Registrations carried into the next cycle.
+  std::vector<struct pollfd> pollfds_;
+  std::vector<std::size_t> poll_slots_;
+  std::vector<std::size_t> ready_;
+  std::vector<std::coroutine_handle<>> settled_;
+  std::unique_ptr<NativeQueue> native_;
+  std::size_t registered_ = 0; ///< Prefix of active_ installed in the kernel.
+  bool native_unavailable_ = false;
 };
 
 /**

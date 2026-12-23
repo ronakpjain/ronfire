@@ -25,11 +25,11 @@ using internal::TlsError;
  * @param deadline Absolute readiness deadline.
  * @return A task yielding true when the wait timed out.
  */
-runtime::Task<bool> WaitForSsl(int fd, int error,
-                               std::optional<runtime::TimePoint> deadline) {
+runtime::ReadyAwaitable WaitForSsl(int fd, int error,
+                                   std::optional<runtime::TimePoint> deadline) {
   const short events =
       static_cast<short>(error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT);
-  co_return co_await runtime::ReadyAwaitable{fd, events, deadline};
+  return runtime::ReadyAwaitable{fd, events, deadline};
 }
 
 }  // namespace

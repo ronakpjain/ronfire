@@ -22,6 +22,7 @@ include(cmake/RonfirePlugins.cmake)
 
 add_library(ronfire_runtime STATIC
   src/runtime/loop.cpp
+  src/runtime/native_queue.cpp
   src/runtime/io.cpp
 )
 target_include_directories(ronfire_runtime PUBLIC src)
