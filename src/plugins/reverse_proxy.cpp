@@ -38,35 +38,101 @@ bool IsHttpToken(const std::string& value) {
 }
 
 /**
+ * @param c Character to fold.
+ * @return The ASCII lowercase equivalent, or the original byte.
+ */
+char ToLowerAscii(char c) {
+  return static_cast<char>((c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c);
+}
+
+/**
+ * @param a First text.
+ * @param b Second text.
+ * @return Whether both texts match with ASCII case folded.
+ */
+bool EqIgnoreCase(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (ToLowerAscii(a[i]) != ToLowerAscii(b[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * @param text Text to inspect.
+ * @param prefix Candidate prefix.
+ * @return Whether @p text starts with @p prefix, ASCII case folded.
+ */
+bool StartsWithIgnoreCase(std::string_view text, std::string_view prefix) {
+  return text.size() >= prefix.size() &&
+         EqIgnoreCase(text.substr(0, prefix.size()), prefix);
+}
+
+/**
  * @param s Input text.
  * @return A copy with ASCII uppercase letters folded to lowercase.
  */
 std::string ToLower(std::string s) {
   for (char& c : s) {
-    if (c >= 'A' && c <= 'Z') {
-      c = static_cast<char>(c + ('a' - 'A'));
-    }
+    c = ToLowerAscii(c);
   }
   return s;
 }
 
 /**
- * @param s Text to trim.
- * @return @p s without leading or trailing space, tab, or carriage return.
+ * @param text Text to trim.
+ * @return @p text without leading or trailing space, tab, or carriage return.
  */
-std::string Trim(std::string s) {
+std::string_view TrimView(std::string_view text) {
   std::size_t start = 0;
-  while (start < s.size() &&
-         (s[start] == ' ' || s[start] == '\t' || s[start] == '\r')) {
+  while (start < text.size() &&
+         (text[start] == ' ' || text[start] == '\t' || text[start] == '\r')) {
     ++start;
   }
-  std::size_t end = s.size();
+  std::size_t end = text.size();
   while (end > start &&
-         (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r')) {
+         (text[end - 1] == ' ' || text[end - 1] == '\t' ||
+          text[end - 1] == '\r')) {
     --end;
   }
-  return s.substr(start, end - start);
+  return text.substr(start, end - start);
 }
+
+/**
+ * @param text Text to trim.
+ * @return @p text without leading or trailing optional whitespace.
+ */
+std::string_view TrimOwsView(std::string_view text) {
+  std::size_t start = 0;
+  while (start < text.size() &&
+         (text[start] == ' ' || text[start] == '\t')) {
+    ++start;
+  }
+  std::size_t end = text.size();
+  while (end > start && (text[end - 1] == ' ' || text[end - 1] == '\t')) {
+    --end;
+  }
+  return text.substr(start, end - start);
+}
+
+/** @brief ASCII-case-insensitive ordering for header names and tokens. */
+struct CaseInsensitiveLess {
+  bool operator()(std::string_view a, std::string_view b) const {
+    const std::size_t count = std::min(a.size(), b.size());
+    for (std::size_t i = 0; i < count; ++i) {
+      const char left = ToLowerAscii(a[i]);
+      const char right = ToLowerAscii(b[i]);
+      if (left != right) {
+        return left < right;
+      }
+    }
+    return a.size() < b.size();
+  }
+};
 
 /**
  * @brief Reads a required unsigned decimal config field.
@@ -157,7 +223,7 @@ std::string ValidatePrefix(const std::string& prefix) {
  * @param code Upstream or local status code.
  * @return A standard reason phrase, or a generic diagnostic.
  */
-std::string ReasonPhrase(int code) {
+std::string_view ReasonPhrase(int code) {
   switch (code) {
     case 200: return "OK";
     case 201: return "Created";
@@ -188,57 +254,91 @@ std::string ReasonPhrase(int code) {
 }
 
 /**
- * @param name Lowercase header name.
+ * @param name Header name.
  * @return Whether the field is hop-by-hop and must not be forwarded.
  */
-bool IsHopByHop(const std::string& name) {
-  static const std::set<std::string> kHop = {
-      "connection",         "keep-alive",  "proxy-authenticate",
-      "proxy-authorization", "te",          "trailer",
-      "transfer-encoding",  "upgrade",     "proxy-connection"};
-  return kHop.contains(name);
+bool IsHopByHop(std::string_view name) {
+  return EqIgnoreCase(name, "connection") ||
+         EqIgnoreCase(name, "keep-alive") ||
+         EqIgnoreCase(name, "proxy-authenticate") ||
+         EqIgnoreCase(name, "proxy-authorization") ||
+         EqIgnoreCase(name, "te") || EqIgnoreCase(name, "trailer") ||
+         EqIgnoreCase(name, "transfer-encoding") ||
+         EqIgnoreCase(name, "upgrade") ||
+         EqIgnoreCase(name, "proxy-connection");
 }
 
 /**
- * @param name Lowercase header name.
+ * @param name Header name.
  * @return Whether the field carries forwarding metadata supplied by the client.
  */
-bool IsForwardingMetadata(const std::string& name) {
-  return name == "forwarded" || name == "x-real-ip" ||
-         name == "x-client-ip" || name == "true-client-ip" ||
-         name == "cf-connecting-ip" ||
-         name.rfind("x-forwarded-", 0) == 0 ||
-         name.rfind("x-original-forwarded-", 0) == 0;
+bool IsForwardingMetadata(std::string_view name) {
+  return EqIgnoreCase(name, "forwarded") ||
+         EqIgnoreCase(name, "x-real-ip") ||
+         EqIgnoreCase(name, "x-client-ip") ||
+         EqIgnoreCase(name, "true-client-ip") ||
+         EqIgnoreCase(name, "cf-connecting-ip") ||
+         StartsWithIgnoreCase(name, "x-forwarded-") ||
+         StartsWithIgnoreCase(name, "x-original-forwarded-");
 }
 
 /**
- * @brief Collects lowercased tokens nominated by Connection headers.
+ * @brief Collects tokens nominated by Connection headers.
  * @param headers Wire-order header fields.
- * @return Tokens that name additional hop-by-hop fields.
+ * @return Case-insensitive token views referencing @p headers values.
  */
-std::set<std::string> ConnectionTokens(
-    const std::vector<std::pair<std::string, std::string>>& headers) {
-  std::set<std::string> tokens;
-  for (const auto& [name, value] : headers) {
-    if (ToLower(name) != "connection") {
-      continue;
-    }
-    std::size_t at = 0;
-    for (;;) {
-      const std::size_t comma = value.find(',', at);
-      const std::string piece = Trim(value.substr(
-          at, comma == std::string::npos ? std::string::npos : comma - at));
-      if (!piece.empty()) {
-        tokens.insert(ToLower(piece));
+class ConnectionTokens {
+ public:
+  /**
+   * @param headers Wire-order header fields.
+   * @return Deduplicated tokens nominated by all Connection fields.
+   */
+  static ConnectionTokens Parse(
+      const std::vector<std::pair<std::string, std::string>>& headers) {
+    ConnectionTokens result;
+    for (const auto& [name, value] : headers) {
+      if (!EqIgnoreCase(name, "connection")) {
+        continue;
       }
-      if (comma == std::string::npos) {
-        break;
+      const std::string_view text = value;
+      std::size_t at = 0;
+      for (;;) {
+        const std::size_t comma = text.find(',', at);
+        const std::string_view piece = TrimView(text.substr(
+            at, comma == std::string_view::npos ? std::string_view::npos
+                                                : comma - at));
+        if (!piece.empty()) {
+          result.tokens_.push_back(piece);
+        }
+        if (comma == std::string_view::npos) {
+          break;
+        }
+        at = comma + 1;
       }
-      at = comma + 1;
     }
+    std::sort(result.tokens_.begin(), result.tokens_.end(),
+              CaseInsensitiveLess{});
+    result.tokens_.erase(
+        std::unique(result.tokens_.begin(), result.tokens_.end(),
+                    [](std::string_view a, std::string_view b) {
+                      return EqIgnoreCase(a, b);
+                    }),
+        result.tokens_.end());
+    return result;
   }
-  return tokens;
-}
+
+  /**
+   * @param name Header name to look up.
+   * @return Whether any Connection token names @p name.
+   */
+  bool Contains(std::string_view name) const {
+    return std::binary_search(tokens_.begin(), tokens_.end(), name,
+                              CaseInsensitiveLess{});
+  }
+
+ private:
+  std::vector<std::string_view> tokens_; ///< Sorted unique token views.
+};
 
 /**
  * @brief Validates an origin-form target before forwarding it.
@@ -336,18 +436,19 @@ upstream::Request BuildUpstreamRequest(const ReverseProxyConfig& config,
                                        const PluginRequest& request,
                                        std::string target,
                                        runtime::TimePoint deadline) {
-  const auto nominated = ConnectionTokens(request.headers);
+  const auto nominated = ConnectionTokens::Parse(request.headers);
   upstream::Request out;
   out.method = request.method;
   out.target = std::move(target);
+  out.headers.reserve(request.headers.size());
   const bool consumes_authorization = config.auth.has_value();
   for (const auto& [name, value] : request.headers) {
-    const std::string lower = ToLower(name);
-    if (IsHopByHop(lower) || nominated.contains(lower) ||
-        IsForwardingMetadata(lower) || lower == "host" ||
-        lower == "content-length" || lower == "transfer-encoding" ||
-        lower == "expect" ||
-        (consumes_authorization && lower == "authorization")) {
+    if (IsHopByHop(name) || nominated.Contains(name) ||
+        IsForwardingMetadata(name) || EqIgnoreCase(name, "host") ||
+        EqIgnoreCase(name, "content-length") ||
+        EqIgnoreCase(name, "transfer-encoding") ||
+        EqIgnoreCase(name, "expect") ||
+        (consumes_authorization && EqIgnoreCase(name, "authorization"))) {
       continue;
     }
     out.headers.emplace_back(name, value);
@@ -360,6 +461,35 @@ upstream::Request BuildUpstreamRequest(const ReverseProxyConfig& config,
 }
 
 /**
+ * @param headers Wire-order fields.
+ * @return An upper bound on the wire size of all field lines.
+ */
+std::size_t HeaderWireCapacity(
+    const std::vector<std::pair<std::string, std::string>>& headers) {
+  std::size_t total = 0;
+  for (const auto& [name, value] : headers) {
+    total += name.size() + value.size() + 4;
+  }
+  return total;
+}
+
+/**
+ * @param status Upstream status code.
+ * @param reason Upstream reason phrase, possibly empty.
+ * @return A complete HTTP/1.1 status line.
+ */
+std::string BuildStatusLine(int status, std::string_view reason) {
+  std::string line;
+  line.reserve(16 + reason.size());
+  line.append("HTTP/1.1 ");
+  line += std::to_string(status);
+  line.push_back(' ');
+  line.append(reason);
+  line.append("\r\n");
+  return line;
+}
+
+/**
  * @brief Builds the final downstream response from an upstream response.
  * @param config Validated backend settings, including cache header overrides.
  * @param request Original local request.
@@ -368,53 +498,73 @@ upstream::Request BuildUpstreamRequest(const ReverseProxyConfig& config,
  */
 HttpResponse BuildDownstreamResponse(const ReverseProxyConfig& config,
                                      const PluginRequest& request,
-                                     const upstream::Response& upstream_response) {
-  const std::string method = ToLower(request.method);
-  const bool head = method == "head";
+                                     upstream::Response& upstream_response) {
+  const bool head = EqIgnoreCase(request.method, "head");
   const bool no_body = upstream_response.status == 204 ||
                        upstream_response.status == 304;
-  const auto nominated = ConnectionTokens(upstream_response.headers);
+  const auto nominated = ConnectionTokens::Parse(upstream_response.headers);
 
   HttpResponse response;
-  const std::string reason = upstream_response.reason.empty()
-                                 ? ReasonPhrase(upstream_response.status)
-                                 : upstream_response.reason;
-  response.status = "HTTP/1.1 " + std::to_string(upstream_response.status) +
-                    " " + reason + "\r\n";
-  std::string headers;
-  for (const auto& [name, value] : upstream_response.headers) {
-    const std::string lower = ToLower(name);
-    if (IsHopByHop(lower) || nominated.contains(lower) ||
-        lower == "content-length" ||
-        (config.cache_control.has_value() && lower == "cache-control") ||
-        (config.vary.has_value() && lower == "vary")) {
-      continue;
-    }
-    headers += name;
-    headers += ": ";
-    headers += value;
-    headers += "\r\n";
+  std::string_view reason = upstream_response.reason;
+  if (reason.empty()) {
+    reason = ReasonPhrase(upstream_response.status);
   }
+  response.status = BuildStatusLine(upstream_response.status, reason);
+  std::string headers;
+  std::size_t capacity =
+      HeaderWireCapacity(upstream_response.headers) + 64 + 2;
   if (config.cache_control.has_value()) {
-    headers += "Cache-Control: " + *config.cache_control + "\r\n";
+    capacity += 15 + config.cache_control->size() + 2;
   }
   if (config.vary.has_value()) {
-    headers += "Vary: " + *config.vary + "\r\n";
+    capacity += 6 + config.vary->size() + 2;
+  }
+  headers.reserve(capacity);
+  std::optional<std::string_view> content_length;
+  for (const auto& [name, value] : upstream_response.headers) {
+    if (EqIgnoreCase(name, "content-length")) {
+      if (!content_length.has_value()) {
+        content_length = value;
+      }
+      continue;
+    }
+    if (IsHopByHop(name) || nominated.Contains(name) ||
+        (config.cache_control.has_value() &&
+         EqIgnoreCase(name, "cache-control")) ||
+        (config.vary.has_value() && EqIgnoreCase(name, "vary"))) {
+      continue;
+    }
+    headers.append(name);
+    headers.append(": ");
+    headers.append(value);
+    headers.append("\r\n");
+  }
+  if (config.cache_control.has_value()) {
+    headers.append("Cache-Control: ");
+    headers.append(*config.cache_control);
+    headers.append("\r\n");
+  }
+  if (config.vary.has_value()) {
+    headers.append("Vary: ");
+    headers.append(*config.vary);
+    headers.append("\r\n");
   }
   if (head || upstream_response.status == 304) {
     // Preserve the representation length while sending no body.
-    if (const auto length = upstream_response.header("content-length");
-        length.has_value()) {
-      headers += "Content-Length: " + *length + "\r\n";
+    if (content_length.has_value()) {
+      headers.append("Content-Length: ");
+      headers.append(*content_length);
+      headers.append("\r\n");
     }
   } else if (!no_body) {
-    headers += "Content-Length: " +
-               std::to_string(upstream_response.body.size()) + "\r\n";
+    headers.append("Content-Length: ");
+    headers += std::to_string(upstream_response.body.size());
+    headers.append("\r\n");
   }
-  headers += "\r\n";
+  headers.append("\r\n");
   response.headers = std::move(headers);
   if (!head && !no_body) {
-    response.body = upstream_response.body;
+    response.body = std::move(upstream_response.body);
   }
   return response;
 }
@@ -429,67 +579,81 @@ HttpResponse BuildDownstreamResponse(const ReverseProxyConfig& config,
 HttpResponse BuildDownstreamStreamResponse(
     const ReverseProxyConfig& config, const PluginRequest& request,
     const upstream::StreamResponse& upstream_response) {
-  const std::string method = ToLower(request.method);
-  const bool head = method == "head";
-  const auto nominated = ConnectionTokens(upstream_response.headers);
+  const bool head = EqIgnoreCase(request.method, "head");
+  const auto nominated = ConnectionTokens::Parse(upstream_response.headers);
 
   HttpResponse response;
-  const std::string reason = upstream_response.reason.empty()
-                                 ? ReasonPhrase(upstream_response.status)
-                                 : upstream_response.reason;
-  response.status = "HTTP/1.1 " + std::to_string(upstream_response.status) +
-                    " " + reason + "\r\n";
-  std::string headers;
-  for (const auto& [name, value] : upstream_response.headers) {
-    const std::string lower = ToLower(name);
-    if (IsHopByHop(lower) || nominated.contains(lower) ||
-        lower == "content-length" ||
-        (config.cache_control.has_value() && lower == "cache-control") ||
-        (config.vary.has_value() && lower == "vary")) {
-      continue;
-    }
-    headers += name;
-    headers += ": ";
-    headers += value;
-    headers += "\r\n";
+  std::string_view reason = upstream_response.reason;
+  if (reason.empty()) {
+    reason = ReasonPhrase(upstream_response.status);
   }
+  response.status = BuildStatusLine(upstream_response.status, reason);
+  std::string headers;
+  std::size_t capacity =
+      HeaderWireCapacity(upstream_response.headers) + 64 + 2;
   if (config.cache_control.has_value()) {
-    headers += "Cache-Control: " + *config.cache_control + "\r\n";
+    capacity += 15 + config.cache_control->size() + 2;
   }
   if (config.vary.has_value()) {
-    headers += "Vary: " + *config.vary + "\r\n";
+    capacity += 6 + config.vary->size() + 2;
+  }
+  headers.reserve(capacity);
+  for (const auto& [name, value] : upstream_response.headers) {
+    if (IsHopByHop(name) || nominated.Contains(name) ||
+        EqIgnoreCase(name, "content-length") ||
+        (config.cache_control.has_value() &&
+         EqIgnoreCase(name, "cache-control")) ||
+        (config.vary.has_value() && EqIgnoreCase(name, "vary"))) {
+      continue;
+    }
+    headers.append(name);
+    headers.append(": ");
+    headers.append(value);
+    headers.append("\r\n");
+  }
+  if (config.cache_control.has_value()) {
+    headers.append("Cache-Control: ");
+    headers.append(*config.cache_control);
+    headers.append("\r\n");
+  }
+  if (config.vary.has_value()) {
+    headers.append("Vary: ");
+    headers.append(*config.vary);
+    headers.append("\r\n");
   }
 
   if (upstream_response.no_body) {
     if ((head || upstream_response.status == 304) &&
         upstream_response.content_length.has_value()) {
-      headers += "Content-Length: " +
-                 std::to_string(*upstream_response.content_length) + "\r\n";
+      headers.append("Content-Length: ");
+      headers += std::to_string(*upstream_response.content_length);
+      headers.append("\r\n");
     }
-    headers += "\r\n";
+    headers.append("\r\n");
     response.headers = std::move(headers);
     return response;
   }
 
   if (upstream_response.body == nullptr) {
-    headers += "\r\n";
+    headers.append("\r\n");
     response.headers = std::move(headers);
     return response;
   }
 
   if (upstream_response.content_length.has_value()) {
-    headers += "Content-Length: " +
-               std::to_string(*upstream_response.content_length) + "\r\n";
+    headers.append("Content-Length: ");
+    headers += std::to_string(*upstream_response.content_length);
+    headers.append("\r\n");
     response.stream_framing = HttpResponse::StreamFraming::ContentLength;
     response.stream_content_length = *upstream_response.content_length;
   } else if (request.version == "HTTP/1.1") {
-    headers += "Transfer-Encoding: chunked\r\n";
+    headers.append("Transfer-Encoding: chunked\r\n");
     response.stream_framing = HttpResponse::StreamFraming::Chunked;
   } else {
     response.stream_framing = HttpResponse::StreamFraming::CloseDelimited;
     response.force_close = true;
   }
-  headers += "\r\n";
+  headers.append("\r\n");
   response.headers = std::move(headers);
   response.stream = upstream_response.body;
   return response;
@@ -517,24 +681,68 @@ HttpRequest HandshakeView(const PluginRequest& request) {
   view.body = request.body;
   view.framing.present = request.body_framed;
   for (const auto& [name, value] : request.headers) {
-    const std::string lower = ToLower(name);
-    if (lower == "content-length") {
+    if (EqIgnoreCase(name, "content-length")) {
       view.framing.present = true;
-      const std::string text = Trim(value);
+      const std::string_view text = TrimView(value);
       if (!text.empty() &&
-          text.find_first_not_of("0123456789") == std::string::npos) {
-        try {
-          view.framing.content_length = std::stoull(text);
-        } catch (...) {
-          // The HTTP/1.x parser already bounded and validated this field.
+          text.find_first_not_of("0123456789") == std::string_view::npos) {
+        std::uint64_t length = 0;
+        bool overflow = false;
+        for (char c : text) {
+          const std::uint64_t digit = static_cast<std::uint64_t>(c - '0');
+          if (length > (std::numeric_limits<std::uint64_t>::max() - digit) /
+                           10) {
+            overflow = true;
+            break;
+          }
+          length = length * 10 + digit;
+        }
+        if (!overflow) {
+          view.framing.content_length = length;
         }
       }
-    } else if (lower == "transfer-encoding") {
+    } else if (EqIgnoreCase(name, "transfer-encoding")) {
       view.framing.present = true;
-      view.framing.chunked = ToLower(Trim(value)) == "chunked";
+      view.framing.chunked = EqIgnoreCase(TrimView(value), "chunked");
     }
   }
   return view;
+}
+
+/**
+ * @param headers Wire-order request fields.
+ * @return Whether any field signals a protocol upgrade for WebSocket validation.
+ */
+bool NeedsHandshakeValidation(
+    const std::vector<std::pair<std::string, std::string>>& headers) {
+  for (const auto& [name, value] : headers) {
+    if (EqIgnoreCase(name, "upgrade") ||
+        EqIgnoreCase(name, "sec-websocket-key") ||
+        EqIgnoreCase(name, "sec-websocket-version") ||
+        EqIgnoreCase(name, "sec-websocket-protocol") ||
+        EqIgnoreCase(name, "sec-websocket-extensions")) {
+      return true;
+    }
+    if (!EqIgnoreCase(name, "connection")) {
+      continue;
+    }
+    const std::string_view text = value;
+    std::size_t at = 0;
+    for (;;) {
+      const std::size_t comma = text.find(',', at);
+      const std::string_view piece = TrimOwsView(text.substr(
+          at, comma == std::string_view::npos ? std::string_view::npos
+                                              : comma - at));
+      if (EqIgnoreCase(piece, "upgrade")) {
+        return true;
+      }
+      if (comma == std::string_view::npos) {
+        break;
+      }
+      at = comma + 1;
+    }
+  }
+  return false;
 }
 
 /**
@@ -556,21 +764,28 @@ std::string BuildUpgradeRequest(const ReverseProxyConfig& config,
                                 const upstream::Url& origin,
                                 const PluginRequest& request,
                                 const std::string& target) {
-  std::string out = request.method + " " + target + " HTTP/1.1\r\n";
-  out += "Host: " + origin.host_header + "\r\n";
+  std::string out;
+  out.reserve(request.method.size() + target.size() + 16 + 6 +
+              origin.host_header.size() + 2 +
+              HeaderWireCapacity(request.headers) + 2);
+  out.append(request.method);
+  out.push_back(' ');
+  out.append(target);
+  out.append(" HTTP/1.1\r\nHost: ");
+  out.append(origin.host_header);
+  out.append("\r\n");
   const bool consumes_authorization = config.auth.has_value();
   for (const auto& [name, value] : request.headers) {
-    const std::string lower = ToLower(name);
-    if (lower == "host" ||
-        (consumes_authorization && lower == "authorization")) {
+    if (EqIgnoreCase(name, "host") ||
+        (consumes_authorization && EqIgnoreCase(name, "authorization"))) {
       continue;
     }
-    out += name;
-    out += ": ";
-    out += value;
-    out += "\r\n";
+    out.append(name);
+    out.append(": ");
+    out.append(value);
+    out.append("\r\n");
   }
-  out += "\r\n";
+  out.append("\r\n");
   return out;
 }
 
@@ -603,11 +818,10 @@ std::string BuildSwitchingResponse(
 bool DeclaresBody(
     const std::vector<std::pair<std::string, std::string>>& headers) {
   for (const auto& [name, value] : headers) {
-    const std::string lower = ToLower(name);
-    if (lower == "transfer-encoding") {
+    if (EqIgnoreCase(name, "transfer-encoding")) {
       return true;
     }
-    if (lower == "content-length" && Trim(value) != "0") {
+    if (EqIgnoreCase(name, "content-length") && TrimView(value) != "0") {
       return true;
     }
   }
@@ -652,7 +866,7 @@ class ReverseProxyHandler final : public PluginHandler {
 
   runtime::Task<HttpResponse> dispatch(const PluginRequest& request,
                                        TtlCache& /*cache*/) override {
-    const bool head = ToLower(request.method) == "head";
+    const bool head = EqIgnoreCase(request.method, "head");
     if (config_.auth.has_value() &&
         !auth::VerifyRequest(request.headers, *config_.auth)) {
       co_return auth::ChallengeResponse(*config_.auth, head);
@@ -672,7 +886,7 @@ class ReverseProxyHandler final : public PluginHandler {
   runtime::Task<PluginDispatchResult> dispatch_result(
       const PluginRequest& request, TtlCache& /*cache*/) override {
     PluginDispatchResult result;
-    const bool head = ToLower(request.method) == "head";
+    const bool head = EqIgnoreCase(request.method, "head");
     if (config_.auth.has_value() &&
         !auth::VerifyRequest(request.headers, *config_.auth)) {
       result.response = auth::ChallengeResponse(*config_.auth, head);
@@ -690,11 +904,13 @@ class ReverseProxyHandler final : public PluginHandler {
       co_return result;
     }
 
-    const auto validation =
-        websocket::ValidateRequest(HandshakeView(request));
-    if (validation.kind == websocket::RequestKind::WebSocketUpgrade &&
-        validation.offer.has_value()) {
-      co_return co_await AttemptUpgrade(request, target, *validation.offer);
+    if (NeedsHandshakeValidation(request.headers)) {
+      const auto validation =
+          websocket::ValidateRequest(HandshakeView(request));
+      if (validation.kind == websocket::RequestKind::WebSocketUpgrade &&
+          validation.offer.has_value()) {
+        co_return co_await AttemptUpgrade(request, target, *validation.offer);
+      }
     }
 
     result.response = co_await DispatchOrdinary(request, target, head);
@@ -744,7 +960,7 @@ class ReverseProxyHandler final : public PluginHandler {
       const PluginRequest& request, const std::string& target,
       const websocket::UpgradeOffer& offer) {
     PluginDispatchResult result;
-    const bool head = ToLower(request.method) == "head";
+    const bool head = EqIgnoreCase(request.method, "head");
     const auto timeout = std::chrono::seconds(config_.timeout_seconds);
     const auto deadline = runtime::Clock::now() + timeout;
     auto opened = co_await upstream::open_connection(origin_, deadline);

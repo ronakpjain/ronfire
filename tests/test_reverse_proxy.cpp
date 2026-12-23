@@ -741,6 +741,85 @@ TEST(ReverseProxy, ForwardsRequestAndResponse) {
   EXPECT_EQ(server.accepted.load(), 1);
 }
 
+/** @brief Matches hop-by-hop and framing fields case-insensitively. */
+TEST(ReverseProxy, MixedCaseHeadersFilterAndTransform) {
+  UpstreamServer server;
+  std::string captured;
+  const std::string response =
+      "HTTP/1.1 200 OK\r\ncOnTeNt-LeNgTh: 5\r\n"
+      "cOnNeCtIoN: X-HoP, x-Second\r\nx-hop: drop1\r\n"
+      "X-SECOND: drop2\r\nKeEp-AlIvE: timeout=5\r\n"
+      "cAcHe-CoNtRoL: private\r\nvArY: Origin\r\n"
+      "X-Order: first\r\nX-Order: second\r\n\r\nhello";
+  auto scenario = [&]() -> Task<std::pair<std::string, std::string>> {
+    EventLoop::current()->spawn(ServeOnce(&server, response, &captured));
+    auto result = co_await Dispatch(
+        ConfigText("/", "", server.url()) +
+            "cache_control = public, max-age=60\n"
+            "vary = Accept-Encoding\n",
+        "POST /mix HTTP/1.1\r\nhOsT: local\r\n"
+        "cOnNeCtIoN: X-HoP , x-Second, x-HoP\r\n"
+        "x-HOP: nope\r\nX-Second: nope2\r\n"
+        "X-Forwarded-For: 1.2.3.4\r\n"
+        "x-original-forwarded-For: 5.6.7.8\r\n"
+        "ForWaRdEd: for=1.2.3.4\r\n"
+        "PrOxY-AuThOrIzAtIoN: Basic abc\r\n"
+        "pRoXy-CoNnEcTiOn: keep-alive\r\n"
+        "Te: trailers\r\nTrailer: X-Trailer\r\n"
+        "Keep-Alive: timeout=1\r\n"
+        "Content-Length: 7\r\nExpect: 100-continue\r\n"
+        "X-Mixed-Case: Kept\r\n\r\n",
+        {'p', 'a', 'y', 'l', 'o', 'a', 'd'});
+    if (!result.has_value()) {
+      co_return std::make_pair(std::string(), std::string());
+    }
+    co_return std::make_pair(
+        result->status + result->headers +
+            std::string(result->body.begin(), result->body.end()),
+        captured);
+  };
+  const auto result = block_on(scenario());
+  EXPECT_NE(result.first.find("HTTP/1.1 200 OK\r\n"), std::string::npos);
+  EXPECT_NE(result.first.find("Content-Length: 5\r\n"), std::string::npos);
+  EXPECT_NE(result.first.find("X-Order: first\r\nX-Order: second\r\n"),
+            std::string::npos);
+  EXPECT_NE(result.first.find("Cache-Control: public, max-age=60\r\n"),
+            std::string::npos);
+  EXPECT_NE(result.first.find("Vary: Accept-Encoding\r\n"),
+            std::string::npos);
+  EXPECT_EQ(result.first.find("x-hop"), std::string::npos);
+  EXPECT_EQ(result.first.find("X-SECOND"), std::string::npos);
+  EXPECT_EQ(result.first.find("KeEp-AlIvE"), std::string::npos);
+  EXPECT_EQ(result.first.find("cAcHe-CoNtRoL"), std::string::npos);
+  EXPECT_EQ(result.first.find("vArY"), std::string::npos);
+  EXPECT_EQ(result.first.find("Connection:"), std::string::npos);
+  EXPECT_NE(result.first.find("hello"), std::string::npos);
+
+  EXPECT_NE(result.second.find("POST /mix HTTP/1.1\r\n"),
+            std::string::npos);
+  EXPECT_NE(result.second.find("Host: 127.0.0.1:" +
+                               std::to_string(server.port) + "\r\n"),
+            std::string::npos);
+  EXPECT_NE(result.second.find("X-Mixed-Case: Kept\r\n"),
+            std::string::npos);
+  EXPECT_EQ(result.second.find("hOsT:"), std::string::npos);
+  EXPECT_EQ(result.second.find("x-HOP:"), std::string::npos);
+  EXPECT_EQ(result.second.find("X-Second:"), std::string::npos);
+  EXPECT_EQ(result.second.find("X-Forwarded-For:"), std::string::npos);
+  EXPECT_EQ(result.second.find("x-original-forwarded-For:"),
+            std::string::npos);
+  EXPECT_EQ(result.second.find("ForWaRdEd:"), std::string::npos);
+  EXPECT_EQ(result.second.find("PrOxY-AuThOrIzAtIoN:"), std::string::npos);
+  EXPECT_EQ(result.second.find("pRoXy-CoNnEcTiOn:"), std::string::npos);
+  EXPECT_EQ(result.second.find("\r\nTe:"), std::string::npos);
+  EXPECT_EQ(result.second.find("\r\nTrailer:"), std::string::npos);
+  EXPECT_EQ(result.second.find("\r\nKeep-Alive:"), std::string::npos);
+  EXPECT_EQ(result.second.find("\r\nExpect:"), std::string::npos);
+  EXPECT_NE(result.second.find("Content-Length: 7\r\n"), std::string::npos);
+  EXPECT_NE(result.second.find("payload"), std::string::npos);
+  EXPECT_EQ(server.accepted.load(), 1);
+}
+
 /** @brief Replaces upstream cache headers with configured values. */
 TEST(ReverseProxy, CacheHeadersOverrideUpstream) {
   UpstreamServer server;
