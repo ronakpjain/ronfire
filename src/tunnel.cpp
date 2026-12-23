@@ -340,7 +340,10 @@ runtime::Task<RelayResult> Relay(RelayOptions options) {
     short upstream_read_events = 0;
     short upstream_write_events = 0;
 
+    // SSL_write retries require the identical byte range. Do not extend or
+    // relocate a ring while its TLS destination still has a pending write.
     if (client_to_upstream.read_open &&
+        (!options.upstream.ssl || !client_to_upstream.pending()) &&
         client_to_upstream.pending() < options.max_buffered_bytes) {
       const std::size_t room =
           std::min(kReadChunk,
@@ -369,6 +372,7 @@ runtime::Task<RelayResult> Relay(RelayOptions options) {
     }
 
     if (upstream_to_client.read_open &&
+        (!options.client.ssl || !upstream_to_client.pending()) &&
         upstream_to_client.pending() < options.max_buffered_bytes) {
       const std::size_t room =
           std::min(kReadChunk,
