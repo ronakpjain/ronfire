@@ -348,7 +348,8 @@ bool EventLoop::wait_native(int timeout_ms) {
     if (event.slot == kWakeSlot) {
       wake_signaled_ = true;
       wake_armed_ = false;
-    } else {
+    } else if (event.slot < waiters_.size() &&
+               waiters_[event.slot].has_watch(event.fd, event.events)) {
       mark_ready(event.slot, event.fd);
     }
   }

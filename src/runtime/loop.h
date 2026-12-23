@@ -166,6 +166,15 @@ class EventLoop {
         if (watch.fd >= 0) visit(watch);
       }
     }
+
+    /** @return Whether this waiter watches @p fd for @p events. */
+    bool has_watch(int fd, short events) const {
+      bool found = false;
+      each_watch([&](FdWatch watch) {
+        if (watch.fd == fd && (watch.events & events)) found = true;
+      });
+      return found;
+    }
   };
 
   /// @param handle Suspended coroutine.

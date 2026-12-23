@@ -20,6 +20,8 @@ class NativeQueue {
     std::size_t slot;
     /// Ready descriptor.
     int fd;
+    /// Poll event flag that fired (POLLIN or POLLOUT).
+    short events;
   };
 
   /// @return A kernel queue or null when unavailable.

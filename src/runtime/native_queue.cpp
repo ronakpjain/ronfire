@@ -8,9 +8,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <limits>
+#include <unordered_map>
 
 #if defined(__APPLE__)
 #include <sys/event.h>
@@ -24,6 +26,8 @@ struct NativeQueue::Storage {
 #if defined(__APPLE__)
   std::vector<struct kevent> changes;
   std::vector<struct kevent> results;
+  /// Armed (descriptor, filter) pairs and their current udata slot.
+  std::unordered_map<std::uint64_t, std::size_t> armed;
 #elif defined(__linux__)
   std::vector<epoll_event> results;
 #endif
@@ -51,16 +55,21 @@ std::unique_ptr<NativeQueue> NativeQueue::create() {
 bool NativeQueue::arm(std::size_t slot, FdWatch watch) {
   if ((watch.events & ~(POLLIN | POLLOUT)) || !watch.events) return false;
 #if defined(__APPLE__)
-  // Batch the changes with the next wait. Slots are stable until all events
-  // in that batch have been classified; no coroutine addresses escape.
-  auto add = [&](short filter) {
+  // Persistent EV_CLEAR filters avoid a kernel filter add/delete on every
+  // readiness cycle. Once armed for a slot, repeated arms submit no changes.
+  auto add = [&](short filter, std::uint64_t bit) {
+    const std::uint64_t key =
+        (static_cast<std::uint64_t>(watch.fd) << 1) | bit;
+    const auto it = storage_->armed.find(key);
+    if (it != storage_->armed.end() && it->second == slot) return;
     struct kevent ev {};
-    EV_SET(&ev, watch.fd, filter, EV_ADD | EV_ONESHOT, 0, 0,
+    EV_SET(&ev, watch.fd, filter, EV_ADD | EV_CLEAR, 0, 0,
            reinterpret_cast<void*>(slot));
     storage_->changes.push_back(ev);
+    storage_->armed[key] = slot;
   };
-  if (watch.events & POLLIN) add(EVFILT_READ);
-  if (watch.events & POLLOUT) add(EVFILT_WRITE);
+  if (watch.events & POLLIN) add(EVFILT_READ, 0);
+  if (watch.events & POLLOUT) add(EVFILT_WRITE, 1);
   return true;
 #elif defined(__linux__)
   if (slot > UINT32_MAX) return false;
@@ -80,16 +89,10 @@ bool NativeQueue::arm(std::size_t slot, FdWatch watch) {
 
 void NativeQueue::disarm(FdWatch watch, int ready_fd) {
 #if defined(__APPLE__)
-  // A fired one-shot is already gone. Drop sibling watches and timers'
-  // registrations before the coroutine can close or reuse any descriptor.
-  if (watch.fd == ready_fd && watch.events != (POLLIN | POLLOUT)) return;
-  auto drop = [&](short filter) {
-    struct kevent ev {};
-    EV_SET(&ev, watch.fd, filter, EV_DELETE, 0, 0, nullptr);
-    while (::kevent(fd_, &ev, 1, nullptr, 0, nullptr) < 0 && errno == EINTR) {}
-  };
-  if (watch.events & POLLIN) drop(EVFILT_READ);
-  if (watch.events & POLLOUT) drop(EVFILT_WRITE);
+  // Persistent filters stay installed; XNU removes knotes automatically when
+  // their descriptor is closed, and stale events are ignored by the loop.
+  (void)watch;
+  (void)ready_fd;
 #elif defined(__linux__)
   (void)ready_fd;
   while (::epoll_ctl(fd_, EPOLL_CTL_DEL, watch.fd, nullptr) < 0 && errno == EINTR) {}
@@ -106,10 +109,14 @@ bool NativeQueue::wait(int timeout_ms, std::size_t count) {
   auto& changes = storage_->changes;
   auto& results = storage_->results;
   if (changes.size() > std::numeric_limits<int>::max()) return false;
-  if (results.size() < count) results.resize(count);
+  // Persistent filters from recycled descriptors can still report events;
+  // size the result buffer for all armed knotes, not just active waiters.
+  const std::size_t max_events = std::max(count, storage_->armed.size());
+  if (max_events > std::numeric_limits<int>::max()) return false;
+  if (results.size() < max_events) results.resize(max_events);
   timespec timeout{timeout_ms / 1000, (timeout_ms % 1000) * 1000000L};
   const int n = ::kevent(fd_, changes.data(), static_cast<int>(changes.size()),
-                         results.data(), static_cast<int>(count),
+                         results.data(), static_cast<int>(max_events),
                          timeout_ms < 0 ? nullptr : &timeout);
   changes.clear();
   // On interruption the kernel may already have applied a subset of changes.
@@ -119,7 +126,9 @@ bool NativeQueue::wait(int timeout_ms, std::size_t count) {
     const auto& ev = results[i];
     if (ev.flags & EV_ERROR) return false;
     events_.push_back({reinterpret_cast<std::uintptr_t>(ev.udata),
-                       static_cast<int>(ev.ident)});
+                       static_cast<int>(ev.ident),
+                       static_cast<short>(ev.filter == EVFILT_READ ? POLLIN
+                                                                   : POLLOUT)});
   }
   return true;
 #elif defined(__linux__)
@@ -130,7 +139,8 @@ bool NativeQueue::wait(int timeout_ms, std::size_t count) {
   for (int i = 0; i < n; ++i) {
     const auto token = results[i].data.u64;
     events_.push_back({static_cast<std::size_t>(token >> 32),
-                       static_cast<int>(token & UINT32_MAX)});
+                       static_cast<int>(token & UINT32_MAX),
+                       static_cast<short>(results[i].events & (EPOLLIN | EPOLLOUT))});
   }
   return true;
 #else
