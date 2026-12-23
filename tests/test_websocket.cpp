@@ -448,6 +448,107 @@ TEST(WebSocket, NonSwitchingStatusesRemainOrdinary) {
   }
 }
 
+/** @brief Handles arbitrary key lengths without relying on stack storage. */
+TEST(WebSocket, ComputeAcceptLongKey) {
+  EXPECT_EQ(ronfire::websocket::ComputeAccept(std::string(200, 'k')),
+            "HXr7Nbki1tHdEVpq+a7G7IV4VJU=");
+}
+
+/** @brief Trims optional whitespace and joins repeated extension offers. */
+TEST(WebSocket, TrimsFieldsAndJoinsRepeatedHeaders) {
+  const auto result = ronfire::websocket::ValidateRequest(Parse(
+      "GET /chat HTTP/1.1\r\nHost: server.example.test\r\n"
+      "Upgrade: \tWebSocket \r\n"
+      "Connection:  keep-alive , Upgrade \r\n"
+      "Sec-WebSocket-Key: \t" +
+      std::string(kRfcKey) +
+      " \r\nSec-WebSocket-Version:  13 \r\n"
+      "Sec-WebSocket-Protocol: chat\r\n"
+      "Sec-WebSocket-Protocol: superchat\r\n"
+      "Sec-WebSocket-Extensions: permessage-deflate; x=1\r\n"
+      "Sec-WebSocket-Extensions: foo; bar=\"a,b\"\r\n\r\n"));
+  ASSERT_EQ(result.kind, RequestKind::WebSocketUpgrade);
+  ASSERT_TRUE(result.offer.has_value());
+  EXPECT_EQ(result.offer->key, kRfcKey);
+  EXPECT_EQ(result.offer->subprotocols,
+            (std::vector<std::string>{"chat", "superchat"}));
+  EXPECT_EQ(result.offer->extensions,
+            "permessage-deflate; x=1, foo; bar=\"a,b\"");
+  EXPECT_EQ(result.offer->extension_names,
+            (std::vector<std::string>{"permessage-deflate", "foo"}));
+}
+
+/** @brief Validates every repeated signaling field before classifying. */
+TEST(WebSocket, RejectsMalformedRepeatedSignalingFields) {
+  const auto bad_connection = ronfire::websocket::ValidateRequest(Parse(Request(
+      "GET", "HTTP/1.1",
+      "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+      "Connection: keep-alive, bad token\r\nSec-WebSocket-Key: " +
+          std::string(kRfcKey) + "\r\nSec-WebSocket-Version: 13\r\n")));
+  ExpectRequest(bad_connection, RequestKind::MalformedUpgrade,
+                RequestError::IncompleteUpgrade);
+
+  const auto bad_upgrade = ronfire::websocket::ValidateRequest(Parse(Request(
+      "GET", "HTTP/1.1",
+      "Upgrade: websocket\r\nUpgrade: bad token\r\n"
+      "Connection: Upgrade\r\nSec-WebSocket-Key: " +
+          std::string(kRfcKey) + "\r\nSec-WebSocket-Version: 13\r\n")));
+  ExpectRequest(bad_upgrade, RequestKind::MalformedUpgrade,
+                RequestError::IncompleteUpgrade);
+
+  const auto loose_only = ronfire::websocket::ValidateRequest(Parse(Request(
+      "GET", "HTTP/1.1", "Connection: upgrade;foo\r\n")));
+  EXPECT_EQ(loose_only.kind, RequestKind::OrdinaryHttp);
+  EXPECT_EQ(loose_only.error, RequestError::None);
+}
+
+/** @brief Rejects padding bytes anywhere except the canonical suffix. */
+TEST(WebSocket, RejectsMisplacedNoncePadding) {
+  const auto result = ronfire::websocket::ValidateRequest(Parse(Request(
+      "GET", "HTTP/1.1",
+      "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+      "Sec-WebSocket-Key: dGhlIHNhbX=SBub25jZQ==\r\n"
+      "Sec-WebSocket-Version: 13\r\n")));
+  ExpectRequest(result, RequestKind::MalformedUpgrade,
+                RequestError::InvalidWebSocketKey);
+}
+
+/** @brief Trims response fields and validates single selected tokens. */
+TEST(WebSocket, TrimsResponseFieldsAndValidatesSelection) {
+  const auto offer = Offer(
+      "Sec-WebSocket-Protocol: chat, superchat\r\n"
+      "Sec-WebSocket-Extensions: permessage-deflate, foo\r\n");
+  const std::vector<Header> headers = {
+      {"Upgrade", " \twebsocket "},
+      {"Connection", " keep-alive , Upgrade "},
+      {"Sec-WebSocket-Accept", std::string("  ") + kRfcAccept + " \t"},
+      {"Sec-WebSocket-Protocol", "  chat  "},
+      {"Sec-WebSocket-Extensions", "PerMessage-Deflate; x=1"},
+      {"Sec-WebSocket-Extensions", "foo"},
+  };
+  const auto accepted =
+      ronfire::websocket::ValidateResponse(offer, 101, headers);
+  ASSERT_EQ(accepted.kind, ResponseKind::Accepted);
+  ASSERT_TRUE(accepted.accepted.has_value());
+  EXPECT_EQ(accepted.accepted->accept, kRfcAccept);
+  EXPECT_EQ(accepted.accepted->subprotocol,
+            std::optional<std::string>("chat"));
+  EXPECT_EQ(accepted.accepted->extensions,
+            std::optional<std::string>("PerMessage-Deflate; x=1, foo"));
+
+  auto trailing_comma = ResponseHeaders();
+  trailing_comma.push_back({"Sec-WebSocket-Protocol", "chat,"});
+  ExpectResponse(
+      ronfire::websocket::ValidateResponse(offer, 101, trailing_comma),
+      ResponseKind::Malformed, ResponseError::InvalidSubprotocol);
+
+  auto inner_space = ResponseHeaders();
+  inner_space.push_back({"Sec-WebSocket-Protocol", "chat superchat"});
+  ExpectResponse(
+      ronfire::websocket::ValidateResponse(offer, 101, inner_space),
+      ResponseKind::Malformed, ResponseError::InvalidSubprotocol);
+}
+
 /** @brief Rejects malformed or unoffered fields on an upstream 101. */
 TEST(WebSocket, RejectsMalformedBackend101) {
   const auto offer = Offer(

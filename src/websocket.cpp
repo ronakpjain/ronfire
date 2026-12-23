@@ -5,7 +5,9 @@
 #include <openssl/evp.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstring>
 #include <string_view>
 
 namespace ronfire::websocket {
@@ -44,9 +46,9 @@ bool IsOws(char c) { return c == ' ' || c == '\t'; }
 
 /**
  * @param text Input field text.
- * @return A copy without surrounding SP or HTAB bytes.
+ * @return A view without surrounding SP or HTAB bytes.
  */
-std::string TrimOws(std::string_view text) {
+std::string_view TrimOwsView(std::string_view text) {
   std::size_t begin = 0;
   while (begin < text.size() && IsOws(text[begin])) {
     ++begin;
@@ -55,7 +57,7 @@ std::string TrimOws(std::string_view text) {
   while (end > begin && IsOws(text[end - 1])) {
     --end;
   }
-  return std::string(text.substr(begin, end - begin));
+  return text.substr(begin, end - begin);
 }
 
 /**
@@ -63,10 +65,23 @@ std::string TrimOws(std::string_view text) {
  * @return Whether @p c is an RFC 7230 @c tchar.
  */
 bool IsTokenChar(char c) {
-  static constexpr std::string_view kSpecials = "!#$%&'*+-.^_`|~";
-  const bool alnum = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
-                     (c >= 'a' && c <= 'z');
-  return alnum || kSpecials.find(c) != std::string_view::npos;
+  static constexpr std::array<bool, 256> kTokenChars = [] {
+    std::array<bool, 256> table{};
+    for (int i = '0'; i <= '9'; ++i) {
+      table[static_cast<unsigned char>(i)] = true;
+    }
+    for (int i = 'A'; i <= 'Z'; ++i) {
+      table[static_cast<unsigned char>(i)] = true;
+    }
+    for (int i = 'a'; i <= 'z'; ++i) {
+      table[static_cast<unsigned char>(i)] = true;
+    }
+    for (char special : "!#$%&'*+-.^_`|~") {
+      table[static_cast<unsigned char>(special)] = true;
+    }
+    return table;
+  }();
+  return kTokenChars[static_cast<unsigned char>(c)];
 }
 
 /**
@@ -86,52 +101,23 @@ bool IsHttpToken(std::string_view text) {
 }
 
 /**
- * @param headers Wire-order fields.
- * @param name ASCII-case-insensitive field name.
- * @return Trimmed values in wire order, including empty values.
- */
-std::vector<std::string> HeaderValues(
-    const std::vector<std::pair<std::string, std::string>>& headers,
-    std::string_view name) {
-  std::vector<std::string> values;
-  for (const auto& [field, value] : headers) {
-    if (EqIgnoreCase(field, name)) {
-      values.push_back(TrimOws(value));
-    }
-  }
-  return values;
-}
-
-/**
- * @param headers Wire-order fields.
- * @param name ASCII-case-insensitive field name.
- * @return Whether at least one field with that name is present.
- */
-bool HasHeader(const std::vector<std::pair<std::string, std::string>>& headers,
-               std::string_view name) {
-  return std::any_of(headers.begin(), headers.end(),
-                     [name](const std::pair<std::string, std::string>& field) {
-                       return EqIgnoreCase(field.first, name);
-                     });
-}
-
-/**
- * @brief Splits a comma-separated token list strictly.
- * @param value Field value.
- * @param[out] tokens Parsed tokens in order.
+ * @brief Splits a trimmed comma-separated token list without allocating.
+ * @param value Trimmed field value.
+ * @param callback Invoked with each trimmed element view.
  * @return Whether every list element is a nonempty HTTP token.
  */
-bool SplitTokenList(std::string_view value, std::vector<std::string>& tokens) {
+template <typename Callback>
+bool VisitTokenList(std::string_view value, Callback&& callback) {
   std::size_t at = 0;
   for (;;) {
     const std::size_t comma = value.find(',', at);
-    const std::string token = TrimOws(value.substr(
+    const std::string_view token = TrimOwsView(value.substr(
         at, comma == std::string_view::npos ? std::string_view::npos
                                            : comma - at));
     if (!IsHttpToken(token)) {
       return false;
     }
-    tokens.push_back(token);
+    callback(token);
     if (comma == std::string_view::npos) {
       return true;
     }
@@ -140,18 +126,44 @@ bool SplitTokenList(std::string_view value, std::vector<std::string>& tokens) {
 }
 
 /**
- * @brief Collects all values of one comma-separated token-list field.
- * @param headers Wire-order fields.
- * @param name ASCII-case-insensitive field name.
- * @param[out] tokens Parsed tokens across repeated fields.
- * @return Whether every present field contains only valid tokens.
+ * @brief Validates every Connection field and looks for the Upgrade token.
+ * @param values Trimmed Connection values in wire order.
+ * @return Whether all token lists are valid and include @c upgrade.
  */
-bool CollectTokens(
-    const std::vector<std::pair<std::string, std::string>>& headers,
-    std::string_view name, std::vector<std::string>& tokens) {
-  for (const auto& [field, value] : headers) {
-    if (EqIgnoreCase(field, name) &&
-        !SplitTokenList(TrimOws(value), tokens)) {
+bool ConnectionHasValidUpgrade(
+    const std::vector<std::string_view>& values) {
+  bool found = false;
+  for (std::string_view value : values) {
+    if (!VisitTokenList(value, [&found](std::string_view token) {
+          if (EqIgnoreCase(token, "upgrade")) {
+            found = true;
+          }
+        })) {
+      return false;
+    }
+  }
+  return found;
+}
+
+/**
+ * @brief Validates every Upgrade field and summarizes its tokens.
+ * @param values Trimmed Upgrade values in wire order.
+ * @param[out] count Total number of tokens across fields.
+ * @param[out] has_websocket Whether any token is @c websocket.
+ * @return Whether every field contains only valid tokens.
+ */
+bool SummarizeUpgradeTokens(const std::vector<std::string_view>& values,
+                            std::size_t& count, bool& has_websocket) {
+  count = 0;
+  has_websocket = false;
+  for (std::string_view value : values) {
+    if (!VisitTokenList(value, [&count, &has_websocket](
+                                   std::string_view token) {
+          ++count;
+          if (EqIgnoreCase(token, "websocket")) {
+            has_websocket = true;
+          }
+        })) {
       return false;
     }
   }
@@ -159,31 +171,146 @@ bool CollectTokens(
 }
 
 /**
- * @param headers Wire-order fields.
- * @param token Case-insensitive Connection token to find.
- * @return Whether any Connection field carries @p token.
+ * @param value Trimmed Connection field value.
+ * @return Whether any comma-separated token is @c upgrade, ignoring syntax.
  */
-bool ConnectionHas(const std::vector<std::pair<std::string, std::string>>& headers,
-                   std::string_view token) {
-  for (const auto& [field, value] : headers) {
-    if (!EqIgnoreCase(field, "connection")) {
-      continue;
+bool ConnectionValueHasUpgrade(std::string_view value) {
+  std::size_t at = 0;
+  for (;;) {
+    const std::size_t comma = value.find(',', at);
+    const std::string_view piece = TrimOwsView(value.substr(
+        at, comma == std::string_view::npos ? std::string_view::npos
+                                           : comma - at));
+    if (EqIgnoreCase(piece, "upgrade")) {
+      return true;
     }
-    std::size_t at = 0;
-    for (;;) {
-      const std::size_t comma = value.find(',', at);
-      const std::string piece = TrimOws(value.substr(
-          at, comma == std::string::npos ? std::string::npos : comma - at));
-      if (EqIgnoreCase(piece, token)) {
-        return true;
+    if (comma == std::string_view::npos) {
+      return false;
+    }
+    at = comma + 1;
+  }
+}
+
+/** @brief Relevant handshake fields classified in one header pass. */
+enum class HeaderField {
+  Other,
+  Connection,
+  Upgrade,
+  Accept,
+  Version,
+  Key,
+  Protocol,
+  Extensions,
+};
+
+/**
+ * @param name Field name.
+ * @return Handshake field category, matching names case-insensitively.
+ */
+HeaderField ClassifyHeaderField(std::string_view name) {
+  switch (name.size()) {
+    case 7:
+      if (EqIgnoreCase(name, "upgrade")) {
+        return HeaderField::Upgrade;
       }
-      if (comma == std::string::npos) {
+      break;
+    case 10:
+      if (EqIgnoreCase(name, "connection")) {
+        return HeaderField::Connection;
+      }
+      break;
+    case 17:
+      if (EqIgnoreCase(name, "sec-websocket-key")) {
+        return HeaderField::Key;
+      }
+      break;
+    case 20:
+      if (EqIgnoreCase(name, "sec-websocket-accept")) {
+        return HeaderField::Accept;
+      }
+      break;
+    case 21:
+      if (EqIgnoreCase(name, "sec-websocket-version")) {
+        return HeaderField::Version;
+      }
+      break;
+    case 22:
+      if (EqIgnoreCase(name, "sec-websocket-protocol")) {
+        return HeaderField::Protocol;
+      }
+      break;
+    case 24:
+      if (EqIgnoreCase(name, "sec-websocket-extensions")) {
+        return HeaderField::Extensions;
+      }
+      break;
+    default:
+      break;
+  }
+  return HeaderField::Other;
+}
+
+/**
+ * @brief Trimmed handshake fields collected in wire order.
+ */
+struct HeaderFields {
+  std::vector<std::string_view> connection;
+  std::vector<std::string_view> upgrade;
+  std::vector<std::string_view> accept;
+  std::vector<std::string_view> version;
+  std::vector<std::string_view> key;
+  std::vector<std::string_view> protocol;
+  std::vector<std::string_view> extensions;
+  bool has_upgrade_header = false;
+  bool connection_has_upgrade = false;
+  bool has_websocket_field = false;
+};
+
+/**
+ * @brief Collects handshake-relevant headers in a single wire-order pass.
+ * @param headers Wire-order fields.
+ * @param[out] fields Trimmed views and request classification flags.
+ */
+void CollectHeaderFields(
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    HeaderFields& fields) {
+  for (const auto& [name, raw_value] : headers) {
+    const std::string_view value = TrimOwsView(raw_value);
+    switch (ClassifyHeaderField(name)) {
+      case HeaderField::Connection:
+        fields.connection.push_back(value);
+        if (!fields.connection_has_upgrade &&
+            ConnectionValueHasUpgrade(value)) {
+          fields.connection_has_upgrade = true;
+        }
         break;
-      }
-      at = comma + 1;
+      case HeaderField::Upgrade:
+        fields.has_upgrade_header = true;
+        fields.upgrade.push_back(value);
+        break;
+      case HeaderField::Accept:
+        fields.accept.push_back(value);
+        break;
+      case HeaderField::Version:
+        fields.has_websocket_field = true;
+        fields.version.push_back(value);
+        break;
+      case HeaderField::Key:
+        fields.has_websocket_field = true;
+        fields.key.push_back(value);
+        break;
+      case HeaderField::Protocol:
+        fields.has_websocket_field = true;
+        fields.protocol.push_back(value);
+        break;
+      case HeaderField::Extensions:
+        fields.has_websocket_field = true;
+        fields.extensions.push_back(value);
+        break;
+      case HeaderField::Other:
+        break;
     }
   }
-  return false;
 }
 
 /**
@@ -210,79 +337,25 @@ int Base64Value(char c) {
 }
 
 /**
- * @brief Decodes canonical padded base64 without accepting whitespace.
- * @param text Encoded text.
- * @param[out] out Decoded bytes, appended only on success.
- * @return Whether the input is well-formed and canonically padded.
- */
-bool DecodeBase64(std::string_view text, std::string& out) {
-  if (text.empty() || text.size() % 4 != 0) {
-    return false;
-  }
-  std::size_t padding = 0;
-  if (text.back() == '=') {
-    ++padding;
-  }
-  if (text.size() >= 2 && text[text.size() - 2] == '=') {
-    ++padding;
-  }
-  for (std::size_t i = 0; i + padding < text.size(); ++i) {
-    if (text[i] == '=') {
-      return false;
-    }
-  }
-  std::string decoded;
-  decoded.reserve((text.size() / 4) * 3);
-  for (std::size_t i = 0; i < text.size(); i += 4) {
-    const bool third_padding = text[i + 2] == '=';
-    const bool fourth_padding = text[i + 3] == '=';
-    if (third_padding && !fourth_padding) {
-      return false;
-    }
-    int value[4] = {0, 0, 0, 0};
-    for (std::size_t j = 0; j < 4; ++j) {
-      const char c = text[i + j];
-      if (c == '=') {
-        if (i + 4 != text.size()) {
-          return false;
-        }
-        continue;
-      }
-      value[j] = Base64Value(c);
-      if (value[j] < 0) {
-        return false;
-      }
-    }
-    if (third_padding && (value[1] & 0x0f) != 0) {
-      return false;
-    }
-    if (fourth_padding && !third_padding && (value[2] & 0x03) != 0) {
-      return false;
-    }
-    decoded.push_back(static_cast<char>((value[0] << 2) | (value[1] >> 4)));
-    if (!third_padding) {
-      decoded.push_back(
-          static_cast<char>(((value[1] & 0x0f) << 4) | (value[2] >> 2)));
-    }
-    if (!fourth_padding) {
-      decoded.push_back(static_cast<char>(((value[2] & 0x03) << 6) | value[3]));
-    }
-  }
-  out += decoded;
-  return true;
-}
-
-/**
  * @brief Checks that a nonce is a canonical base64 encoding of 16 bytes.
  * @param text Sec-WebSocket-Key value.
  * @return Whether @p text is exactly 24 canonical base64 characters for 16 bytes.
  */
 bool IsCanonicalNonce(std::string_view text) {
-  if (text.size() != 24) {
+  if (text.size() != 24 || text[22] != '=' || text[23] != '=') {
     return false;
   }
-  std::string decoded;
-  return DecodeBase64(text, decoded) && decoded.size() == 16;
+  int last = 0;
+  for (std::size_t i = 0; i < 22; ++i) {
+    const int value = Base64Value(text[i]);
+    if (value < 0) {
+      return false;
+    }
+    last = value;
+  }
+  // The final data character carries only two bits; canonical padding zeroes
+  // the remaining four.
+  return (last & 0x0f) == 0;
 }
 
 /**
@@ -309,11 +382,11 @@ class ExtensionListParser {
       return false;
     }
     for (;;) {
-      std::string name;
+      std::string_view name;
       if (!ParseToken(name)) {
         return false;
       }
-      names.push_back(name);
+      names.emplace_back(name);
       for (;;) {
         SkipOws();
         if (AtEnd() || Peek() == ',') {
@@ -324,7 +397,7 @@ class ExtensionListParser {
         }
         ++position_;
         SkipOws();
-        std::string parameter;
+        std::string_view parameter;
         if (!ParseToken(parameter)) {
           return false;
         }
@@ -340,7 +413,7 @@ class ExtensionListParser {
               return false;
             }
           } else {
-            std::string value;
+            std::string_view value;
             if (!ParseToken(value)) {
               return false;
             }
@@ -379,7 +452,7 @@ class ExtensionListParser {
    * @param[out] out Token text.
    * @return Whether a nonempty token was present.
    */
-  bool ParseToken(std::string& out) {
+  bool ParseToken(std::string_view& out) {
     const std::size_t start = position_;
     while (!AtEnd() && IsTokenChar(Peek())) {
       ++position_;
@@ -387,7 +460,7 @@ class ExtensionListParser {
     if (position_ == start) {
       return false;
     }
-    out.assign(text_.substr(start, position_ - start));
+    out = text_.substr(start, position_ - start);
     return true;
   }
 
@@ -436,17 +509,53 @@ class ExtensionListParser {
   std::size_t position_ = 0; ///< Offset of the next unconsumed byte.
 };
 
+/**
+ * @brief Joins trimmed field values with comma separators.
+ * @param values Trimmed field values in wire order.
+ * @param[out] out Joined text.
+ */
+void JoinCommaSeparated(const std::vector<std::string_view>& values,
+                        std::string& out) {
+  std::size_t total = values.size() > 1 ? (values.size() - 1) * 2 : 0;
+  for (std::string_view value : values) {
+    total += value.size();
+  }
+  out.reserve(out.size() + total);
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    if (i != 0) {
+      out += ", ";
+    }
+    out += values[i];
+  }
+}
+
 }  // namespace
 
 std::string ComputeAccept(std::string_view key) {
   static constexpr std::string_view kGuid =
       "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-  std::string input(key);
-  input += kGuid;
+  static constexpr std::size_t kStackCapacity = 128;
+  std::array<char, kStackCapacity> combined;
+  std::string heap;
+  const char* data = nullptr;
+  std::size_t size = 0;
+  if (key.size() <= kStackCapacity - kGuid.size()) {
+    if (!key.empty()) {
+      std::memcpy(combined.data(), key.data(), key.size());
+    }
+    std::memcpy(combined.data() + key.size(), kGuid.data(), kGuid.size());
+    data = combined.data();
+    size = key.size() + kGuid.size();
+  } else {
+    heap.reserve(key.size() + kGuid.size());
+    heap.append(key);
+    heap += kGuid;
+    data = heap.data();
+    size = heap.size();
+  }
   unsigned char digest[EVP_MAX_MD_SIZE] = {};
   unsigned int length = 0;
-  if (EVP_Digest(input.data(), input.size(), digest, &length, EVP_sha1(),
-                 nullptr) != 1 ||
+  if (EVP_Digest(data, size, digest, &length, EVP_sha1(), nullptr) != 1 ||
       length != 20) {
     return std::string();
   }
@@ -461,15 +570,10 @@ std::string ComputeAccept(std::string_view key) {
 }
 
 RequestValidation ValidateRequest(const HttpRequest& request) {
-  const bool has_upgrade_header = HasHeader(request.headers, "upgrade");
-  const bool connection_upgrade =
-      ConnectionHas(request.headers, "upgrade");
-  const bool has_websocket_field =
-      HasHeader(request.headers, "sec-websocket-key") ||
-      HasHeader(request.headers, "sec-websocket-version") ||
-      HasHeader(request.headers, "sec-websocket-protocol") ||
-      HasHeader(request.headers, "sec-websocket-extensions");
-  if (!has_upgrade_header && !connection_upgrade && !has_websocket_field) {
+  HeaderFields fields;
+  CollectHeaderFields(request.headers, fields);
+  if (!fields.has_upgrade_header && !fields.connection_has_upgrade &&
+      !fields.has_websocket_field) {
     return RequestValidation{};
   }
 
@@ -486,7 +590,7 @@ RequestValidation ValidateRequest(const HttpRequest& request) {
     return result;
   };
 
-  if (!has_upgrade_header || !connection_upgrade) {
+  if (!fields.has_upgrade_header || !fields.connection_has_upgrade) {
     return malformed(RequestError::IncompleteUpgrade);
   }
   if (request.method != "GET") {
@@ -502,78 +606,66 @@ RequestValidation ValidateRequest(const HttpRequest& request) {
     return malformed(RequestError::RequestBodyPresent);
   }
 
-  std::vector<std::string> connection_tokens;
-  if (!CollectTokens(request.headers, "connection", connection_tokens) ||
-      std::none_of(connection_tokens.begin(), connection_tokens.end(),
-                   [](const std::string& token) {
-                     return EqIgnoreCase(token, "upgrade");
-                   })) {
+  if (!ConnectionHasValidUpgrade(fields.connection)) {
     return malformed(RequestError::IncompleteUpgrade);
   }
 
-  std::vector<std::string> upgrade_tokens;
-  if (!CollectTokens(request.headers, "upgrade", upgrade_tokens) ||
-      upgrade_tokens.empty()) {
+  std::size_t upgrade_count = 0;
+  bool has_websocket = false;
+  if (!SummarizeUpgradeTokens(fields.upgrade, upgrade_count, has_websocket) ||
+      upgrade_count == 0) {
     return malformed(RequestError::IncompleteUpgrade);
   }
-  const bool has_websocket =
-      std::any_of(upgrade_tokens.begin(), upgrade_tokens.end(),
-                  [](const std::string& token) {
-                    return EqIgnoreCase(token, "websocket");
-                  });
   if (!has_websocket) {
     return unsupported(RequestError::UnsupportedUpgradeProtocol);
   }
-  if (upgrade_tokens.size() != 1) {
+  if (upgrade_count != 1) {
     return malformed(RequestError::InvalidUpgrade);
   }
 
-  const auto versions = HeaderValues(request.headers, "sec-websocket-version");
-  if (versions.empty()) {
+  if (fields.version.empty()) {
     return malformed(RequestError::MissingWebSocketVersion);
   }
-  if (versions.size() != 1) {
+  if (fields.version.size() != 1) {
     return malformed(RequestError::DuplicateWebSocketVersion);
   }
-  const std::string& version = versions.front();
+  const std::string_view version = fields.version.front();
   if (version.empty() ||
-      version.find_first_not_of("0123456789") != std::string::npos) {
+      version.find_first_not_of("0123456789") != std::string_view::npos) {
     return malformed(RequestError::InvalidWebSocketVersion);
   }
   if (version != "13") {
     return unsupported(RequestError::UnsupportedWebSocketVersion);
   }
 
-  const auto keys = HeaderValues(request.headers, "sec-websocket-key");
-  if (keys.empty()) {
+  if (fields.key.empty()) {
     return malformed(RequestError::MissingWebSocketKey);
   }
-  if (keys.size() != 1) {
+  if (fields.key.size() != 1) {
     return malformed(RequestError::DuplicateWebSocketKey);
   }
-  if (!IsCanonicalNonce(keys.front())) {
+  if (!IsCanonicalNonce(fields.key.front())) {
     return malformed(RequestError::InvalidWebSocketKey);
   }
 
   UpgradeOffer offer;
-  offer.key = keys.front();
-  if (!CollectTokens(request.headers, "sec-websocket-protocol",
-                     offer.subprotocols)) {
-    return malformed(RequestError::InvalidSubprotocol);
+  offer.key.assign(fields.key.front());
+  offer.subprotocols.reserve(fields.protocol.size());
+  for (std::string_view value : fields.protocol) {
+    if (!VisitTokenList(value, [&offer](std::string_view token) {
+          offer.subprotocols.emplace_back(token);
+        })) {
+      return malformed(RequestError::InvalidSubprotocol);
+    }
   }
 
-  const auto extension_values =
-      HeaderValues(request.headers, "sec-websocket-extensions");
-  if (!extension_values.empty()) {
-    for (const std::string& value : extension_values) {
+  if (!fields.extensions.empty()) {
+    for (std::string_view value : fields.extensions) {
       if (value.empty()) {
         return malformed(RequestError::InvalidExtensions);
       }
-      if (!offer.extensions.empty()) {
-        offer.extensions += ", ";
-      }
-      offer.extensions += value;
     }
+    JoinCommaSeparated(fields.extensions, offer.extensions);
     if (!ExtensionListParser(offer.extensions).Parse(offer.extension_names)) {
       return malformed(RequestError::InvalidExtensions);
     }
@@ -610,75 +702,62 @@ ResponseValidation ValidateResponse(
     return malformed(ResponseError::BodyPresent);
   }
 
-  std::vector<std::string> connection_tokens;
-  if (!CollectTokens(headers, "connection", connection_tokens) ||
-      std::none_of(connection_tokens.begin(), connection_tokens.end(),
-                   [](const std::string& token) {
-                     return EqIgnoreCase(token, "upgrade");
-                   })) {
+  HeaderFields fields;
+  CollectHeaderFields(headers, fields);
+
+  if (!ConnectionHasValidUpgrade(fields.connection)) {
     return malformed(ResponseError::IncompleteUpgrade);
   }
 
-  std::vector<std::string> upgrade_tokens;
-  if (!CollectTokens(headers, "upgrade", upgrade_tokens) ||
-      upgrade_tokens.empty()) {
+  std::size_t upgrade_count = 0;
+  bool has_websocket = false;
+  if (!SummarizeUpgradeTokens(fields.upgrade, upgrade_count, has_websocket) ||
+      upgrade_count == 0) {
     return malformed(ResponseError::IncompleteUpgrade);
   }
-  const bool has_websocket =
-      std::any_of(upgrade_tokens.begin(), upgrade_tokens.end(),
-                  [](const std::string& token) {
-                    return EqIgnoreCase(token, "websocket");
-                  });
   if (!has_websocket) {
     return unsupported(ResponseError::UnsupportedUpgradeProtocol);
   }
-  if (upgrade_tokens.size() != 1) {
+  if (upgrade_count != 1) {
     return malformed(ResponseError::InvalidUpgrade);
   }
 
-  const auto accepts = HeaderValues(headers, "sec-websocket-accept");
-  if (accepts.empty()) {
+  if (fields.accept.empty()) {
     return malformed(ResponseError::MissingAccept);
   }
-  if (accepts.size() != 1) {
+  if (fields.accept.size() != 1) {
     return malformed(ResponseError::DuplicateAccept);
   }
   const std::string expected = ComputeAccept(offer.key);
-  if (expected.empty() || accepts.front() != expected) {
+  if (expected.empty() || fields.accept.front() != expected) {
     return malformed(ResponseError::InvalidAccept);
   }
 
   std::optional<std::string> subprotocol;
-  const auto protocols = HeaderValues(headers, "sec-websocket-protocol");
-  if (!protocols.empty()) {
-    if (protocols.size() != 1) {
+  if (!fields.protocol.empty()) {
+    if (fields.protocol.size() != 1) {
       return malformed(ResponseError::DuplicateSubprotocol);
     }
-    std::vector<std::string> selected;
-    if (!SplitTokenList(protocols.front(), selected) || selected.size() != 1) {
+    const std::string_view selected = fields.protocol.front();
+    if (!IsHttpToken(selected)) {
       return malformed(ResponseError::InvalidSubprotocol);
     }
     if (std::find(offer.subprotocols.begin(), offer.subprotocols.end(),
-                  selected.front()) == offer.subprotocols.end()) {
+                  selected) == offer.subprotocols.end()) {
       return unsupported(ResponseError::SubprotocolNotOffered);
     }
-    subprotocol = selected.front();
+    subprotocol = std::string(selected);
   }
 
   std::optional<std::string> extensions;
-  const auto extension_values =
-      HeaderValues(headers, "sec-websocket-extensions");
-  if (!extension_values.empty()) {
-    std::string selected_text;
-    for (const std::string& value : extension_values) {
+  if (!fields.extensions.empty()) {
+    for (std::string_view value : fields.extensions) {
       if (value.empty()) {
         return malformed(ResponseError::InvalidExtensions);
       }
-      if (!selected_text.empty()) {
-        selected_text += ", ";
-      }
-      selected_text += value;
     }
+    std::string selected_text;
+    JoinCommaSeparated(fields.extensions, selected_text);
     std::vector<std::string> selected_names;
     if (!ExtensionListParser(selected_text).Parse(selected_names)) {
       return malformed(ResponseError::InvalidExtensions);
