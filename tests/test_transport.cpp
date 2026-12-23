@@ -5,6 +5,8 @@
 
 #include <cstring>
 #include <memory>
+#include <utility>
+#include <vector>
 
 #include "test_util.h"
 
@@ -53,6 +55,69 @@ class DelayedProducer : public ronfire::HttpResponse::BodyProducer {
   bool cancelled_ = false; ///< Whether the writer cancelled the stream.
 };
 
+/** @brief Emits a scripted sequence of body chunks. */
+class ScriptedProducer : public ronfire::HttpResponse::BodyProducer {
+ public:
+  /** @brief One scripted chunk and whether it ends the stream. */
+  struct Piece {
+    std::string bytes;
+    bool end = false;
+  };
+
+  /** @param pieces Ordered chunks returned by successive pulls. */
+  explicit ScriptedProducer(std::vector<Piece> pieces)
+      : pieces_(std::move(pieces)) {}
+
+  /** @return The next scripted chunk, or a failure after cancellation. */
+  Task<ronfire::runtime::Expected<ronfire::HttpResponse::StreamChunk,
+                                  std::string>>
+  next() override {
+    using Result = ronfire::runtime::Expected<ronfire::HttpResponse::StreamChunk,
+                                             std::string>;
+    if (cancelled_) {
+      co_return Result::fail("cancelled");
+    }
+    if (index_ >= pieces_.size()) {
+      co_return Result::fail("exhausted");
+    }
+    const Piece& piece = pieces_[index_++];
+    ronfire::HttpResponse::StreamChunk chunk;
+    chunk.data.assign(piece.bytes.begin(), piece.bytes.end());
+    chunk.end = piece.end;
+    co_return Result::ok(std::move(chunk));
+  }
+
+  /** @brief Records cancellation. */
+  void cancel() override { cancelled_ = true; }
+
+ private:
+  std::vector<Piece> pieces_; ///< Remaining scripted chunks.
+  std::size_t index_ = 0;     ///< Next chunk index.
+  bool cancelled_ = false;    ///< Whether the writer cancelled the stream.
+};
+
+/** @brief Completion state shared with a spawned response sender. */
+struct SendOutcome {
+  bool done = false; ///< Whether the send attempt returned.
+  bool ok = false;   ///< Whether the send attempt succeeded.
+};
+
+/**
+ * @brief Sends one plain response and records its completion.
+ * @param fd Borrowed descriptor.
+ * @param response Response kept alive by the task.
+ * @param outcome Shared completion state.
+ * @return A task completing after the send attempt.
+ */
+Task<void> SendPlainAndRecord(int fd,
+                              std::shared_ptr<ronfire::HttpResponse> response,
+                              std::shared_ptr<SendOutcome> outcome) {
+  auto sent = co_await ronfire::send_response(fd, *response, nullptr);
+  outcome->ok = sent.has_value();
+  outcome->done = true;
+  co_return;
+}
+
 /**
  * @brief Reads from one socket end until the expected text appears or timeout.
  * @param fd Borrowed non-blocking descriptor.
@@ -66,6 +131,28 @@ Task<std::string> ReadUntil(int fd, const std::string& expected,
   const auto deadline = Clock::now() + timeout;
   while (seen.find(expected) == std::string::npos) {
     char buffer[512];
+    auto got = co_await read_once(fd, buffer, sizeof(buffer), deadline);
+    if (!got.has_value() || got.value() == 0) {
+      break;
+    }
+    seen.append(buffer, static_cast<std::size_t>(got.value()));
+  }
+  co_return seen;
+}
+
+/**
+ * @brief Reads until the expected byte count is collected or timeout.
+ * @param fd Borrowed non-blocking descriptor.
+ * @param expected Desired byte count.
+ * @param timeout Absolute wait budget.
+ * @return Accumulated bytes, possibly fewer than requested on failure.
+ */
+Task<std::string> ReadBytes(int fd, std::size_t expected,
+                            std::chrono::milliseconds timeout) {
+  std::string seen;
+  const auto deadline = Clock::now() + timeout;
+  char buffer[8192];
+  while (seen.size() < expected) {
     auto got = co_await read_once(fd, buffer, sizeof(buffer), deadline);
     if (!got.has_value() || got.value() == 0) {
       break;
@@ -270,5 +357,151 @@ TEST(Transport, StreamsContentLengthFirstByte) {
 TEST(Transport, StreamsCloseDelimitedFirstByte) {
   CheckStreamingFirstByte(
       ronfire::HttpResponse::StreamFraming::CloseDelimited, "\r\n", "y");
+}
+
+/** @brief Verifies chunked streaming preserves boundaries and merges terminator. */
+TEST(Transport, StreamsChunkedExactFraming) {
+  auto scenario = []() -> Task<bool> {
+    SocketPair pair;
+    ronfire::HttpResponse response;
+    response.status = "HTTP/1.1 200 OK\r\n";
+    response.headers = "Transfer-Encoding: chunked\r\n\r\n";
+    response.stream_framing = ronfire::HttpResponse::StreamFraming::Chunked;
+    response.stream = std::make_shared<ScriptedProducer>(
+        std::vector<ScriptedProducer::Piece>{
+            {"hello", false}, {"", false}, {"!", false}, {"world!", true}});
+    auto sent = co_await ronfire::send_response(pair.first(), response, nullptr);
+    if (!sent.has_value()) {
+      co_return false;
+    }
+    const std::string expected =
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n"
+        "5\r\nhello\r\n"
+        "1\r\n!\r\n"
+        "6\r\nworld!\r\n"
+        "0\r\n\r\n";
+    const std::string got = co_await ReadBytes(
+        pair.second(), expected.size(), std::chrono::milliseconds(200));
+    char extra = 0;
+    auto more = co_await read_once(pair.second(), &extra, 1,
+                                   Clock::now() + std::chrono::milliseconds(10));
+    co_return got == expected && !more.has_value();
+  };
+  EXPECT_TRUE(block_on(scenario()));
+}
+
+/** @brief Verifies an empty final chunk still emits the chunked terminator. */
+TEST(Transport, StreamsChunkedEmptyFinalChunk) {
+  auto scenario = []() -> Task<bool> {
+    SocketPair pair;
+    ronfire::HttpResponse response;
+    response.status = "HTTP/1.1 200 OK\r\n";
+    response.headers = "Transfer-Encoding: chunked\r\n\r\n";
+    response.stream_framing = ronfire::HttpResponse::StreamFraming::Chunked;
+    response.stream = std::make_shared<ScriptedProducer>(
+        std::vector<ScriptedProducer::Piece>{{"ok", false}, {"", true}});
+    auto sent = co_await ronfire::send_response(pair.first(), response, nullptr);
+    if (!sent.has_value()) {
+      co_return false;
+    }
+    const std::string expected =
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n"
+        "2\r\nok\r\n"
+        "0\r\n\r\n";
+    const std::string got = co_await ReadBytes(
+        pair.second(), expected.size(), std::chrono::milliseconds(200));
+    co_return got == expected;
+  };
+  EXPECT_TRUE(block_on(scenario()));
+}
+
+/** @brief Verifies content-length streaming concatenates chunks without framing. */
+TEST(Transport, StreamsContentLengthExactFraming) {
+  auto scenario = []() -> Task<bool> {
+    SocketPair pair;
+    ronfire::HttpResponse response;
+    response.status = "HTTP/1.1 200 OK\r\n";
+    response.headers = "Content-Length: 5\r\n\r\n";
+    response.stream_framing = ronfire::HttpResponse::StreamFraming::ContentLength;
+    response.stream_content_length = 5;
+    response.stream = std::make_shared<ScriptedProducer>(
+        std::vector<ScriptedProducer::Piece>{{"ab", false}, {"cde", true}});
+    auto sent = co_await ronfire::send_response(pair.first(), response, nullptr);
+    if (!sent.has_value()) {
+      co_return false;
+    }
+    const std::string expected =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 5\r\n\r\n"
+        "abcde";
+    const std::string got = co_await ReadBytes(
+        pair.second(), expected.size(), std::chrono::milliseconds(200));
+    co_return got == expected;
+  };
+  EXPECT_TRUE(block_on(scenario()));
+}
+
+/** @brief Verifies a large response waits for writability and writes exact bytes. */
+TEST(Transport, LargeResponseBackpressureExactWire) {
+  constexpr std::size_t kBodySize = 262144;
+  auto scenario = [&]() -> Task<bool> {
+    SocketPair pair;
+    int send_buffer = 4096;
+    ::setsockopt(pair.first(), SOL_SOCKET, SO_SNDBUF, &send_buffer,
+                 sizeof(send_buffer));
+    auto response = std::make_shared<ronfire::HttpResponse>();
+    response->status = "HTTP/1.1 200 OK\r\n";
+    response->headers = "Content-Length: 262144\r\n\r\n";
+    response->body.assign(kBodySize, 'z');
+    auto outcome = std::make_shared<SendOutcome>();
+    EventLoop::current()->spawn(
+        SendPlainAndRecord(pair.first(), response, outcome));
+    co_await sleep(std::chrono::milliseconds(20));
+    const std::string expected = response->status + response->headers +
+                                 std::string(kBodySize, 'z');
+    const std::string got = co_await ReadBytes(
+        pair.second(), expected.size(), std::chrono::milliseconds(2000));
+    const auto deadline = Clock::now() + std::chrono::milliseconds(1000);
+    while (!outcome->done && Clock::now() < deadline) {
+      co_await sleep(std::chrono::milliseconds(1));
+    }
+    co_return outcome->done && outcome->ok && got == expected;
+  };
+  EXPECT_TRUE(block_on(scenario()));
+}
+
+/** @brief Verifies backpressure and exact wire framing for a large chunked stream. */
+TEST(Transport, LargeChunkedStreamBackpressureExactWire) {
+  constexpr std::size_t kChunkSize = 262144;
+  auto scenario = [&]() -> Task<bool> {
+    SocketPair pair;
+    int send_buffer = 4096;
+    ::setsockopt(pair.first(), SOL_SOCKET, SO_SNDBUF, &send_buffer,
+                 sizeof(send_buffer));
+    auto response = std::make_shared<ronfire::HttpResponse>();
+    response->status = "HTTP/1.1 200 OK\r\n";
+    response->headers = "Transfer-Encoding: chunked\r\n\r\n";
+    response->stream_framing = ronfire::HttpResponse::StreamFraming::Chunked;
+    response->stream = std::make_shared<ScriptedProducer>(
+        std::vector<ScriptedProducer::Piece>{
+            {std::string(kChunkSize, 'q'), true}});
+    auto outcome = std::make_shared<SendOutcome>();
+    EventLoop::current()->spawn(
+        SendPlainAndRecord(pair.first(), response, outcome));
+    co_await sleep(std::chrono::milliseconds(20));
+    const std::string expected = response->status + response->headers +
+                                 "40000\r\n" + std::string(kChunkSize, 'q') +
+                                 "\r\n0\r\n\r\n";
+    const std::string got = co_await ReadBytes(
+        pair.second(), expected.size(), std::chrono::milliseconds(2000));
+    const auto deadline = Clock::now() + std::chrono::milliseconds(1000);
+    while (!outcome->done && Clock::now() < deadline) {
+      co_await sleep(std::chrono::milliseconds(1));
+    }
+    co_return outcome->done && outcome->ok && got == expected;
+  };
+  EXPECT_TRUE(block_on(scenario()));
 }
 

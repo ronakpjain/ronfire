@@ -187,37 +187,150 @@ runtime::Task<runtime::Expected<int>> accept_once(
 
 namespace {
 
+constexpr std::size_t kMaxWriteVectors = 4;
+
 /**
- * @brief Writes raw bytes over plain TCP/Unix or an established TLS session.
+ * @brief Writes segments with vectored I/O, retrying partial writes.
+ *
+ * Segment bytes must stay valid across suspension points. Backpressure waits
+ * for writable readiness without a deadline.
+ *
  * @param fd Borrowed non-blocking descriptor.
- * @param ssl Established session, or @c nullptr for plain transport.
- * @param bytes Bytes to write.
- * @return A task yielding true on success or an I/O error.
+ * @param segments Segment views to write in order.
+ * @param count Number of segments.
+ * @return A task yielding true once all bytes are written, or an I/O error.
  */
-runtime::Task<runtime::Expected<bool>> WriteBytes(
-    int fd, struct ssl_st* ssl, std::string_view bytes) {
-  if (ssl != nullptr) {
-    co_return co_await tls_write_all(ssl, fd, bytes.data(), bytes.size(),
-                                     std::nullopt);
+runtime::Task<runtime::Expected<bool>> WritePlainVectors(
+    int fd, const std::string_view* segments, std::size_t count) {
+  using Result = runtime::Expected<bool>;
+  std::size_t index = 0;
+  std::size_t offset = 0;
+  for (;;) {
+    while (index < count && offset == segments[index].size()) {
+      ++index;
+      offset = 0;
+    }
+    if (index == count) {
+      co_return Result::ok(true);
+    }
+    struct iovec parts[kMaxWriteVectors];
+    std::size_t part_count = 0;
+    for (std::size_t k = index;
+         k < count && part_count < kMaxWriteVectors; ++k) {
+      const std::size_t begin = (k == index) ? offset : 0;
+      const std::size_t length = segments[k].size() - begin;
+      if (length == 0) {
+        continue;
+      }
+      parts[part_count].iov_base =
+          const_cast<char*>(segments[k].data() + begin);
+      parts[part_count].iov_len = length;
+      ++part_count;
+    }
+    const ssize_t sent =
+        ::writev(fd, parts, static_cast<int>(part_count));
+    if (sent > 0) {
+      std::size_t left = static_cast<std::size_t>(sent);
+      while (left > 0 && index < count) {
+        const std::size_t remaining = segments[index].size() - offset;
+        if (remaining == 0) {
+          ++index;
+          offset = 0;
+        } else if (left < remaining) {
+          offset += left;
+          left = 0;
+        } else {
+          left -= remaining;
+          ++index;
+          offset = 0;
+        }
+      }
+      continue;
+    }
+    if (sent == 0) {
+      co_return Result::fail(runtime::IoError{EIO, false});
+    }
+    const int error = errno;
+    if (error == EINTR) {
+      continue;
+    }
+    if (error == EAGAIN || error == EWOULDBLOCK) {
+      const bool timed_out =
+          co_await runtime::ReadyAwaitable{fd, POLLOUT, std::nullopt};
+      if (timed_out) {
+        co_return Result::fail(runtime::IoError{0, true});
+      }
+      continue;
+    }
+    co_return Result::fail(runtime::IoError{error, false});
   }
-  co_return co_await runtime::write_all(fd, bytes.data(), bytes.size(),
-                                        std::nullopt);
 }
 
 /**
- * @param value Nonzero chunk size.
- * @return Lowercase hexadecimal without leading zeroes.
+ * @brief Writes segments over plain TCP/Unix or an established TLS session.
+ *
+ * Plain transports use a single vectored write per attempt. TLS concatenates
+ * non-empty segments because OpenSSL has no scatter/gather write, while a
+ * single live segment is passed through without copying.
+ *
+ * @param fd Borrowed non-blocking descriptor.
+ * @param ssl Established session, or @c nullptr for plain transport.
+ * @param segments Segment views to write in order.
+ * @param count Number of segments.
+ * @return A task yielding true on success or an I/O error.
  */
-std::string ChunkSizeLine(std::size_t value) {
-  constexpr char kHex[] = "0123456789abcdef";
-  std::string digits;
-  while (value > 0) {
-    digits.push_back(kHex[value & 0xf]);
-    value >>= 4;
+runtime::Task<runtime::Expected<bool>> WriteVectors(
+    int fd, struct ssl_st* ssl, const std::string_view* segments,
+    std::size_t count) {
+  if (ssl == nullptr) {
+    co_return co_await WritePlainVectors(fd, segments, count);
   }
-  std::reverse(digits.begin(), digits.end());
-  digits += "\r\n";
-  return digits;
+  std::size_t total = 0;
+  const std::string_view* single = nullptr;
+  std::size_t live = 0;
+  for (std::size_t i = 0; i < count; ++i) {
+    if (segments[i].empty()) {
+      continue;
+    }
+    total += segments[i].size();
+    single = &segments[i];
+    ++live;
+  }
+  if (live == 0) {
+    co_return runtime::Expected<bool>::ok(true);
+  }
+  if (live == 1) {
+    co_return co_await tls_write_all(ssl, fd, single->data(), single->size(),
+                                     std::nullopt);
+  }
+  std::string wire;
+  wire.reserve(total);
+  for (std::size_t i = 0; i < count; ++i) {
+    if (!segments[i].empty()) {
+      wire.append(segments[i].data(), segments[i].size());
+    }
+  }
+  co_return co_await tls_write_all(ssl, fd, wire.data(), wire.size(),
+                                   std::nullopt);
+}
+
+/**
+ * @brief Formats a chunk size line into caller-owned storage.
+ * @param value Nonzero chunk size.
+ * @param[out] buffer Storage for up to 16 hex digits plus CRLF.
+ * @return Lowercase hexadecimal size followed by CRLF.
+ */
+std::string_view ChunkSizeLine(std::size_t value, char (&buffer)[18]) {
+  constexpr char kHex[] = "0123456789abcdef";
+  std::size_t digit_count = 0;
+  do {
+    buffer[digit_count++] = kHex[value & 0xf];
+    value >>= 4;
+  } while (value > 0);
+  std::reverse(buffer, buffer + digit_count);
+  buffer[digit_count++] = '\r';
+  buffer[digit_count++] = '\n';
+  return std::string_view(buffer, digit_count);
 }
 
 /**
@@ -251,14 +364,15 @@ runtime::Task<runtime::Expected<bool>> SendStream(
     co_return Result::fail(runtime::IoError{EINVAL, false});
   }
 
-  const std::string head = response.status + response.headers;
-  auto sent = co_await WriteBytes(fd, ssl, head);
+  const std::string_view head[2] = {response.status, response.headers};
+  auto sent = co_await WriteVectors(fd, ssl, head, 2);
   if (!sent.has_value()) {
     response.stream->cancel();
     report("Failed to write streaming response headers");
     co_return Result::fail(sent.error());
   }
 
+  bool sent_chunked_terminator = false;
   std::uint64_t body_bytes = 0;
   for (;;) {
     auto chunk = co_await response.stream->next();
@@ -277,21 +391,33 @@ runtime::Task<runtime::Expected<bool>> SendStream(
     }
 
     if (!piece.data.empty()) {
-      std::string encoded;
-      std::string_view bytes(
+      const std::string_view bytes(
           reinterpret_cast<const char*>(piece.data.data()), piece.data.size());
       if (response.stream_framing ==
           HttpResponse::StreamFraming::Chunked) {
-        encoded = ChunkSizeLine(piece.data.size());
-        encoded.append(bytes.data(), bytes.size());
-        encoded += "\r\n";
-        bytes = encoded;
-      }
-      auto wrote = co_await WriteBytes(fd, ssl, bytes);
-      if (!wrote.has_value()) {
-        response.stream->cancel();
-        report("Failed to write streaming response body");
-        co_return Result::fail(wrote.error());
+        char size_line[18];
+        const std::string_view size =
+            ChunkSizeLine(piece.data.size(), size_line);
+        const bool final_chunk = piece.end;
+        const std::string_view tail =
+            final_chunk ? std::string_view("\r\n0\r\n\r\n", 7)
+                        : std::string_view("\r\n", 2);
+        const std::string_view segments[3] = {size, bytes, tail};
+        auto result = co_await WriteVectors(fd, ssl, segments, 3);
+        if (!result.has_value()) {
+          response.stream->cancel();
+          report("Failed to write streaming response body");
+          co_return Result::fail(result.error());
+        }
+        sent_chunked_terminator = final_chunk;
+      } else {
+        const std::string_view segments[1] = {bytes};
+        auto result = co_await WriteVectors(fd, ssl, segments, 1);
+        if (!result.has_value()) {
+          response.stream->cancel();
+          report("Failed to write streaming response body");
+          co_return Result::fail(result.error());
+        }
       }
       body_bytes += piece.data.size();
     }
@@ -305,8 +431,10 @@ runtime::Task<runtime::Expected<bool>> SendStream(
     report("Streaming response ended before Content-Length");
     co_return Result::fail(runtime::IoError{EIO, false});
   }
-  if (response.stream_framing == HttpResponse::StreamFraming::Chunked) {
-    auto wrote = co_await WriteBytes(fd, ssl, "0\r\n\r\n");
+  if (response.stream_framing == HttpResponse::StreamFraming::Chunked &&
+      !sent_chunked_terminator) {
+    const std::string_view segments[1] = {"0\r\n\r\n"};
+    auto wrote = co_await WriteVectors(fd, ssl, segments, 1);
     if (!wrote.has_value()) {
       report("Failed to finish chunked streaming response");
       co_return Result::fail(wrote.error());
@@ -334,71 +462,23 @@ runtime::Task<runtime::Expected<bool>> SendResponse(
       std::fprintf(stderr, "%s\n", message.c_str());
     }
   };
-  if (ssl != nullptr) {
-    std::string wire;
-    wire.reserve(response.status.size() + response.headers.size() +
-                 response.body.size());
-    wire += response.status;
-    wire += response.headers;
-    wire.append(response.body.begin(), response.body.end());
-    auto sent =
-        co_await tls_write_all(ssl, fd, wire.data(), wire.size(), std::nullopt);
-    if (!sent.has_value()) {
-      const int error = sent.error().err;
+  const char* body_data =
+      response.body.empty()
+          ? ""
+          : reinterpret_cast<const char*>(response.body.data());
+  const std::string_view body(body_data, response.body.size());
+  const std::string_view segments[3] = {response.status, response.headers,
+                                        body};
+  auto sent = co_await WriteVectors(fd, ssl, segments, 3);
+  if (!sent.has_value()) {
+    const int error = sent.error().err;
+    if (ssl != nullptr) {
       report(std::string("Failed to write TLS response: ") +
              (error != 0 ? std::strerror(error) : "connection closed"));
-      co_return Result::fail(sent.error());
+    } else if (!sent.error().timed_out) {
+      report(std::string("Failed to write response: ") + std::strerror(error));
     }
-    co_return Result::ok(true);
-  }
-  // One writev per attempt sends status, headers, and body together.
-  std::size_t done[3] = {0, 0, 0};
-  const std::size_t totals[3] = {response.status.size(),
-                                 response.headers.size(),
-                                 response.body.size()};
-  const void* bases[3] = {response.status.data(), response.headers.data(),
-                          response.body.data()};
-  while (done[0] < totals[0] || done[1] < totals[1] || done[2] < totals[2]) {
-    struct iovec parts[3];
-    int which[3];
-    int count = 0;
-    for (int k = 0; k < 3; ++k) {
-      if (done[k] < totals[k]) {
-        parts[count].iov_base = const_cast<char*>(
-            static_cast<const char*>(bases[k]) + done[k]);
-        parts[count].iov_len = totals[k] - done[k];
-        which[count] = k;
-        ++count;
-      }
-    }
-    const ssize_t sent = ::writev(fd, parts, count);
-    if (sent > 0) {
-      std::size_t left = static_cast<std::size_t>(sent);
-      for (int i = 0; i < count; ++i) {
-        const std::size_t chunk = parts[i].iov_len;
-        if (left < chunk) {
-          done[which[i]] += left;
-          break;
-        }
-        done[which[i]] += chunk;
-        left -= chunk;
-      }
-      continue;
-    }
-    const int error = errno;
-    if (error == EINTR) {
-      continue;
-    }
-    if (error == EAGAIN || error == EWOULDBLOCK) {
-      const bool timed_out =
-          co_await runtime::ReadyAwaitable{fd, POLLOUT, std::nullopt};
-      if (timed_out) {
-        co_return Result::fail(runtime::IoError{0, true});
-      }
-      continue;
-    }
-    report(std::string("Failed to write response: ") + std::strerror(error));
-    co_return Result::fail(runtime::IoError{error, false});
+    co_return Result::fail(sent.error());
   }
   co_return Result::ok(true);
 }
