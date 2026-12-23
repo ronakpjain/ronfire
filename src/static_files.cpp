@@ -192,7 +192,7 @@ struct LocalCache {
 };
 
 /// Maximum hot responses kept per serving thread.
-constexpr std::size_t kLocalMaxEntries = 64;
+constexpr std::size_t kLocalMaxEntries = 256;
 
 /** @return Cache belonging to the calling serving thread. */
 LocalCache& LocalResponseCache() {
