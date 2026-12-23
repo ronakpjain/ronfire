@@ -54,14 +54,15 @@ std::unique_ptr<NativeQueue> NativeQueue::create() {
 
 bool NativeQueue::arm(std::size_t slot, FdWatch watch) {
   if ((watch.events & ~(POLLIN | POLLOUT)) || !watch.events) return false;
+  std::lock_guard<std::mutex> guard(mutex_);
 #if defined(__APPLE__)
   // Persistent EV_CLEAR filters avoid a kernel filter add/delete on every
   // readiness cycle. Once armed for a slot, repeated arms submit no changes.
   auto add = [&](short filter, std::uint64_t bit) {
     const std::uint64_t key =
         (static_cast<std::uint64_t>(watch.fd) << 1) | bit;
-    const auto it = storage_->armed.find(key);
-    if (it != storage_->armed.end() && it->second == slot) return;
+    // Always submit EV_ADD: XNU drops a knote when its descriptor closes, so
+    // cached arm state cannot be trusted after a descriptor is recycled.
     struct kevent ev {};
     EV_SET(&ev, watch.fd, filter, EV_ADD | EV_CLEAR, 0, 0,
            reinterpret_cast<void*>(slot));
@@ -88,6 +89,7 @@ bool NativeQueue::arm(std::size_t slot, FdWatch watch) {
 }
 
 void NativeQueue::disarm(FdWatch watch, int ready_fd) {
+  std::lock_guard<std::mutex> guard(mutex_);
 #if defined(__APPLE__)
   // Persistent filters stay installed; XNU removes knotes automatically when
   // their descriptor is closed, and stale events are ignored by the loop.
@@ -106,24 +108,30 @@ bool NativeQueue::wait(int timeout_ms, std::size_t count) {
   events_.clear();
   if (count > std::numeric_limits<int>::max()) return false;
 #if defined(__APPLE__)
-  auto& changes = storage_->changes;
-  auto& results = storage_->results;
-  if (changes.size() > std::numeric_limits<int>::max()) return false;
-  // Persistent filters from recycled descriptors can still report events;
-  // size the result buffer for all armed knotes, not just active waiters.
-  const std::size_t max_events = std::max(count, storage_->armed.size());
-  if (max_events > std::numeric_limits<int>::max()) return false;
-  if (results.size() < max_events) results.resize(max_events);
+  std::vector<struct kevent> changes;
+  std::size_t max_events = 0;
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    auto& pending = storage_->changes;
+    if (pending.size() > std::numeric_limits<int>::max()) return false;
+    changes.swap(pending);
+    // Persistent filters from recycled descriptors can still report events;
+    // size the result buffer for all armed knotes, not just active waiters.
+    max_events = std::max(count, storage_->armed.size());
+    if (max_events > std::numeric_limits<int>::max()) return false;
+    if (storage_->results.size() < max_events) {
+      storage_->results.resize(max_events);
+    }
+  }
   timespec timeout{timeout_ms / 1000, (timeout_ms % 1000) * 1000000L};
   const int n = ::kevent(fd_, changes.data(), static_cast<int>(changes.size()),
-                         results.data(), static_cast<int>(max_events),
+                         storage_->results.data(), static_cast<int>(max_events),
                          timeout_ms < 0 ? nullptr : &timeout);
-  changes.clear();
   // On interruption the kernel may already have applied a subset of changes.
   // Rebuild from the authoritative active set via poll rather than guess.
   if (n < 0) return false;
   for (int i = 0; i < n; ++i) {
-    const auto& ev = results[i];
+    const auto& ev = storage_->results[i];
     if (ev.flags & EV_ERROR) return false;
     events_.push_back({reinterpret_cast<std::uintptr_t>(ev.udata),
                        static_cast<int>(ev.ident),
@@ -132,15 +140,19 @@ bool NativeQueue::wait(int timeout_ms, std::size_t count) {
   }
   return true;
 #elif defined(__linux__)
-  auto& results = storage_->results;
-  if (results.size() < count) results.resize(count);
-  const int n = ::epoll_wait(fd_, results.data(), static_cast<int>(count), timeout_ms);
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (storage_->results.size() < count) storage_->results.resize(count);
+  }
+  const int n = ::epoll_wait(fd_, storage_->results.data(),
+                             static_cast<int>(count), timeout_ms);
   if (n < 0) return errno == EINTR;
   for (int i = 0; i < n; ++i) {
-    const auto token = results[i].data.u64;
+    const auto token = storage_->results[i].data.u64;
     events_.push_back({static_cast<std::size_t>(token >> 32),
                        static_cast<int>(token & UINT32_MAX),
-                       static_cast<short>(results[i].events & (EPOLLIN | EPOLLOUT))});
+                       static_cast<short>(storage_->results[i].events &
+                                          (EPOLLIN | EPOLLOUT))});
   }
   return true;
 #else
