@@ -6,7 +6,11 @@
 
 #include <array>
 #include <future>
+#include <mutex>
+#include <set>
 #include <thread>
+
+#include "runtime/pool.h"
 
 using namespace testutil;
 
@@ -212,6 +216,21 @@ Task<void> SleepAndCount(std::atomic<int>& done, int total,
   if (++done == total) result.set_value(done.load());
 }
 
+/** @brief Records the executing thread after a readiness wait. */
+Task<void> RecordWorker(int fd, std::mutex& mutex,
+                        std::set<std::thread::id>& threads,
+                        std::atomic<int>& done, int total,
+                        std::promise<int>& result) {
+  char byte = 0;
+  auto got = co_await read_once(fd, &byte, 1, Clock::now() + std::chrono::seconds(5));
+  EXPECT_TRUE(got.has_value());
+  {
+    std::lock_guard<std::mutex> guard(mutex);
+    threads.insert(std::this_thread::get_id());
+  }
+  if (++done == total) result.set_value(done.load());
+}
+
 /** @brief Checks that a task scheduled from another thread runs on the loop thread. */
 TEST(Runtime, ScheduleFromAnotherThread) {
   EventLoop loop;
@@ -246,5 +265,57 @@ TEST(Runtime, ScheduleManyFromAnotherThread) {
   EXPECT_EQ(future.get(), kCount);
   loop.request_stop();
   worker.join();
+}
+
+/** @brief Checks that a pool distributes connections across worker threads. */
+TEST(Runtime, EventLoopPoolDistributesWork) {
+  constexpr int kWorkers = 4;
+  constexpr int kCount = 16;
+  EventLoopPool pool(kWorkers);
+  EXPECT_EQ(pool.size(), kWorkers);
+  std::mutex mutex;
+  std::set<std::thread::id> threads;
+  std::atomic<int> done{0};
+  std::promise<int> result;
+  auto future = result.get_future();
+  std::vector<std::unique_ptr<SocketPair>> pairs;
+  pairs.reserve(kCount);
+  for (int i = 0; i < kCount; ++i) {
+    pairs.push_back(std::make_unique<SocketPair>());
+    pool.spawn(RecordWorker(pairs.back()->first(), mutex, threads, done, kCount,
+                            result));
+  }
+  for (auto& pair : pairs) {
+    ASSERT_EQ(::write(pair->second(), "x", 1), 1);
+  }
+  ASSERT_EQ(future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  EXPECT_EQ(future.get(), kCount);
+  EXPECT_GT(threads.size(), 1u);
+  EXPECT_EQ(threads.count(std::this_thread::get_id()), 0u);
+  EXPECT_LE(threads.size(), static_cast<std::size_t>(kWorkers));
+  pool.shutdown();
+  EXPECT_NO_THROW(pool.shutdown());
+}
+
+/** @brief Checks that concurrent producers can spawn tasks on a pool. */
+TEST(Runtime, EventLoopPoolConcurrentProducers) {
+  EventLoopPool pool(3);
+  constexpr int kProducers = 3;
+  constexpr int kEach = 20;
+  std::atomic<int> done{0};
+  std::promise<int> result;
+  auto future = result.get_future();
+  std::vector<std::thread> producers;
+  producers.reserve(kProducers);
+  for (int i = 0; i < kProducers; ++i) {
+    producers.emplace_back([&] {
+      for (int j = 0; j < kEach; ++j) {
+        pool.spawn(SleepAndCount(done, kProducers * kEach, result));
+      }
+    });
+  }
+  for (auto& producer : producers) producer.join();
+  ASSERT_EQ(future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  EXPECT_EQ(future.get(), kProducers * kEach);
 }
 

@@ -24,6 +24,7 @@ add_library(ronfire_runtime STATIC
   src/runtime/loop.cpp
   src/runtime/native_queue.cpp
   src/runtime/io.cpp
+  src/runtime/pool.cpp
 )
 target_include_directories(ronfire_runtime PUBLIC src)
 target_link_libraries(ronfire_runtime PUBLIC Threads::Threads)
