@@ -22,12 +22,13 @@ namespace {
 /** @brief Loop used by awaitables on this thread, if one is installed. */
 thread_local EventLoop* g_current = nullptr;
 
-// Poll avoids registration syscalls for small, busy sets. Hysteresis keeps
-// connections near the crossover from repeatedly rebuilding the native queue.
+// On macOS poll() registers its descriptors through kqueue on every call, so
+// even modest wait sets are cheaper on the persistent native queue. Hysteresis
+// keeps sets near the crossover from repeatedly rebuilding the queue.
 /// Threshold to enable the native queue.
-constexpr std::size_t kNativeStart = 64;
+constexpr std::size_t kNativeStart = 8;
 /// Lower threshold for returning to poll.
-constexpr std::size_t kNativeStop = 32;
+constexpr std::size_t kNativeStop = 4;
 
 /// @param deadline Next timer expiration.
 /// @param now Current monotonic time.
@@ -118,9 +119,9 @@ void EventLoop::run() {
     ~CurrentGuard() { g_current = prior; }
   } guard{previous};
   wake_enabled_ = wake_read_ >= 0 && wake_write_ >= 0;
+  drain_wake();
   while (!stopping_.load(std::memory_order_acquire)) {
     sweep_finished();
-    drain_wake();
     if (stopping_.load(std::memory_order_acquire)) break;
     const auto timeout = [this] {
       return timers_.empty() ? -1 :
