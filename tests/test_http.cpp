@@ -4,6 +4,26 @@
 
 using namespace testutil;
 
+TEST(Http, ReusedRequestClearsCredentialsBodyAndFraming) {
+  SocketPair pair;
+  auto scenario = [&]() -> Task<bool> {
+    ronfire::BufferedReader reader(pair.first());
+    reader.append("GET /one HTTP/1.1\r\nHost: first\r\nAuthorization: secret\r\n"
+                  "Content-Length: 0\r\n\r\nGET /two HTTP/1.1\r\nHost: second\r\n\r\n");
+    ronfire::HttpRequest req;
+    const auto policy = ronfire::RequestBodyPolicy::Allow;
+    auto first = co_await reader.read_next_into(req, std::nullopt, policy);
+    if (!first.has_value() || !first.value() || !req.framing.present ||
+        !req.header("authorization")) co_return false;
+    req.body.push_back(42);
+    auto next = co_await reader.read_next_into(req, std::nullopt, policy);
+    co_return next.has_value() && next.value() && req.path == "/two" &&
+        req.authority == "second" && !req.header("authorization") &&
+        !req.framing.present && req.body.empty();
+  };
+  EXPECT_TRUE(block_on(scenario()));
+}
+
 /** @brief Checks query stripping, header lookup, and rejection of invalid requests. */
 TEST(Http, StrictParsing) {
   const auto ok =

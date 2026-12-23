@@ -3,6 +3,7 @@
 #include "http.h"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <string_view>
 #include <utility>
@@ -57,6 +58,16 @@ bool IsValidUtf8(std::string_view s) {
   const auto* bytes = reinterpret_cast<const std::uint8_t*>(s.data());
   std::size_t i = 0;
   while (i < s.size()) {
+    // Validate runs of ASCII eight bytes at a time, without an alignment
+    // requirement or reading beyond the header block.
+    if (s.size() - i >= sizeof(std::uint64_t)) {
+      std::uint64_t word;
+      std::memcpy(&word, bytes + i, sizeof(word));
+      if ((word & 0x8080808080808080ULL) == 0) {
+        i += sizeof(word);
+        continue;
+      }
+    }
     const std::uint8_t lead = bytes[i];
     if (lead < 0x80) {
       ++i;
@@ -492,9 +503,9 @@ RequestReadError RequestReadError::timed_out() {
 
 namespace http_internal {
 
-runtime::Expected<HttpRequest, RequestReadError> ParseRequestBlock(
-    std::string_view bytes, RequestBodyPolicy policy) {
-  using Result = runtime::Expected<HttpRequest, RequestReadError>;
+runtime::Expected<bool, RequestReadError> ParseRequestBlock(
+    std::string_view bytes, RequestBodyPolicy policy, HttpRequest& request) {
+  using Result = runtime::Expected<bool, RequestReadError>;
   if (!IsValidUtf8(bytes)) {
     return Result::fail(
         RequestReadError::malformed("request is not UTF-8 headers"));
@@ -522,7 +533,6 @@ runtime::Expected<HttpRequest, RequestReadError> ParseRequestBlock(
     return Result::fail(
         RequestReadError::malformed("malformed request line"));
   }
-  HttpRequest request;
   request.method.assign(method.data(), method.size());
   request.target.assign(target.data(), target.size());
   request.version.assign(version.data(), version.size());
@@ -567,16 +577,7 @@ runtime::Expected<HttpRequest, RequestReadError> ParseRequestBlock(
 
   if (first_eol != std::string_view::npos) {
     const std::size_t header_start = first_eol + 2;
-    std::size_t header_lines = 0;
-    for (std::size_t at = header_start;;) {
-      ++header_lines;
-      const std::size_t eol = header_block.find("\r\n", at);
-      if (eol == std::string_view::npos) {
-        break;
-      }
-      at = eol + 2;
-    }
-    request.headers.reserve(header_lines);
+    request.headers.reserve(8);
     for (std::size_t at = header_start;;) {
       const std::size_t eol = header_block.find("\r\n", at);
       const std::size_t end =
@@ -601,8 +602,7 @@ runtime::Expected<HttpRequest, RequestReadError> ParseRequestBlock(
         return Result::fail(
             RequestReadError::malformed("invalid header"));
       }
-      request.headers.emplace_back(std::string(name.data(), name.size()),
-                                   std::string(value.data(), value.size()));
+      request.headers.emplace_back(name, value);
       if (EqIgnoreCase(name, "host")) {
         ++host_fields;
         if (host_fields == 1) {
@@ -656,7 +656,7 @@ runtime::Expected<HttpRequest, RequestReadError> ParseRequestBlock(
       framing_error.has_value()) {
     return Result::fail(RequestReadError::malformed(*framing_error));
   }
-  return Result::ok(std::move(request));
+  return Result::ok(true);
 }
 
 }  // namespace http_internal
@@ -668,7 +668,11 @@ runtime::Expected<HttpRequest, RequestReadError> parse_http_request(
 
 runtime::Expected<HttpRequest, RequestReadError> parse_http_request(
     const std::string& bytes, RequestBodyPolicy policy) {
-  return http_internal::ParseRequestBlock(bytes, policy);
+  using Result = runtime::Expected<HttpRequest, RequestReadError>;
+  HttpRequest request;
+  auto parsed = http_internal::ParseRequestBlock(bytes, policy, request);
+  if (!parsed.has_value()) return Result::fail(parsed.error());
+  return Result::ok(std::move(request));
 }
 
 runtime::Expected<ByteRangeSpec, RangeParseError> parse_range_header(

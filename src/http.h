@@ -260,6 +260,12 @@ class BufferedReader {
   read_next(std::optional<runtime::TimePoint> deadline,
             RequestBodyPolicy policy);
 
+  /// Reuse the previous request's header storage. Returns false for clean EOF;
+  /// only a successful true result leaves a usable request in @p request.
+  runtime::Task<runtime::Expected<bool, RequestReadError>> read_next_into(
+      HttpRequest& request, std::optional<runtime::TimePoint> deadline,
+      RequestBodyPolicy policy);
+
   /**
    * @brief Reads exactly the body declared by a parsed request.
    *
@@ -287,6 +293,10 @@ class BufferedReader {
   void append(std::string bytes) { buffer_ += bytes; }
 
  private:
+  /// Read into connection-owned storage with the correct transport.
+  runtime::Task<runtime::Expected<ssize_t>> read_chunk(
+      std::optional<runtime::TimePoint> deadline);
+
   /**
    * @brief Appends the next available bytes to the buffer.
    * @param deadline Absolute deadline for a readiness wait.
@@ -320,6 +330,7 @@ class BufferedReader {
   int fd_; ///< Borrowed downstream socket.
   struct ssl_st* ssl_ = nullptr; ///< Borrowed TLS session, null for plaintext.
   std::string buffer_; ///< Unread bytes retained across pipelined requests.
+  std::unique_ptr<char[]> chunk_; ///< Reused across reads and requests.
 };
 
 /**

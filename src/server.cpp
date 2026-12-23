@@ -160,14 +160,15 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
                                      const RedirectPolicy* redirect,
                                      const AsyncLogger& logger) {
   BufferedReader reader(fd, ssl);
+  HttpRequest parsed;
   // Observers are optional; derive the peer once per connection only then.
   const std::string peer_ip =
       routes.observer_count() == 0 ? std::string() : peer_ip_address(fd);
   for (;;) {
     const auto read_started = runtime::Clock::now();
     auto deadline = read_started + kRequestIdleTimeout;
-    auto request =
-        co_await reader.read_next(deadline, RequestBodyPolicy::Allow);
+    auto request = co_await reader.read_next_into(
+        parsed, deadline, RequestBodyPolicy::Allow);
     if (!request.has_value()) {
       switch (request.error().kind) {
         case RequestReadError::Kind::HeaderTooLarge: {
@@ -198,11 +199,11 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
       }
       break;
     }
-    if (!request.value().has_value()) {
+    if (!request.value()) {
       break;
     }
-    HttpRequest parsed = std::move(*request.value());
-    const auto request_started = runtime::Clock::now();
+    const auto request_started =
+        routes.observer_count() ? runtime::Clock::now() : read_started;
     bool keep_alive = parsed.keep_alive();
     if (redirect != nullptr) {
       RedirectResult redirected = MakeHttpsRedirect(parsed, *redirect);

@@ -61,30 +61,49 @@ BufferedReader::read_next(std::optional<runtime::TimePoint> deadline,
                           RequestBodyPolicy policy) {
   using Result =
       runtime::Expected<std::optional<HttpRequest>, RequestReadError>;
+  HttpRequest request;
+  auto got = co_await read_next_into(request, deadline, policy);
+  if (!got.has_value()) co_return Result::fail(got.error());
+  if (!got.value()) co_return Result::ok(std::nullopt);
+  co_return Result::ok(std::move(request));
+}
+
+runtime::Task<runtime::Expected<ssize_t>> BufferedReader::read_chunk(
+    std::optional<runtime::TimePoint> deadline) {
+  if (!chunk_) chunk_ = std::make_unique_for_overwrite<char[]>(kMaxRequestHeaderBytes);
+  if (ssl_) return tls_read(ssl_, fd_, chunk_.get(), kMaxRequestHeaderBytes, deadline);
+  return runtime::read_once(fd_, chunk_.get(), kMaxRequestHeaderBytes, deadline);
+}
+
+runtime::Task<runtime::Expected<bool, RequestReadError>>
+BufferedReader::read_next_into(HttpRequest& request,
+                               std::optional<runtime::TimePoint> deadline,
+                               RequestBodyPolicy policy) {
+  using Result = runtime::Expected<bool, RequestReadError>;
+  // Release the old body, credentials and framing before waiting for input.
+  // Don't hold an exceptionally large header allocation on an idle connection.
+  auto headers = std::move(request.headers);
+  headers.clear();
+  request = {};
+  if (headers.capacity() <= 128) request.headers = std::move(headers);
+  else decltype(headers){}.swap(headers);
   std::size_t scan_from = 0;
   for (;;) {
     // Count the terminating blank line toward the header budget.
-    const std::size_t pos = buffer_.find(kTerminator, scan_from);
+    const auto pos = buffer_.empty() ? std::string::npos :
+        buffer_.find(kTerminator, scan_from);
     if (pos != std::string::npos &&
         pos + kTerminator.size() <= kMaxRequestHeaderBytes) {
       const std::size_t block_size = pos + kTerminator.size();
       auto parsed = http_internal::ParseRequestBlock(
-          std::string_view(buffer_.data(), block_size), policy);
+          std::string_view(buffer_.data(), block_size), policy, request);
       buffer_.erase(0, block_size);
-      if (parsed.has_value()) {
-        co_return Result::ok(
-            std::optional<HttpRequest>(std::move(parsed.value())));
-      }
-      co_return Result::fail(parsed.error());
+      co_return parsed;
     }
     if (buffer_.size() >= kMaxRequestHeaderBytes) {
       co_return Result::fail(RequestReadError::header_too_large());
     }
-    char chunk[16384];
-    auto got = ssl_ != nullptr
-                   ? co_await tls_read(ssl_, fd_, chunk, sizeof(chunk), deadline)
-                   : co_await runtime::read_once(fd_, chunk, sizeof(chunk),
-                                                 deadline);
+    auto got = co_await read_chunk(deadline);
     if (!got.has_value()) {
       if (got.error().timed_out) {
         co_return Result::fail(RequestReadError::timed_out());
@@ -93,13 +112,25 @@ BufferedReader::read_next(std::optional<runtime::TimePoint> deadline,
     }
     if (got.value() == 0) {
       if (buffer_.empty()) {
-        co_return Result::ok(std::nullopt);
+        co_return Result::ok(false);
       }
       co_return Result::fail(RequestReadError::malformed(
           "connection closed before request headers completed"));
     }
     const std::size_t before = buffer_.size();
-    buffer_.append(chunk, static_cast<std::size_t>(got.value()));
+    const std::string_view chunk(chunk_.get(), static_cast<std::size_t>(got.value()));
+    if (before == 0) {
+      const auto end = chunk.find(kTerminator);
+      if (end != std::string_view::npos) {
+        const auto size = end + kTerminator.size();
+        // The chunk fits the header budget. Copy only a body or a pipelined
+        // successor; the parser takes ownership of everything it retains.
+        if (size < chunk.size()) buffer_.assign(chunk.substr(size));
+        co_return http_internal::ParseRequestBlock(chunk.substr(0, size), policy,
+                                                   request);
+      }
+    }
+    buffer_.append(chunk);
     scan_from = before > kTerminator.size() - 1
                     ? before - (kTerminator.size() - 1)
                     : 0;
@@ -109,8 +140,7 @@ BufferedReader::read_next(std::optional<runtime::TimePoint> deadline,
 runtime::Task<runtime::Expected<bool, RequestBodyReadError>>
 BufferedReader::fill_body(std::optional<runtime::TimePoint> deadline) {
   using Result = runtime::Expected<bool, RequestBodyReadError>;
-  char chunk[16384];
-  auto got = co_await runtime::read_once(fd_, chunk, sizeof(chunk), deadline);
+  auto got = co_await read_chunk(deadline);
   if (!got.has_value()) {
     if (got.error().timed_out) {
       co_return Result::fail(RequestBodyReadError::timed_out());
@@ -120,7 +150,7 @@ BufferedReader::fill_body(std::optional<runtime::TimePoint> deadline) {
   if (got.value() == 0) {
     co_return Result::ok(false);
   }
-  buffer_.append(chunk, static_cast<std::size_t>(got.value()));
+  buffer_.append(chunk_.get(), static_cast<std::size_t>(got.value()));
   co_return Result::ok(true);
 }
 
