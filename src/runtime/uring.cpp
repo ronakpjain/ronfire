@@ -159,7 +159,9 @@ bool UringQueue::submit_timeout(std::chrono::steady_clock::time_point deadline,
 }
 
 int UringQueue::wait(int min_complete, const Completion& on_complete) {
-  int rc = enter(fd_, pending_submissions_, static_cast<unsigned>(min_complete),
+  const auto to_submit = load_u32(sq_ring_, sq_tail_off_) -
+                         load_u32(sq_ring_, sq_head_off_);
+  int rc = enter(fd_, to_submit, static_cast<unsigned>(min_complete),
                  IORING_ENTER_GETEVENTS);
   if (rc < 0 && errno == EINTR) return 0;
   if (rc < 0) return -1;
