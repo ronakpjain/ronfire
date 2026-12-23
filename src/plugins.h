@@ -8,6 +8,8 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -461,8 +463,48 @@ class RouteConfig {
     std::optional<std::string> host; ///< Optional normalized host constraint.
     std::shared_ptr<PluginHandler> handler; ///< Handler retained for this configuration.
   };
+  /** @brief Transparent hashing for string-view lookup without allocation. */
+  struct TransparentStringHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view value) const noexcept {
+      return std::hash<std::string_view>{}(value);
+    }
+  };
+  /** @brief Transparent equality for string-view lookup without allocation. */
+  struct TransparentStringEqual {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept {
+      return a == b;
+    }
+  };
+  using HandlerPtr = std::shared_ptr<PluginHandler>;
+  using HostHandlerMap =
+      std::unordered_map<std::string, HandlerPtr, TransparentStringHash,
+                         TransparentStringEqual>;
+  /** @brief Indexed exact routes sharing one path across host constraints. */
+  struct ExactRouteBucket {
+    HandlerPtr first;    ///< First registered handler, returned by route_for().
+    HandlerPtr any_host; ///< Host-agnostic handler, if configured.
+    HostHandlerMap by_host; ///< Host-restricted handlers by normalized hostname.
+  };
+  /** @brief Indexed prefix routes sharing one path across host constraints. */
+  struct PrefixRouteBucket {
+    HandlerPtr any_host; ///< Host-agnostic handler, if configured.
+    HostHandlerMap by_host; ///< Host-restricted handlers by normalized hostname.
+  };
+  /** @brief Builds lookup indexes from the ordered route vectors. */
+  void BuildLookupIndexes();
+
   std::vector<RegisteredRoute> exact_routes_; ///< Paths checked before prefix selection.
   std::vector<RegisteredRoute> prefix_routes_; ///< Candidates for longest segment-prefix matching.
+  std::unordered_map<std::string, ExactRouteBucket, TransparentStringHash,
+                     TransparentStringEqual>
+      exact_index_; ///< Exact paths and their host variants.
+  std::unordered_map<std::string, PrefixRouteBucket, TransparentStringHash,
+                     TransparentStringEqual>
+      prefix_index_; ///< Prefix paths and their host variants.
+  std::vector<std::size_t> prefix_lengths_; ///< Unique configured prefix lengths, descending.
+  bool has_host_restricted_ = false; ///< Whether any route constrains the host.
   std::vector<std::shared_ptr<RequestObserver>> observers_; ///< Recipients of final request decisions.
   StaticCacheConfig static_cache_; ///< Static defaults and ordered overrides.
   friend runtime::Task<std::optional<HttpResponse>> dispatch_request(

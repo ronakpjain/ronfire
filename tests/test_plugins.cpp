@@ -467,6 +467,131 @@ TEST(Plugins, PrefixAndHostSelection) {
       registry));
 }
 
+/** @brief Checks indexed selection across a large exact and prefix route table. */
+TEST(Plugins, LargeRouteTableIndexedSelection) {
+  ronfire::PluginRegistry registry;
+  registry.register_plugin("test", std::make_shared<TestFactory>());
+  constexpr int kExact = 400;
+  constexpr int kPrefixes = 200;
+  std::string contents;
+  for (int i = 0; i < kExact; ++i) {
+    contents += "[plugin.test.e" + std::to_string(i) + "]\nroute = /items/" +
+                std::to_string(i) + "\n";
+  }
+  for (int i = 0; i < kPrefixes; ++i) {
+    contents += "[plugin.test.p" + std::to_string(i) + "]\nprefix = /bulk/" +
+                std::to_string(i) + "\n";
+  }
+  contents +=
+      "[plugin.test.hosted_first]\nroute = /shared\nhost = first.example\n"
+      "[plugin.test.hosted_second]\nroute = /shared\nhost = second.example\n"
+      "[plugin.test.agnostic]\nroute = /shared\n"
+      "[plugin.test.items_host]\nprefix = /svc/v1/items\nhost = api.example\n"
+      "[plugin.test.items_any]\nprefix = /svc/v1/items\n"
+      "[plugin.test.v1]\nprefix = /svc/v1\n"
+      "[plugin.test.svc]\nprefix = /svc\n"
+      "[plugin.test.root]\nprefix = /\nhost = catch.example\n";
+
+  auto routes =
+      ronfire::RouteConfig::parse_with_registry(contents, registry);
+  EXPECT_EQ(routes.route_count(),
+            static_cast<std::size_t>(kExact + kPrefixes + 8));
+
+  for (int i = 0; i < kExact; ++i) {
+    auto match = routes.match_for("/items/" + std::to_string(i), "");
+    ASSERT_TRUE(match.has_value()) << i;
+    EXPECT_EQ((*match)->route(), "/items/" + std::to_string(i));
+  }
+  for (int i = 0; i < kPrefixes; ++i) {
+    auto match =
+        routes.match_for("/bulk/" + std::to_string(i) + "/entry", "");
+    ASSERT_TRUE(match.has_value()) << i;
+    EXPECT_EQ((*match)->route(), "/bulk/" + std::to_string(i));
+  }
+  EXPECT_FALSE(routes.match_for("/items", "first.example").has_value());
+  EXPECT_FALSE(routes.match_for("/items/9999", "first.example").has_value());
+
+  // route_for ignores host restrictions and keeps registration order.
+  auto exact = routes.route_for("/shared");
+  ASSERT_TRUE(exact.has_value());
+  EXPECT_EQ((*exact)->host(), std::optional<std::string>("first.example"));
+  auto first =
+      routes.match_for("/shared", "FIRST.EXAMPLE:8443");
+  ASSERT_TRUE(first.has_value());
+  EXPECT_EQ((*first)->host(), std::optional<std::string>("first.example"));
+  auto second = routes.match_for("/shared", "second.example");
+  ASSERT_TRUE(second.has_value());
+  EXPECT_EQ((*second)->host(), std::optional<std::string>("second.example"));
+  auto fallback = routes.match_for("/shared", "other.example");
+  ASSERT_TRUE(fallback.has_value());
+  EXPECT_FALSE((*fallback)->host().has_value());
+
+  // Host-specific ties win, then longer prefixes, then segment boundaries.
+  auto hosted = routes.match_for("/svc/v1/items/42", "api.example:443");
+  ASSERT_TRUE(hosted.has_value());
+  EXPECT_EQ((*hosted)->route(), "/svc/v1/items");
+  EXPECT_EQ((*hosted)->host(), std::optional<std::string>("api.example"));
+  auto agnostic = routes.match_for("/svc/v1/items/42", "other.example");
+  ASSERT_TRUE(agnostic.has_value());
+  EXPECT_EQ((*agnostic)->route(), "/svc/v1/items");
+  EXPECT_FALSE((*agnostic)->host().has_value());
+  auto v1 = routes.match_for("/svc/v1/other", "api.example");
+  ASSERT_TRUE(v1.has_value());
+  EXPECT_EQ((*v1)->route(), "/svc/v1");
+  auto boundary = routes.match_for("/svcx", "catch.example");
+  ASSERT_TRUE(boundary.has_value());
+  EXPECT_EQ((*boundary)->route(), "/");
+  EXPECT_FALSE(routes.match_for("/svcx", "other.example").has_value());
+
+  // Dispatch still reaches indexed handlers through exact lookup.
+  ronfire::TtlCache cache;
+  const auto request = parse_http_request(
+      "GET /items/399 HTTP/1.1\r\nHost: first.example\r\n\r\n");
+  ASSERT_TRUE(request.has_value());
+  const auto response =
+      block_on(ronfire::dispatch_request(routes, request.value(), cache));
+  ASSERT_TRUE(response.has_value());
+  EXPECT_EQ(response->body, (std::vector<std::uint8_t>{'o', 'k'}));
+}
+
+/** @brief Checks bounded prefix lookup on long slash-heavy and double-slash paths. */
+TEST(Plugins, LongSlashHeavyPrefixSelection) {
+  ronfire::PluginRegistry registry;
+  registry.register_plugin("test", std::make_shared<TestFactory>());
+  auto routes = ronfire::RouteConfig::parse_with_registry(
+      "[plugin.test.root]\nprefix = /\nhost = root.example\n"
+      "[plugin.test.a]\nprefix = /a\n"
+      "[plugin.test.a_slash]\nprefix = /a/\n"
+      "[plugin.test.aa]\nprefix = /a//b\n",
+      registry);
+
+  // Many slashes must not turn prefix selection quadratic; only configured
+  // lengths are considered. Root still applies to any slash-prefixed path.
+  const std::string long_path = "/" + std::string(20000, '/');
+  auto match = routes.match_for(long_path, "root.example");
+  ASSERT_TRUE(match.has_value());
+  EXPECT_EQ((*match)->route(), "/");
+  EXPECT_FALSE(routes.match_for(long_path, "other.example").has_value());
+
+  // Double-slash paths retain exact, trailing-slash, and boundary semantics.
+  match = routes.match_for("/a//b/c", "other.example");
+  ASSERT_TRUE(match.has_value());
+  EXPECT_EQ((*match)->route(), "/a//b");
+  match = routes.match_for("/a//c", "other.example");
+  ASSERT_TRUE(match.has_value());
+  EXPECT_EQ((*match)->route(), "/a/");
+  match = routes.match_for("/a/b", "other.example");
+  ASSERT_TRUE(match.has_value());
+  EXPECT_EQ((*match)->route(), "/a");
+  match = routes.match_for("/a/", "other.example");
+  ASSERT_TRUE(match.has_value());
+  EXPECT_EQ((*match)->route(), "/a/");
+  match = routes.match_for("/ab", "root.example");
+  ASSERT_TRUE(match.has_value());
+  EXPECT_EQ((*match)->route(), "/");
+  EXPECT_FALSE(routes.match_for("/ab", "other.example").has_value());
+}
+
 /** @brief Rejects malformed settings, unknown plugins, and duplicate entries. */
 TEST(Plugins, Rejections) {
   ronfire::PluginRegistry registry;

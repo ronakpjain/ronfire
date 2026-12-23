@@ -4,9 +4,11 @@
 
 #include <algorithm>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <set>
+#include <tuple>
 #include <utility>
 
 namespace ronfire {
@@ -324,40 +326,6 @@ bool EqIgnoreCase(const std::string& a, const std::string& b) {
     }
   }
   return true;
-}
-
-/**
- * @brief Tests a configured path prefix on segment boundaries.
- * @param path Query-free request path.
- * @param prefix Configured prefix such as @c / or @c /api.
- * @return Whether @p path equals the prefix or continues it after a slash.
- */
-bool PrefixMatches(const std::string& path, const std::string& prefix) {
-  if (prefix == "/") {
-    return !path.empty() && path.front() == '/';
-  }
-  if (path == prefix) {
-    return true;
-  }
-  return path.size() > prefix.size() &&
-         path.compare(0, prefix.size(), prefix) == 0 &&
-         path[prefix.size()] == '/';
-}
-
-/**
- * @param configured Optional route host restriction.
- * @param request_host Normalized request hostname, or empty if unavailable.
- * @return Whether the route accepts this request host.
- */
-bool HostMatches(const std::optional<std::string>& configured,
-                 const std::optional<std::string>& request_host) {
-  if (!configured.has_value()) {
-    return true;
-  }
-  if (!request_host.has_value()) {
-    return false;
-  }
-  return EqIgnoreCase(*configured, *request_host);
 }
 
 }  // namespace
@@ -709,6 +677,7 @@ RouteConfig RouteConfig::parse_with_registry(
   std::set<std::pair<std::string, std::string>> instances;
   bool have_cache_default = false;
   std::set<std::string> cache_rules;
+  std::set<std::tuple<bool, std::string, std::optional<std::string>>> route_keys;
   for (auto& section : sections) {
     if (section.kind != RawSection::Kind::Plugin) {
       if (section.kind == RawSection::Kind::CacheDefault) {
@@ -771,16 +740,53 @@ RouteConfig RouteConfig::parse_with_registry(
       }
       host = *normalized;
     }
-    auto& table = handler->is_prefix_route() ? result.prefix_routes_
-                                             : result.exact_routes_;
-    for (const auto& route : table) {
-      if (route.path == path && route.host == host) {
-        ThrowLine(section.line, "duplicate route: " + path);
-      }
+    const bool is_prefix = handler->is_prefix_route();
+    if (!route_keys.emplace(is_prefix, path, host).second) {
+      ThrowLine(section.line, "duplicate route: " + path);
     }
+    auto& table = is_prefix ? result.prefix_routes_ : result.exact_routes_;
     table.push_back(RegisteredRoute{path, std::move(host), std::move(handler)});
   }
+  result.BuildLookupIndexes();
   return result;
+}
+
+void RouteConfig::BuildLookupIndexes() {
+  exact_index_.clear();
+  prefix_index_.clear();
+  prefix_lengths_.clear();
+  has_host_restricted_ = false;
+  for (const auto& route : exact_routes_) {
+    auto& bucket = exact_index_[route.path];
+    if (!bucket.first) {
+      bucket.first = route.handler;
+    }
+    if (route.host.has_value()) {
+      has_host_restricted_ = true;
+      bucket.by_host.emplace(*route.host, route.handler);
+    } else {
+      bucket.any_host = route.handler;
+    }
+  }
+  for (const auto& route : prefix_routes_) {
+    auto& bucket = prefix_index_[route.path];
+    if (route.host.has_value()) {
+      has_host_restricted_ = true;
+      bucket.by_host.emplace(*route.host, route.handler);
+    } else {
+      bucket.any_host = route.handler;
+    }
+  }
+  prefix_lengths_.reserve(prefix_index_.size());
+  for (const auto& [prefix, bucket] : prefix_index_) {
+    (void)bucket;
+    prefix_lengths_.push_back(prefix.size());
+  }
+  std::sort(prefix_lengths_.begin(), prefix_lengths_.end(),
+            std::greater<>());
+  prefix_lengths_.erase(
+      std::unique(prefix_lengths_.begin(), prefix_lengths_.end()),
+      prefix_lengths_.end());
 }
 
 RouteConfig RouteConfig::load(const std::string& path,
@@ -800,49 +806,62 @@ RouteConfig RouteConfig::load(const std::string& path,
 
 std::optional<std::shared_ptr<PluginHandler>> RouteConfig::route_for(
     const std::string& path) const {
-  for (const auto& route : exact_routes_) {
-    if (route.path == path) {
-      return route.handler;
-    }
+  const auto it = exact_index_.find(path);
+  if (it == exact_index_.end()) {
+    return std::nullopt;
   }
-  return std::nullopt;
+  return it->second.first;
 }
 
 std::optional<std::shared_ptr<PluginHandler>> RouteConfig::match_for(
     const std::string& path, const std::string& authority) const {
-  if (exact_routes_.empty() && prefix_routes_.empty()) return std::nullopt;
-  const auto request_host = normalize_authority_host(authority);
-  const RegisteredRoute* best = nullptr;
-  for (const auto& route : exact_routes_) {
-    if (route.path != path || !HostMatches(route.host, request_host)) {
-      continue;
+  if (exact_index_.empty() && prefix_index_.empty()) return std::nullopt;
+  std::optional<std::string> request_host;
+  if (has_host_restricted_) {
+    request_host = normalize_authority_host(authority);
+  }
+  const auto pick_handler =
+      [&request_host](const HandlerPtr& any_host,
+                      const HostHandlerMap& by_host) -> HandlerPtr {
+    if (request_host.has_value() && !by_host.empty()) {
+      const auto hosted = by_host.find(*request_host);
+      if (hosted != by_host.end()) {
+        return hosted->second;
+      }
     }
-    if (best == nullptr || (route.host.has_value() && !best->host.has_value())) {
-      best = &route;
+    return any_host;
+  };
+  const auto exact = exact_index_.find(path);
+  if (exact != exact_index_.end()) {
+    const HandlerPtr handler = pick_handler(exact->second.any_host,
+                                            exact->second.by_host);
+    if (handler) {
+      return handler;
     }
   }
-  if (best != nullptr) {
-    return best->handler;
+  if (path.empty() || path.front() != '/' || prefix_index_.empty()) {
+    return std::nullopt;
   }
-  for (const auto& route : prefix_routes_) {
-    if (!PrefixMatches(path, route.path) ||
-        !HostMatches(route.host, request_host)) {
+  // Check only configured prefix lengths, longest first. This is independent
+  // of how many slashes the request path contains, avoiding quadratic scans on
+  // slash-heavy paths. "/" still matches every slash-prefixed path.
+  const auto first_length = std::lower_bound(
+      prefix_lengths_.begin(), prefix_lengths_.end(), path.size(),
+      std::greater<>());
+  for (auto length = first_length; length != prefix_lengths_.end();
+       ++length) {
+    const std::size_t size = *length;
+    if (size < path.size() && path[size] != '/' && size != 1) {
       continue;
     }
-    if (best == nullptr) {
-      best = &route;
+    const auto it = prefix_index_.find(std::string_view(path).substr(0, size));
+    if (it == prefix_index_.end()) {
       continue;
     }
-    const bool longer = route.path.size() > best->path.size();
-    const bool tie_breaks_to_host =
-        route.path.size() == best->path.size() && route.host.has_value() &&
-        !best->host.has_value();
-    if (longer || tie_breaks_to_host) {
-      best = &route;
+    if (HandlerPtr handler =
+            pick_handler(it->second.any_host, it->second.by_host)) {
+      return handler;
     }
-  }
-  if (best != nullptr) {
-    return best->handler;
   }
   return std::nullopt;
 }
