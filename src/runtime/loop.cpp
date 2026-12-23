@@ -409,17 +409,7 @@ bool EventLoop::submit_uring_read(int fd, char* buffer, std::size_t length,
   op.has_deadline = deadline.has_value();
   uring_ops_.emplace(id, std::move(op));
   if (deadline.has_value()) {
-    // Min-heap keyed by deadline.
     uring_timers_.push_back(id);
-    std::size_t index = uring_timers_.size() - 1;
-    while (index > 0) {
-      const auto parent = (index - 1) / 2;
-      if (uring_ops_.at(uring_timers_[parent]).deadline <=
-          uring_ops_.at(id).deadline) break;
-      uring_timers_[index] = uring_timers_[parent];
-      index = parent;
-    }
-    uring_timers_[index] = id;
   }
   return true;
 }
@@ -501,13 +491,17 @@ void EventLoop::wait_uring(int timeout_ms) {
   // descriptor activity; explicit deadlines are handled by uring_timers_.
   const auto wake_id = next_uring_id_++;
   int wake_ms = timeout_ms >= 0 ? timeout_ms : 1000;
-  if (!uring_timers_.empty()) {
-    const auto& front = uring_ops_.find(uring_timers_.front());
-    if (front != uring_ops_.end() && front->second.has_deadline &&
-        !front->second.settled) {
-      const int read_ms = MillisecondsUntil(front->second.deadline, Clock::now());
-      if (wake_ms < 0 || read_ms < wake_ms) wake_ms = read_ms;
+  for (std::size_t i = 0; i < uring_timers_.size();) {
+    const auto it = uring_ops_.find(uring_timers_[i]);
+    if (it == uring_ops_.end() || !it->second.has_deadline ||
+        it->second.settled) {
+      uring_timers_[i] = uring_timers_.back();
+      uring_timers_.pop_back();
+      continue;
     }
+    const int read_ms = MillisecondsUntil(it->second.deadline, Clock::now());
+    if (wake_ms < 0 || read_ms < wake_ms) wake_ms = read_ms;
+    ++i;
   }
   if (!uring_->submit_timeout(
           Clock::now() + std::chrono::milliseconds(wake_ms), wake_id)) {
@@ -521,21 +515,25 @@ void EventLoop::wait_uring(int timeout_ms) {
   });
   // Settle expired read deadlines whose CQEs did not arrive in time.
   const auto now = Clock::now();
-  while (!uring_timers_.empty()) {
-    const auto id = uring_timers_.front();
-    const auto it = uring_ops_.find(id);
+  for (std::size_t i = 0; i < uring_timers_.size();) {
+    const auto it = uring_ops_.find(uring_timers_[i]);
     if (it == uring_ops_.end() || !it->second.has_deadline ||
         it->second.settled) {
-      uring_timers_.erase(uring_timers_.begin());
+      uring_timers_[i] = uring_timers_.back();
+      uring_timers_.pop_back();
       continue;
     }
-    if (it->second.deadline > now) break;
+    if (it->second.deadline > now) {
+      ++i;
+      continue;
+    }
     UringOp op = std::move(it->second);
     uring_ops_.erase(it);
     op.settled = true;
     if (op.timed_out != nullptr) *op.timed_out = true;
     if (op.handle) settled_.push_back(op.handle);
-    uring_timers_.erase(uring_timers_.begin());
+    uring_timers_[i] = uring_timers_.back();
+    uring_timers_.pop_back();
   }
   // Fallback waiters and cross-thread wake pipe are checked without blocking.
   if (wake_enabled_ || !active_.empty()) {

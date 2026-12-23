@@ -302,7 +302,7 @@ class EventLoop {
   std::unique_ptr<UringQueue> uring_; ///< Linux io_uring backend, if available.
   std::unordered_map<std::uint64_t, UringOp> uring_ops_; ///< Live operations.
   std::uint64_t next_uring_id_ = 1; ///< Monotonic io_uring user_data.
-  /// Deadline min-heap of uring read user_data ids.
+  /// Active uring read user_data ids carrying deadlines.
   std::vector<std::uint64_t> uring_timers_;
 #endif
 };
