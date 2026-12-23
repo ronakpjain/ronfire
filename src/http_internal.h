@@ -6,8 +6,14 @@
 #include <string>
 #include <string_view>
 
+#include "http.h"
+
 namespace ronfire {
 namespace http_internal {
+
+/// Parse a borrowed block; the returned request owns all retained fields.
+runtime::Expected<HttpRequest, RequestReadError> ParseRequestBlock(
+    std::string_view bytes, RequestBodyPolicy policy);
 
 /** @brief End-of-headers delimiter on the wire. */
 inline constexpr std::string_view kTerminator = "\r\n\r\n";

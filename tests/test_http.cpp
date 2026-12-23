@@ -21,6 +21,7 @@ TEST(Http, StrictParsing) {
   EXPECT_EQ(forwarded.value().header("x-forwarded-proto"),
             std::optional<std::string>("http"));
   ExpectRejected("GET /../secret HTTP/1.1\r\n\r\n");  // traversal
+  ExpectRejected(std::string("GET /a") + '\0' + "b HTTP/1.1\r\n\r\n");
   ExpectRejected("GET /x HTTP/2\r\n\r\n");            // unknown version
   ExpectRejected("GET /x HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
   ExpectRejected("GET /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n");

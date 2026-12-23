@@ -531,7 +531,7 @@ runtime::Expected<HttpRequest, RequestReadError> ParseRequestBlock(
         RequestReadError::malformed("unsupported HTTP version"));
   }
   if (target.empty() || target.front() != '/' ||
-      target.find_first_of("#\\") != std::string_view::npos) {
+      target.find_first_of("#\\\0", 0, 3) != std::string_view::npos) {
     return Result::fail(
         RequestReadError::malformed("invalid request target"));
   }

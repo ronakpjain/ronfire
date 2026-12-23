@@ -16,11 +16,6 @@
 
 namespace ronfire {
 
-namespace http_internal {
-runtime::Expected<HttpRequest, RequestReadError> ParseRequestBlock(
-    std::string_view bytes, RequestBodyPolicy policy);
-}  // namespace http_internal
-
 using http_internal::kTerminator;
 using http_internal::ToLowerAscii;
 using http_internal::Trim;
@@ -204,7 +199,8 @@ BufferedReader::read_body(const HttpRequest& request, std::size_t max_bytes,
     if (length > static_cast<std::uint64_t>(max_bytes)) {
       co_return Result::fail(RequestBodyReadError::too_large());
     }
-    body.reserve(static_cast<std::size_t>(length));
+    // Don't allocate the entire advertised body before receiving its bytes.
+    body.reserve(std::min<std::size_t>(static_cast<std::size_t>(length), 16384));
     auto got = co_await read_exact(length, body, deadline);
     if (!got.has_value()) {
       co_return Result::fail(got.error());
