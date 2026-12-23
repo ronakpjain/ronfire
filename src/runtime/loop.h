@@ -225,6 +225,7 @@ class EventLoop {
   std::mutex pending_mutex_; ///< Guards pending_ and wake-pipe production.
   std::atomic<bool> stopping_{false}; ///< Set by request_stop().
   bool wake_enabled_ = false; ///< Whether the wake pipe is watched by this loop.
+  bool wake_armed_ = false;   ///< Wake descriptor is installed in native_.
   bool wake_signaled_ = false; ///< Wake pipe was ready in the latest wait batch.
 };
 

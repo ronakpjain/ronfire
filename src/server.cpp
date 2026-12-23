@@ -525,8 +525,12 @@ runtime::Task<void> AcceptLoop(int listener, const TlsContextStore* tls,
                                const AsyncLogger& logger) {
   /// Maximum descriptors drained from one listener per readiness wake-up.
   constexpr int kBatch = 4;
+  /// How long one worker reuses its configuration snapshot before rechecking.
+  constexpr auto kConfigCheckInterval = std::chrono::milliseconds(250);
   std::vector<int> batch;
   batch.reserve(kBatch);
+  std::shared_ptr<ConfigSnapshot> config = config_store.current();
+  auto next_config_check = runtime::Clock::now() + kConfigCheckInterval;
   for (;;) {
     batch.clear();
     for (int i = 0; i < kBatch; ++i) {
@@ -559,7 +563,11 @@ runtime::Task<void> AcceptLoop(int listener, const TlsContextStore* tls,
       throw std::runtime_error(std::strerror(error));
     }
     if (batch.empty()) continue;
-    const std::shared_ptr<ConfigSnapshot> config = config_store.current();
+    const auto now = runtime::Clock::now();
+    if (now >= next_config_check) {
+      config = config_store.current();
+      next_config_check = now + kConfigCheckInterval;
+    }
     for (const int fd : batch) {
       runtime::EventLoop::current()->spawn(
           ServeConnection(fd, tls, config, cache, redirect, logger));

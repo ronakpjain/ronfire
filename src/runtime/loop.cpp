@@ -311,8 +311,10 @@ bool EventLoop::wait_native(int timeout_ms) {
     native_unavailable_ = !native_;
     if (!native_) return false;
     registered_ = 0;
+    wake_armed_ = false;
   } else if (active_.size() < kNativeStop) {
     native_.reset();
+    wake_armed_ = false;
     return false;
   }
   for (auto i = registered_; i < active_.size(); ++i) {
@@ -323,20 +325,29 @@ bool EventLoop::wait_native(int timeout_ms) {
     });
     if (!ok) {
       native_.reset();
+      wake_armed_ = false;
       return false;
     }
   }
-  if (wake_enabled_ && !native_->arm(kWakeSlot, {wake_read_, POLLIN})) {
-    native_.reset();
-    return false;
+  // The one-shot kevent watch on macOS is removed when it fires, so only
+  // re-arm the wake pipe when a submission actually woke this loop.
+  if (wake_enabled_ && !wake_armed_) {
+    if (!native_->arm(kWakeSlot, {wake_read_, POLLIN})) {
+      native_.reset();
+      wake_armed_ = false;
+      return false;
+    }
+    wake_armed_ = true;
   }
   if (!native_->wait(timeout_ms, active_.size() + (wake_enabled_ ? 1 : 0))) {
     native_.reset();
+    wake_armed_ = false;
     return false;
   }
   for (const auto& event : native_->events()) {
     if (event.slot == kWakeSlot) {
       wake_signaled_ = true;
+      wake_armed_ = false;
     } else {
       mark_ready(event.slot, event.fd);
     }
