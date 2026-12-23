@@ -4,6 +4,7 @@
 
 #include <openssl/ssl.h>
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -222,7 +223,8 @@ class TlsContextStore {
 
   std::shared_ptr<TlsContext> initial_; ///< Context borrowed by @c SSL_new.
   std::shared_ptr<TlsContext> default_; ///< Fallback for unknown or absent SNI.
-  std::map<std::string, std::shared_ptr<TlsContext>> named_; ///< Exact names.
+  std::map<std::string, std::shared_ptr<TlsContext>, std::less<>> named_;
+  ///< Exact names, searchable by string_view.
 };
 
 /**

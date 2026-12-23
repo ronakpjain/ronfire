@@ -275,6 +275,36 @@ TEST(Tls, HostnameNormalization) {
   }
 }
 
+/** @brief Enforces label and total-length limits around normalized names. */
+TEST(Tls, HostnameNormalizationBoundaries) {
+  std::string max_name;
+  for (int i = 0; i < 3; ++i) {
+    max_name += std::string(63, 'A') + ".";
+  }
+  max_name += std::string(61, 'b');
+  ASSERT_EQ(max_name.size(), 253u);
+  const auto normalized = ronfire::NormalizeDnsName(max_name);
+  ASSERT_TRUE(normalized.has_value()) << normalized.error();
+  EXPECT_EQ(normalized.value().size(), 253u);
+  EXPECT_EQ(normalized.value().find('A'), std::string::npos);
+
+  const auto dotted = ronfire::NormalizeDnsName(max_name + ".");
+  ASSERT_TRUE(dotted.has_value()) << dotted.error();
+  EXPECT_EQ(dotted.value(), normalized.value());
+  EXPECT_FALSE(ronfire::NormalizeDnsName(max_name + "c").has_value());
+
+  const auto label63 = ronfire::NormalizeDnsName(std::string(63, 'a'));
+  ASSERT_TRUE(label63.has_value()) << label63.error();
+  EXPECT_EQ(label63.value(), std::string(63, 'a'));
+  EXPECT_FALSE(ronfire::NormalizeDnsName(std::string(64, 'a')).has_value());
+  EXPECT_FALSE(ronfire::NormalizeDnsName(".").has_value());
+  EXPECT_FALSE(ronfire::NormalizeDnsName("..").has_value());
+  EXPECT_FALSE(
+      ronfire::NormalizeDnsName("alpha.example.test..").has_value());
+  EXPECT_FALSE(
+      ronfire::NormalizeDnsName(std::string_view("a\x7f""b", 3)).has_value());
+}
+
 /** @brief Loads default and named identities and resolves exact SNI names. */
 TEST(Tls, ContextStoreSelection) {
   PemFiles files("tls-store");
@@ -292,15 +322,22 @@ TEST(Tls, ContextStoreSelection) {
   ASSERT_TRUE(store.has_value()) << store.error();
   EXPECT_TRUE(store.value()->has_default());
   EXPECT_NE(store.value()->initial_context(), nullptr);
-  ASSERT_NE(store.value()->find("alpha.example.test"), nullptr);
-  ASSERT_NE(store.value()->find("ALPHA.EXAMPLE.TEST."), nullptr);
+  const ronfire::TlsContext* alpha = store.value()->find("alpha.example.test");
+  ASSERT_NE(alpha, nullptr);
+  EXPECT_EQ(store.value()->find("ALPHA.EXAMPLE.TEST."), alpha);
   ASSERT_NE(store.value()->find("beta.example.test"), nullptr);
   EXPECT_EQ(store.value()->find("unknown.example.test"), nullptr);
   EXPECT_EQ(store.value()->find(""), nullptr);
+  EXPECT_EQ(store.value()->find("."), nullptr);
+  EXPECT_EQ(store.value()->find("alpha.example.test.."), nullptr);
+  EXPECT_EQ(store.value()->find("*.example.test"), nullptr);
+  EXPECT_EQ(store.value()->find(" alpha.example.test"), nullptr);
   EXPECT_TRUE(store.value()->serves_hostname("alpha.example.test"));
   EXPECT_TRUE(store.value()->serves_hostname("ALPHA.EXAMPLE.TEST."));
   EXPECT_TRUE(store.value()->serves_hostname("localhost"));
   EXPECT_FALSE(store.value()->serves_hostname("unknown.example.test"));
+  EXPECT_FALSE(store.value()->serves_hostname("alpha.example.test.."));
+  EXPECT_FALSE(store.value()->serves_hostname("a_b.example.test"));
 
   auto named_only = ronfire::TlsContextStore::make(
       {{"alpha.example.test", alpha_cert, alpha_key}}, /*enable_http2=*/false);

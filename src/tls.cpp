@@ -204,6 +204,86 @@ runtime::Expected<bool, std::string> LoadPrivateKeyPem(
   return Result::ok(true);
 }
 
+/** @brief Outcome of DNS name normalization. */
+enum class DnsNameStatus {
+  kOk,       ///< Name was normalized into the output buffer.
+  kEmpty,    ///< No name remains after removing an optional trailing dot.
+  kControl,  ///< Input contains whitespace or a control byte.
+  kTooLong,  ///< Normalized name exceeds 253 bytes.
+  kWildcard, ///< Input contains a wildcard.
+  kBadLabel, ///< A label is empty or longer than 63 bytes.
+  kBadChar,  ///< A label contains a character outside letters, digits, '-'.
+  kBadDash,  ///< A label starts or ends with '-'.
+};
+
+/** @brief Stack storage for one normalized exact DNS name. */
+struct DnsNameBuffer {
+  char data[253]{};  ///< Lowercased bytes without a trailing dot.
+  std::size_t size = 0; ///< Number of valid bytes in @ref data.
+};
+
+/**
+ * @brief Validates and lowercases an exact DNS name without heap allocation.
+ * @param name Raw DNS name.
+ * @param[out] out Receives normalized bytes on success or diagnostics.
+ * @return The validation outcome.
+ */
+DnsNameStatus NormalizeDnsNameInto(std::string_view name, DnsNameBuffer& out) {
+  if (name.empty()) {
+    return DnsNameStatus::kEmpty;
+  }
+  const std::size_t length = name.size() - (name.back() == '.' ? 1u : 0u);
+  const std::size_t stored = length < 253 ? length : 253;
+  for (std::size_t i = 0; i < name.size(); ++i) {
+    const char raw = name[i];
+    const unsigned char byte = static_cast<unsigned char>(raw);
+    if (byte <= 0x20 || byte == 0x7f) {
+      return DnsNameStatus::kControl;
+    }
+    if (i < stored) {
+      out.data[i] = raw >= 'A' && raw <= 'Z'
+                        ? static_cast<char>(raw + ('a' - 'A'))
+                        : raw;
+    }
+  }
+  if (length == 0) {
+    return DnsNameStatus::kEmpty;
+  }
+  if (length > 253) {
+    return DnsNameStatus::kTooLong;
+  }
+  out.size = length;
+  const std::string_view normalized(out.data, out.size);
+  if (normalized.find('*') != std::string_view::npos) {
+    return DnsNameStatus::kWildcard;
+  }
+  std::size_t label_begin = 0;
+  for (;;) {
+    const std::size_t dot = normalized.find('.', label_begin);
+    const std::size_t label_end =
+        dot == std::string_view::npos ? normalized.size() : dot;
+    const std::size_t label_length = label_end - label_begin;
+    if (label_length == 0 || label_length > 63) {
+      return DnsNameStatus::kBadLabel;
+    }
+    for (std::size_t i = label_begin; i < label_end; ++i) {
+      const char c = normalized[i];
+      const bool alnum = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+      if (!alnum && c != '-') {
+        return DnsNameStatus::kBadChar;
+      }
+      if (c == '-' && (i == label_begin || i + 1 == label_end)) {
+        return DnsNameStatus::kBadDash;
+      }
+    }
+    if (dot == std::string_view::npos) {
+      break;
+    }
+    label_begin = dot + 1;
+  }
+  return DnsNameStatus::kOk;
+}
+
 /**
  * @brief Selects the first server-preferred protocol also offered by the client.
  * @param selected Receives the selected wire protocol.
@@ -280,61 +360,32 @@ int SelectSni(SSL* ssl, int* /*alert*/, void* arg) {
 runtime::Expected<std::string, std::string> NormalizeDnsName(
     std::string_view name) {
   using Result = runtime::Expected<std::string, std::string>;
-  if (name.empty()) {
-    return Result::fail("TLS hostname is empty");
-  }
-  std::string normalized;
-  normalized.reserve(name.size());
-  for (const char raw : name) {
-    const unsigned char byte = static_cast<unsigned char>(raw);
-    if (byte <= 0x20 || byte == 0x7f) {
-      return Result::fail("TLS hostname contains whitespace or a control byte");
-    }
-    normalized.push_back(raw >= 'A' && raw <= 'Z'
-                             ? static_cast<char>(raw + ('a' - 'A'))
-                             : raw);
-  }
-  if (normalized.back() == '.') {
-    normalized.pop_back();
-  }
-  if (normalized.empty()) {
-    return Result::fail("TLS hostname is empty");
-  }
-  if (normalized.size() > 253) {
-    return Result::fail("TLS hostname is longer than 253 bytes");
-  }
-  if (normalized.find('*') != std::string::npos) {
-    return Result::fail(
-        "TLS hostname must be an exact DNS name without a wildcard");
-  }
-  std::size_t label_begin = 0;
-  for (;;) {
-    const std::size_t dot = normalized.find('.', label_begin);
-    const std::size_t label_end =
-        dot == std::string::npos ? normalized.size() : dot;
-    const std::size_t length = label_end - label_begin;
-    if (length == 0 || length > 63) {
+  DnsNameBuffer normalized;
+  switch (NormalizeDnsNameInto(name, normalized)) {
+    case DnsNameStatus::kOk:
+      return Result::ok(std::string(normalized.data, normalized.size));
+    case DnsNameStatus::kEmpty:
+      return Result::fail("TLS hostname is empty");
+    case DnsNameStatus::kControl:
+      return Result::fail(
+          "TLS hostname contains whitespace or a control byte");
+    case DnsNameStatus::kTooLong:
+      return Result::fail("TLS hostname is longer than 253 bytes");
+    case DnsNameStatus::kWildcard:
+      return Result::fail(
+          "TLS hostname must be an exact DNS name without a wildcard");
+    case DnsNameStatus::kBadLabel:
       return Result::fail("TLS hostname has an empty or oversized label: " +
-                          normalized);
-    }
-    for (std::size_t i = label_begin; i < label_end; ++i) {
-      const char c = normalized[i];
-      const bool alnum = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
-      if (!alnum && c != '-') {
-        return Result::fail("TLS hostname has an invalid character: " +
-                            normalized);
-      }
-      if (c == '-' && (i == label_begin || i + 1 == label_end)) {
-        return Result::fail("TLS hostname label starts or ends with '-': " +
-                            normalized);
-      }
-    }
-    if (dot == std::string::npos) {
-      break;
-    }
-    label_begin = dot + 1;
+                          std::string(normalized.data, normalized.size));
+    case DnsNameStatus::kBadChar:
+      return Result::fail("TLS hostname has an invalid character: " +
+                          std::string(normalized.data, normalized.size));
+    case DnsNameStatus::kBadDash:
+      return Result::fail(
+          "TLS hostname label starts or ends with '-': " +
+          std::string(normalized.data, normalized.size));
   }
-  return Result::ok(std::move(normalized));
+  return Result::fail("TLS hostname is invalid");
 }
 
 runtime::Expected<std::shared_ptr<TlsContext>, std::string> TlsContext::create(
@@ -558,23 +609,25 @@ TlsContextStore::assemble(std::vector<LoadedIdentity> identities) {
 }
 
 const TlsContext* TlsContextStore::find(std::string_view hostname) const {
-  auto normalized = NormalizeDnsName(hostname);
-  if (!normalized.has_value()) {
+  DnsNameBuffer normalized;
+  if (NormalizeDnsNameInto(hostname, normalized) != DnsNameStatus::kOk) {
     return nullptr;
   }
-  const auto entry = named_.find(normalized.value());
+  const std::string_view key(normalized.data, normalized.size);
+  const auto entry = named_.find(key);
   return entry == named_.end() ? nullptr : entry->second.get();
 }
 
 bool TlsContextStore::serves_hostname(std::string_view hostname) const {
-  auto normalized = NormalizeDnsName(hostname);
-  if (!normalized.has_value()) {
+  DnsNameBuffer normalized;
+  if (NormalizeDnsNameInto(hostname, normalized) != DnsNameStatus::kOk) {
     return false;
   }
-  if (named_.find(normalized.value()) != named_.end()) {
+  const std::string_view key(normalized.data, normalized.size);
+  if (named_.find(key) != named_.end()) {
     return true;
   }
-  return default_ != nullptr && default_->matches_hostname(normalized.value());
+  return default_ != nullptr && default_->matches_hostname(std::string(key));
 }
 
 TlsContextSnapshot::TlsContextSnapshot(
