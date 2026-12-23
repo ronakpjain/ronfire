@@ -2,7 +2,10 @@
 
 #include "server.h"
 
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -499,11 +502,14 @@ runtime::Task<void> ServeConnection(
 /**
  * @brief Accepts connections on one listener until an accept call fails.
  *
- * Each accepted descriptor is dispatched as a detached connection task to the
- * next worker in @p pool. That worker owns the connection for its whole
- * lifetime, including HTTP/2 handler tasks, so per-connection state stays on
- * one event loop. Shared caches, configuration snapshots, and the logger are
- * synchronized across workers.
+ * One instance runs on each worker's event loop and accepts directly from the
+ * shared listening descriptor. Connections are served on the accepting
+ * worker without a cross-thread handoff or wake-up; the kernel distributes
+ * incoming connections among the workers racing on the non-blocking accept.
+ * That worker owns the connection for its whole lifetime, including HTTP/2
+ * handler tasks, so per-connection state stays on one event loop. Shared
+ * caches, configuration snapshots, and the logger are synchronized across
+ * workers.
  *
  * @param listener Borrowed listening descriptor.
  * @param tls Identity store for HTTPS, or @c nullptr for plain HTTP.
@@ -511,25 +517,53 @@ runtime::Task<void> ServeConnection(
  * @param cache Shared cache.
  * @param redirect Plaintext-to-HTTPS policy, or @c nullptr to serve normally.
  * @param logger Logger for connection failures.
- * @param pool Worker loops that serve accepted connections.
  * @return A task that only finishes when accepting fails.
  */
 runtime::Task<void> AcceptLoop(int listener, const TlsContextStore* tls,
                                ConfigStore& config_store, TtlCache& cache,
                                const RedirectPolicy* redirect,
-                               const AsyncLogger& logger,
-                               runtime::EventLoopPool& pool) {
+                               const AsyncLogger& logger) {
+  /// Maximum descriptors drained from one listener per readiness wake-up.
+  constexpr int kBatch = 4;
+  std::vector<int> batch;
+  batch.reserve(kBatch);
   for (;;) {
-    auto accepted = co_await accept_once(listener, std::nullopt);
-    if (!accepted.has_value()) {
-      if (accepted.error().timed_out) {
-        throw std::runtime_error("accept timed out");
+    batch.clear();
+    for (int i = 0; i < kBatch; ++i) {
+      const int fd = ::accept(listener, nullptr, nullptr);
+      if (fd >= 0) {
+        runtime::set_nonblocking(fd);
+        int one = 1;
+        // Ignored on Unix-domain listeners, where IPPROTO_TCP does not apply.
+        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        batch.push_back(fd);
+        continue;
       }
-      throw std::runtime_error(std::strerror(accepted.error().err));
+      const int error = errno;
+      if (error == EINTR) {
+        --i;
+        continue;
+      }
+      if (error == EAGAIN || error == EWOULDBLOCK) {
+        if (batch.empty()) {
+          // No queued connection: suspend until the listener is readable.
+          if (co_await runtime::ReadyAwaitable{listener, POLLIN, std::nullopt}) {
+            throw std::runtime_error("accept timed out");
+          }
+          --i;
+          continue;
+        }
+        break;
+      }
+      for (int accepted : batch) ::close(accepted);
+      throw std::runtime_error(std::strerror(error));
     }
-    std::shared_ptr<ConfigSnapshot> config = config_store.current();
-    pool.spawn(ServeConnection(accepted.value(), tls, std::move(config), cache,
-                               redirect, logger));
+    if (batch.empty()) continue;
+    const std::shared_ptr<ConfigSnapshot> config = config_store.current();
+    for (const int fd : batch) {
+      runtime::EventLoop::current()->spawn(
+          ServeConnection(fd, tls, config, cache, redirect, logger));
+    }
   }
 }
 
@@ -649,14 +683,16 @@ runtime::Task<void> run(std::vector<std::string> args) {
     }
     http_listener = plain.value();
   }
-  runtime::EventLoop::current()->spawn(WatchConfig(config_store, cache, logger));
-  if (http_listener >= 0) {
-    runtime::EventLoop::current()->spawn(AcceptLoop(
-        http_listener, nullptr, config_store, cache,
-        redirect ? &*redirect : nullptr, logger, pool));
+  for (std::size_t i = 0; i < pool.size(); ++i) {
+    if (http_listener >= 0) {
+      pool.spawn(AcceptLoop(http_listener, nullptr, config_store, cache,
+                            redirect ? &*redirect : nullptr, logger));
+    }
+    pool.spawn(AcceptLoop(listener.value(), tls.get(), config_store, cache,
+                          nullptr, logger));
   }
-  co_await AcceptLoop(listener.value(), tls.get(), config_store, cache, nullptr,
-                      logger, pool);
+  // The main loop owns configuration reloads while workers accept and serve.
+  co_await WatchConfig(config_store, cache, logger);
 }
 
 }  // namespace ronfire

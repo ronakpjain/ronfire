@@ -34,7 +34,7 @@ ronfire --port PORT [--root PATH] [--config PATH]
 | `--tls-key PATH` | Off | Unencrypted PEM private key matching the certificate. Keep it outside the document root. |
 | `--tls-host NAME` | Off | Starts a repeatable named identity selected by exact SNI. Names are lowercased and one trailing dot is removed; wildcards and malformed names are rejected. |
 | `--root PATH` | Current directory | Document root for static files. Use a directory containing only files intended for serving. |
-| `--threads N` | `0` (hardware concurrency) | Number of event-loop worker threads; `0` uses the detected core count (capped at 32), and `1` keeps a single worker. Accepted connections are distributed round-robin and each stays on one worker. |
+| `--threads N` | `2` | Number of event-loop worker threads; `0` uses the detected core count (capped at 32), and `1` keeps a single worker. Accepted connections are distributed round-robin and each stays on one worker. More workers help CPU-heavy TLS/proxy loads but can add kernel readiness contention on I/O-bound traffic. |
 | `--config PATH` | `./ronfire.conf` | Plugin and static cache configuration loaded at startup and watched for live reload. The default file is optional; an explicitly supplied file must be readable. |
 
 Path and port options also accept `--option=VALUE`. A positional socket path

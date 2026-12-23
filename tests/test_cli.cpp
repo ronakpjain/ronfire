@@ -12,7 +12,7 @@ TEST(Cli, DefaultsAndFlags) {
   EXPECT_EQ(defaults.value().config_path, "ronfire.conf");
   EXPECT_FALSE(defaults.value().config_explicit);
   EXPECT_EQ(defaults.value().root_path, ".");
-  EXPECT_EQ(defaults.value().threads, 0);
+  EXPECT_EQ(defaults.value().threads, 2);
   EXPECT_FALSE(defaults.value().port.has_value());
   const auto full = parse_args(
       {"ronfire", "/tmp/a.sock", "--config=/x.conf", "--root", "/srv"});

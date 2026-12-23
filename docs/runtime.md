@@ -12,19 +12,18 @@ coroutines for one connection stay on the same worker for its whole lifetime.
 
 1. [`main()`](../src/main.cpp) calls `block_on(run(args))`. `block_on` installs
    an `EventLoop` on the calling thread and starts the main server task.
-2. The server task creates an `EventLoopPool` with one worker thread per loop,
-   binds its Unix socket or TCP listener plus an optional plaintext listener,
-   and starts the configuration watcher on the main loop.
-3. The main loop awaits `accept_once()` independently for each listener. If a
-   listener has no queued connection, that loop suspends until the listener
-   becomes readable.
-4. For each accepted socket, the server takes the current
-   [configuration snapshot](plugins.md#live-reload) and submits a connection
-   task to `EventLoopPool::spawn()`, which picks the next worker in round-robin
-   order. `EventLoop::schedule()` queues the task under a mutex and writes one
-   byte to a non-blocking wake pipe so the worker's `poll()` or native queue
-   wakes immediately. When the task suspends or finishes, the accept loop can
-   continue.
+2. The server task creates an `EventLoopPool` with one worker thread per loop
+   and binds its Unix socket or TCP listener plus an optional plaintext
+   listener.
+3. Each worker runs an `AcceptLoop` for every listener. All workers watch the
+   same non-blocking listening descriptor and race on `accept()`, so the kernel
+   distributes incoming connections without a central acceptor or a
+   cross-thread handoff. A readiness wake drains up to four queued connections
+   per loop and takes one configuration snapshot for the batch.
+4. The accepting worker spawns the connection task directly on its own loop.
+   `EventLoop::schedule()` and its wake pipe remain available for submitting
+   tasks to a specific loop from another thread. The main thread keeps running
+   the configuration watcher.
 5. For HTTP/1.x the connection task reads one request, dispatches it to a plugin or the
    static file handler, and sends the response. Requests on a persistent
    connection are handled in order. While a socket operation waits for

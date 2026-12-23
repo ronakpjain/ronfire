@@ -35,7 +35,7 @@ struct Args {
   std::optional<std::string> tls_cert_path;      ///< PEM certificate chain for HTTPS.
   std::optional<std::string> tls_key_path;       ///< PEM private key for HTTPS.
   std::vector<TlsIdentityArgs> tls_identities;   ///< Explicit SNI identities.
-  int threads = 0;                               ///< Worker count, 0 = auto.
+  int threads = 2;                               ///< Worker count, 0 = auto.
 };
 
 /**
@@ -66,8 +66,9 @@ struct Args {
  * as TLS identities and must each be covered by a configured certificate at
  * startup.
  *
- * @c --threads sets the number of event-loop worker threads. Zero (the
- * default) uses the hardware concurrency, and one keeps a single worker.
+ * @c --threads sets the number of event-loop worker threads. The default is
+ * two; zero uses the hardware concurrency (capped at 32), and one keeps a
+ * single worker.
  *
  * @param args Process arguments, with the program name at index zero when present.
  * @return Parsed options, or an error explaining an unknown option, missing

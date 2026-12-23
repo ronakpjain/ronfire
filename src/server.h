@@ -46,9 +46,10 @@ runtime::Task<void> serve_http1(int fd, struct ssl_st* ssl,
  * Validates TLS identities, redirect policy, routes and the document root
  * before accepting connections. Both TCP listeners must bind when a separate
  * plaintext port is requested. Each detached connection retains the route
- * and document-root snapshot current at accept time and runs on one worker
- * event loop from an `EventLoopPool` sized by `--threads`. The configuration
- * watcher publishes successful reloads for subsequent connections.
+ * and document-root snapshot current at accept time. Workers accept directly
+ * from the shared listeners on their own event loops from an `EventLoopPool`
+ * sized by `--threads`. The configuration watcher publishes successful reloads
+ * for subsequent connections.
  *
  * @param args Process arguments including the program name.
  * @return The main server task, which normally runs for the process lifetime.
