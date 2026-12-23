@@ -468,13 +468,21 @@ void EventLoop::on_uring_complete(std::uint64_t id, int res) {
   if (it == uring_ops_.end()) return;
   UringOp op = std::move(it->second);
   uring_ops_.erase(it);
+  if (!op.is_timeout && op.fd >= 0 && op.done == nullptr) {
+    // IORING_OP_POLL_ADD is level-triggered; remove it once consumed.
+    uring_->submit_poll_remove(id, next_uring_id_++);
+  }
   if (op.done != nullptr) {
     if (op.done->exchange(true)) return;
     for (auto sibling : op.siblings) {
       const auto sib = uring_ops_.find(sibling);
-      if (sib != uring_ops_.end() && sib->second.is_timeout) {
-        // Cancel the kernel hrtimer, not just our registration.
-        uring_->submit_timeout_remove(sibling, next_uring_id_++);
+      if (sib != uring_ops_.end()) {
+        // Cancel the remaining kernel request, not just our registration.
+        if (sib->second.is_timeout) {
+          uring_->submit_timeout_remove(sibling, next_uring_id_++);
+        } else if (sib->second.fd >= 0) {
+          uring_->submit_poll_remove(sibling, next_uring_id_++);
+        }
       }
       uring_ops_.erase(sibling);
     }

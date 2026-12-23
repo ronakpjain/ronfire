@@ -49,6 +49,8 @@ class UringQueue {
                       std::uint64_t user_data);
   /// @brief Cancels a previously submitted io_uring timeout by user_data.
   bool submit_timeout_remove(std::uint64_t target_id, std::uint64_t user_data);
+  /// @brief Removes a level-triggered io_uring poll request by user_data.
+  bool submit_poll_remove(std::uint64_t target_id, std::uint64_t user_data);
 
   /**
    * @brief Submits queued SQEs and reaps completions.
