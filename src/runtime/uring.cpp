@@ -45,15 +45,15 @@ bool UringQueue::init() {
   fd_ = static_cast<int>(::syscall(SYS_io_uring_setup, kEntries, &params));
   if (fd_ < 0) return false;
   sq_ring_size_ = params.sq_off.array + params.sq_entries * sizeof(std::uint32_t);
-  cq_ring_size_ = params.cq_off.cqes + params.cq_entries * sizeof(io_uring_cqe);
+  cq_ring_size_ = params.cq_off.cqes + params.cq_entries * sizeof(::io_uring_cqe);
   sq_ring_ = ::mmap(nullptr, sq_ring_size_, PROT_READ | PROT_WRITE,
                     MAP_SHARED | MAP_POPULATE, fd_, IORING_OFF_SQ_RING);
   if (sq_ring_ == MAP_FAILED) return false;
   cq_ring_ = ::mmap(nullptr, cq_ring_size_, PROT_READ | PROT_WRITE,
                     MAP_SHARED | MAP_POPULATE, fd_, IORING_OFF_CQ_RING);
   if (cq_ring_ == MAP_FAILED) return false;
-  sqes_ = static_cast<io_uring_sqe*>(
-      ::mmap(nullptr, params.sq_entries * sizeof(io_uring_sqe),
+  sqes_ = static_cast<::io_uring_sqe*>(
+      ::mmap(nullptr, params.sq_entries * sizeof(::io_uring_sqe),
              PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd_,
              IORING_OFF_SQES));
   if (sqes_ == MAP_FAILED) return false;
@@ -64,7 +64,7 @@ bool UringQueue::init() {
       static_cast<const char*>(sq_ring_) + params.sq_off.ring_mask);
   cq_mask_ = *reinterpret_cast<const std::uint32_t*>(
       static_cast<const char*>(cq_ring_) + params.sq_off.ring_mask);
-  cqes_ = reinterpret_cast<io_uring_cqe*>(
+  cqes_ = reinterpret_cast<::io_uring_cqe*>(
       static_cast<char*>(cq_ring_) + params.cq_off.cqes);
   sq_head_off_ = params.sq_off.head;
   sq_tail_off_ = params.sq_off.tail;
@@ -74,17 +74,17 @@ bool UringQueue::init() {
 }
 
 UringQueue::~UringQueue() {
-  if (sqes_ != nullptr) ::munmap(sqes_, kEntries * sizeof(io_uring_sqe));
+  if (sqes_ != nullptr) ::munmap(sqes_, kEntries * sizeof(::io_uring_sqe));
   if (cq_ring_ != nullptr) ::munmap(cq_ring_, cq_ring_size_);
   if (sq_ring_ != nullptr) ::munmap(sq_ring_, sq_ring_size_);
   if (fd_ >= 0) ::close(fd_);
 }
 
-struct io_uring_sqe* UringQueue::next_sqe() {
+::io_uring_sqe* UringQueue::next_sqe() {
   const std::uint32_t head = load_u32(sq_ring_, sq_head_off_);
   const std::uint32_t tail = load_u32(sq_ring_, sq_tail_off_);
   if (tail - head >= sq_mask_ + 1) return nullptr;
-  struct io_uring_sqe* sqe = &sqes_[tail & sq_mask_];
+  ::io_uring_sqe* sqe = &sqes_[tail & sq_mask_];
   std::memset(sqe, 0, sizeof(*sqe));
   return sqe;
 }

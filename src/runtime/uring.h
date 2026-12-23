@@ -14,7 +14,8 @@
 #include <memory>
 #include <unordered_map>
 
-#include "runtime/loop.h"
+struct io_uring_sqe;
+struct io_uring_cqe;
 
 namespace ronfire::runtime {
 
@@ -57,14 +58,14 @@ class UringQueue {
  private:
   UringQueue() = default;
   bool init();
-  struct io_uring_sqe* next_sqe();
+  ::io_uring_sqe* next_sqe();
   void commit_sqe();
 
   int fd_ = -1;
   void* sq_ring_ = nullptr;
   void* cq_ring_ = nullptr;
-  struct io_uring_sqe* sqes_ = nullptr;
-  struct io_uring_cqe* cqes_ = nullptr;
+  ::io_uring_sqe* sqes_ = nullptr;
+  ::io_uring_cqe* cqes_ = nullptr;
   std::uint32_t* sq_array_ = nullptr;
   std::uint32_t sq_mask_ = 0;
   std::uint32_t cq_mask_ = 0;
