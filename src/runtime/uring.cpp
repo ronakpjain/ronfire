@@ -139,7 +139,7 @@ bool UringQueue::submit_timeout(std::chrono::steady_clock::time_point deadline,
                                 std::uint64_t user_data) {
   auto* sqe = next_sqe();
   if (!sqe) return false;
-  const auto remaining = deadline - Clock::now();
+  const auto remaining = deadline - std::chrono::steady_clock::now();
   const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(remaining);
   struct timespec spec{};
   spec.tv_sec = static_cast<time_t>(std::chrono::duration_cast<std::chrono::seconds>(ns).count());
