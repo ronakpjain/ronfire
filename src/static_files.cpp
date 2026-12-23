@@ -82,7 +82,11 @@ bool IsRegularFile(const std::string& path) {
 
 /** @brief Full file response with metadata for reuse checks. */
 struct CachedResponse {
-  HttpResponse response; ///< Unfinalized response containing the full file body.
+  std::shared_ptr<const std::string> wire;
+  std::string headers;
+  CachePolicy policy;
+  bool etag = false;
+  bool last_modified = false;
   timespec mtime{};       ///< Modification timestamp observed at lookup.
   off_t size = 0;         ///< File size observed at lookup in bytes.
 };
@@ -110,10 +114,14 @@ std::unordered_map<std::string, CachedResponse>& ResponseCache() {
  * @param info Current file metadata.
  * @return Whether both size and modification timestamp match.
  */
-bool CacheValid(const CachedResponse& entry, const struct stat& info) {
+bool CacheValid(const CachedResponse& entry, const struct stat& info,
+                const StaticCacheRule& rule) {
   const timespec mtime = MtimeOf(info);
   return entry.size == info.st_size && entry.mtime.tv_sec == mtime.tv_sec &&
-         entry.mtime.tv_nsec == mtime.tv_nsec;
+         entry.mtime.tv_nsec == mtime.tv_nsec && entry.policy == rule.policy &&
+         entry.etag == rule.etag && entry.last_modified == rule.last_modified &&
+         (!rule.memory_max_bytes ||
+          static_cast<std::size_t>(info.st_size) <= *rule.memory_max_bytes);
 }
 
 /**
@@ -469,8 +477,14 @@ HttpResponse BuildFileResponse(const std::string& full_path,
   auto& cache = ResponseCache();
   if (rule.memory) {
     const auto it = cache.find(full_path);
-    if (it != cache.end() && CacheValid(it->second, info)) {
-      return it->second.response;
+    if (it != cache.end() && CacheValid(it->second, info, rule)) {
+      // HEAD, ranges and HTTP/2 need an independently mutable response.
+      HttpResponse response;
+      response.status = "HTTP/1.1 200 OK\r\n";
+      response.headers = it->second.headers;
+      const auto& wire = *it->second.wire;
+      response.body.assign(wire.end() - info.st_size, wire.end());
+      return response;
     }
   }
   const int fd = ::open(full_path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -512,13 +526,24 @@ HttpResponse BuildFileResponse(const std::string& full_path,
     }
   }
   response.headers += "\r\n";
-  response.body = contents;
+  response.body = std::move(contents);
   const bool within_limit =
       !rule.memory_max_bytes.has_value() ||
-      contents.size() <= *rule.memory_max_bytes;
-  if (rule.memory && within_limit) {
+      response.body.size() <= *rule.memory_max_bytes;
+  if (rule.memory && within_limit &&
+      response.body.size() == static_cast<std::size_t>(info.st_size)) {
     CachedResponse entry;
-    entry.response = response;
+    auto wire = std::make_shared<std::string>();
+    wire->reserve(response.status.size() + 24 + response.headers.size() +
+                  response.body.size());
+    wire->append(response.status).append("Connection: keep-alive\r\n");
+    wire->append(response.headers);
+    wire->append(response.body.begin(), response.body.end());
+    entry.wire = std::move(wire);
+    entry.headers = response.headers;
+    entry.policy = rule.policy;
+    entry.etag = rule.etag;
+    entry.last_modified = rule.last_modified;
     entry.mtime = MtimeOf(info);
     entry.size = info.st_size;
     cache[full_path] = std::move(entry);
@@ -543,6 +568,26 @@ HttpResponse generate_response(const std::string& full_path) {
 
 void clear_static_cache() { ResponseCache().clear(); }
 
+std::shared_ptr<const std::string> DocumentRoot::cached_get(
+    const HttpRequest& request) const {
+  if (request.method != "GET" || request.range.kind != RequestRange::Kind::None)
+    return {};
+  const auto path = cache_.find(request.path);
+  if (path == cache_.end()) return {};
+  const auto& rule = cache_config_.Match(request.path);
+  if (!rule.memory || (rule.etag && request.header("If-None-Match")) ||
+      (rule.last_modified && request.header("If-Modified-Since")))
+    return {};
+  const auto& responses = ResponseCache();
+  const auto found = responses.find(path->second);
+  if (found == responses.end()) return {};
+  struct stat info {};
+  if (::stat(path->second.c_str(), &info) != 0 || !S_ISREG(info.st_mode) ||
+      !CacheValid(found->second, info, rule))
+    return {};
+  return found->second.wire;
+}
+
 HttpResponse serve_static_request(const HttpRequest& request,
                                   const DocumentRoot& document_root) {
   const auto full_path = document_root.resolve(request.path);
@@ -561,7 +606,11 @@ HttpResponse serve_static_request(const HttpRequest& request,
   if (IsNotModified(request, info, etag, last_modified)) {
     return finalize_response(NotModifiedResponse(rule, info), request);
   }
-  return finalize_response(BuildFileResponse(*full_path, info, rule), request);
+  auto response = BuildFileResponse(*full_path, info, rule);
+  // BuildFileResponse already supplies Content-Length and Accept-Ranges.
+  if (request.method == "GET" && request.range.kind == RequestRange::Kind::None)
+    return response;
+  return finalize_response(std::move(response), request);
 }
 
 std::string guess_mime_type(const std::string& path) {

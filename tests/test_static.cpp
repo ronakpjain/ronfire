@@ -19,6 +19,44 @@ void WriteFile(const std::filesystem::path& path, const std::string& text) {
   out << text;
 }
 
+TEST(Static, CachedGetPinsWireAndHonorsPolicy) {
+  namespace fs = std::filesystem;
+  const auto base = fs::temp_directory_path() /
+                    ("ronfire-wire-" + std::to_string(::getpid()));
+  fs::create_directories(base);
+  WriteFile(base / "index.html", "first");
+  ronfire::StaticCacheConfig config;
+  config.defaults.etag = true;
+  auto root = ronfire::DocumentRoot::make(base.string(), std::nullopt, config);
+  ASSERT_TRUE(root.has_value());
+  const auto get = parse_http_request("GET / HTTP/1.1\r\n\r\n").value();
+  const auto response = ronfire::serve_static_request(get, root.value());
+  const auto wire = root.value().cached_get(get);
+  ASSERT_NE(wire, nullptr);
+  EXPECT_EQ(*wire, response.status + "Connection: keep-alive\r\n" +
+                       response.headers + "first");
+  for (const auto* request : {"HEAD / HTTP/1.1\r\n\r\n",
+                              "GET / HTTP/1.1\r\nRange: bytes=1-2\r\n\r\n",
+                              "GET / HTTP/1.1\r\nIf-None-Match: *\r\n\r\n"}) {
+    EXPECT_FALSE(root.value().cached_get(parse_http_request(request).value()));
+  }
+  config.defaults.memory_max_bytes = 1;
+  auto limited = ronfire::DocumentRoot::make(base.string(), std::nullopt, config);
+  ASSERT_TRUE(limited.has_value());
+  ASSERT_TRUE(limited.value().resolve("/"));
+  EXPECT_FALSE(limited.value().cached_get(get));
+  WriteFile(base / "index.html", "second");
+  EXPECT_FALSE(root.value().cached_get(get));
+  ronfire::serve_static_request(get, root.value());
+  const auto updated = root.value().cached_get(get);
+  ASSERT_NE(updated, nullptr);
+  ronfire::clear_static_cache();
+  EXPECT_FALSE(root.value().cached_get(get));
+  EXPECT_TRUE(wire->ends_with("\r\n\r\nfirst"));
+  EXPECT_TRUE(updated->ends_with("\r\n\r\nsecond"));
+  fs::remove_all(base);
+}
+
 /** @brief Applies configured cache headers by path and extension. */
 TEST(Static, ConfiguredCacheHeaders) {
   namespace fs = std::filesystem;

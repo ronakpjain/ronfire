@@ -19,6 +19,7 @@ namespace ronfire {
  * rejected by the configuration parser rather than here.
  */
 struct CachePolicy {
+  bool operator==(const CachePolicy&) const = default;
   std::optional<std::uint64_t> max_age;        ///< Freshness lifetime in seconds.
   std::optional<std::uint64_t> s_maxage;       ///< Shared-cache lifetime in seconds.
   std::optional<std::uint64_t> stale_while_revalidate; ///< Background refresh window.

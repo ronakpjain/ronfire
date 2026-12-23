@@ -164,8 +164,8 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
   const std::string peer_ip =
       routes.observer_count() == 0 ? std::string() : peer_ip_address(fd);
   for (;;) {
-    auto deadline = runtime::Clock::now() + kRequestIdleTimeout;
     const auto read_started = runtime::Clock::now();
+    auto deadline = read_started + kRequestIdleTimeout;
     auto request =
         co_await reader.read_next(deadline, RequestBodyPolicy::Allow);
     if (!request.has_value()) {
@@ -333,8 +333,44 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
       }
     }
 
-    PluginDispatchResult result = co_await handle_request_result(
-        parsed, routes, document_root, cache);
+    // Route and framing checks above must precede any static cache lookup.
+    // Keep the immutable buffer alive even if a reload invalidates the cache
+    // while the socket is waiting for space.
+    if (!handler && keep_alive) {
+      if (auto wire = document_root.cached_get(parsed)) {
+        ObserveResponse(routes, &parsed, parsed.version, 200, request_started,
+                        peer_ip);
+        // Most nonblocking HTTP writes complete without a suspension.
+        std::size_t offset = 0;
+        if (!ssl) {
+          const auto n = ::write(fd, wire->data(), wire->size());
+          if (n > 0) {
+            offset = static_cast<std::size_t>(n);
+            if (offset == wire->size()) continue;
+          } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK &&
+                               errno != EINTR)) {
+            logger.log("Failed to write cached static response");
+            break;
+          }
+        }
+        auto sent = ssl ? co_await tls_write_all(ssl, fd, wire->data(),
+                                                 wire->size(), std::nullopt)
+                        : co_await runtime::write_all(fd, wire->data() + offset,
+                                                     wire->size() - offset,
+                                                     std::nullopt);
+        if (!sent.has_value() || !sent.value()) {
+          logger.log("Failed to write cached static response");
+          break;
+        }
+        continue;
+      }
+    }
+    PluginDispatchResult result;
+    if (handler) {
+      result = co_await handle_request_result(parsed, routes, document_root, cache);
+    } else {
+      result.response = serve_static_request(parsed, document_root);
+    }
     if (result.upgrade.has_value()) {
       UpgradeHandoff& handoff = *result.upgrade;
       ObserveResponse(routes, &parsed, parsed.version,

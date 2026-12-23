@@ -810,6 +810,7 @@ std::optional<std::shared_ptr<PluginHandler>> RouteConfig::route_for(
 
 std::optional<std::shared_ptr<PluginHandler>> RouteConfig::match_for(
     const std::string& path, const std::string& authority) const {
+  if (exact_routes_.empty() && prefix_routes_.empty()) return std::nullopt;
   const auto request_host = normalize_authority_host(authority);
   const RegisteredRoute* best = nullptr;
   for (const auto& route : exact_routes_) {

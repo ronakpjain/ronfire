@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -59,6 +60,10 @@ class DocumentRoot {
    *       paths with no cached mapping go through filesystem resolution.
    */
   std::optional<std::string> resolve(const std::string& path) const;
+
+  /// A complete HTTP/1.x keep-alive reply, pinned across asynchronous writes.
+  /// Returns null on misses and for requests requiring response finalization.
+  std::shared_ptr<const std::string> cached_get(const HttpRequest& request) const;
 
   /** @return The static cache policy used for responses from this root. */
   const StaticCacheConfig& cache_config() const { return cache_config_; }
