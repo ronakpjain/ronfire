@@ -4,12 +4,62 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace ronfire {
+
+namespace cache_detail {
+
+/** @return @p value folded to lowercase when it is an ASCII uppercase letter. */
+inline char CacheLowerAscii(char value) {
+  return (value >= 'A' && value <= 'Z')
+             ? static_cast<char>(value + ('a' - 'A'))
+             : value;
+}
+
+/**
+ * @brief Tests a path slice against an extension without constructing a suffix.
+ * @param path Start of the path slice of length @p text.size().
+ * @param text Extension text.
+ * @return Whether both strings match after ASCII case folding.
+ */
+inline bool CacheEqualsIgnoreCase(const char* path, const std::string& text) {
+  if (text.empty()) return true;
+  if (path[0] != text[0] &&
+      CacheLowerAscii(path[0]) != CacheLowerAscii(text[0])) {
+    return false;
+  }
+  if (std::memcmp(path, text.data(), text.size()) == 0) return true;
+  for (std::size_t i = 1; i < text.size(); ++i) {
+    if (CacheLowerAscii(path[i]) != CacheLowerAscii(text[i])) return false;
+  }
+  return true;
+}
+
+/** @brief Per-path offsets shared by every static rule match for that path. */
+struct StaticPathContext {
+  explicit StaticPathContext(const std::string& path)
+      : data(path.data()), size(path.size()) {
+    const std::size_t dot = path.rfind('.');
+    if (dot != std::string::npos) {
+      has_extension = true;
+      extension_offset = dot + 1;
+      extension_size = size - extension_offset;
+    }
+  }
+
+  const char* data;
+  std::size_t size;
+  std::size_t extension_offset = 0;
+  std::size_t extension_size = 0;
+  bool has_extension = false;
+};
+
+}  // namespace cache_detail
 
 /**
  * @brief Cache-Control directives produced for a buffered response.
@@ -46,27 +96,33 @@ struct CachePolicy {
    * @return Comma-separated directives, or an empty string for an empty policy.
    */
   std::string CacheControlValue() const {
-    std::vector<std::string> parts;
-    if (public_cache) parts.emplace_back("public");
-    if (private_cache) parts.emplace_back("private");
-    if (no_store) parts.emplace_back("no-store");
-    if (no_cache) parts.emplace_back("no-cache");
-    if (must_revalidate) parts.emplace_back("must-revalidate");
-    if (proxy_revalidate) parts.emplace_back("proxy-revalidate");
-    if (max_age.has_value()) parts.push_back("max-age=" + std::to_string(*max_age));
-    if (s_maxage.has_value()) parts.push_back("s-maxage=" + std::to_string(*s_maxage));
-    if (immutable) parts.emplace_back("immutable");
+    if (empty()) return {};
+    std::string value;
+    value.reserve(96);
+    const auto append_directive = [&value](const char* directive) {
+      if (!value.empty()) value += ", ";
+      value += directive;
+    };
+    const auto append_numeric = [&value](const char* directive,
+                                         std::uint64_t number) {
+      if (!value.empty()) value += ", ";
+      value += directive;
+      value += std::to_string(number);
+    };
+    if (public_cache) append_directive("public");
+    if (private_cache) append_directive("private");
+    if (no_store) append_directive("no-store");
+    if (no_cache) append_directive("no-cache");
+    if (must_revalidate) append_directive("must-revalidate");
+    if (proxy_revalidate) append_directive("proxy-revalidate");
+    if (max_age.has_value()) append_numeric("max-age=", *max_age);
+    if (s_maxage.has_value()) append_numeric("s-maxage=", *s_maxage);
+    if (immutable) append_directive("immutable");
     if (stale_while_revalidate.has_value()) {
-      parts.push_back("stale-while-revalidate=" +
-                      std::to_string(*stale_while_revalidate));
+      append_numeric("stale-while-revalidate=", *stale_while_revalidate);
     }
     if (stale_if_error.has_value()) {
-      parts.push_back("stale-if-error=" + std::to_string(*stale_if_error));
-    }
-    std::string value;
-    for (const auto& part : parts) {
-      if (!value.empty()) value += ", ";
-      value += part;
+      append_numeric("stale-if-error=", *stale_if_error);
     }
     return value;
   }
@@ -93,44 +149,64 @@ struct StaticCacheRule {
    * @return Whether this rule's selectors match the path.
    */
   bool Matches(const std::string& path) const {
-    if (prefix.has_value()) {
-      const std::string& value = *prefix;
-      if (value == "/") {
-        if (path.empty() || path.front() != '/') return false;
-      } else if (path != value) {
-        if (path.size() <= value.size() ||
-            path.compare(0, value.size(), value) != 0 ||
-            path[value.size()] != '/') {
-          return false;
-        }
-      }
-    }
-    if (!extensions.empty()) {
-      bool found = false;
-      for (const auto& extension : extensions) {
-        const std::string suffix = "." + extension;
-        if (path.size() < suffix.size()) continue;
-        const std::size_t offset = path.size() - suffix.size();
-        bool equal = true;
-        for (std::size_t i = 0; i < suffix.size(); ++i) {
-          char a = path[offset + i];
-          char b = suffix[i];
-          if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + ('a' - 'A'));
-          if (b >= 'A' && b <= 'Z') b = static_cast<char>(b + ('a' - 'A'));
-          if (a != b) {
-            equal = false;
-            break;
-          }
-        }
-        if (equal) {
-          found = true;
-          break;
-        }
-      }
-      if (!found) return false;
-    }
-    return true;
+    const cache_detail::StaticPathContext context(path);
+    return MatchesWithContext(path, context);
   }
+
+ private:
+  /**
+   * @param path Query-free request path.
+   * @param path_size Size of @p path.
+   * @return Whether the configured prefix matches on a segment boundary.
+   */
+  bool PrefixMatches(const char* path, std::size_t path_size) const {
+    if (!prefix.has_value()) return true;
+    const std::string& value = *prefix;
+    if (value.size() == 1 && value[0] == '/') {
+      return path_size != 0 && path[0] == '/';
+    }
+    const std::size_t prefix_size = value.size();
+    if (path_size < prefix_size) return false;
+    if (prefix_size != 0 &&
+        (path[0] != value[0] ||
+         (prefix_size > 1 &&
+          path[prefix_size - 1] != value[prefix_size - 1]) ||
+         std::memcmp(path, value.data(), prefix_size) != 0)) {
+      return false;
+    }
+    return path_size == prefix_size || path[prefix_size] == '/';
+  }
+
+  /**
+   * @param path Query-free request path.
+   * @param context Precomputed path length and final extension offsets.
+   * @return Whether the configured selectors match the path.
+   */
+  bool MatchesWithContext(const std::string& path,
+                          const cache_detail::StaticPathContext& context) const {
+    if (!PrefixMatches(path.data(), path.size())) return false;
+    if (extensions.empty()) return true;
+    if (!context.has_extension) return false;
+    for (const auto& extension : extensions) {
+      if (extension.size() == context.extension_size) {
+        if (cache_detail::CacheEqualsIgnoreCase(
+                context.data + context.extension_offset, extension)) {
+          return true;
+        }
+        continue;
+      }
+      const std::size_t suffix_size = extension.size() + 1;
+      if (context.size < suffix_size) continue;
+      const std::size_t dot = context.size - suffix_size;
+      if (context.data[dot] != '.') continue;
+      if (cache_detail::CacheEqualsIgnoreCase(context.data + dot + 1, extension)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  friend struct StaticCacheConfig;
 };
 
 /** @brief Default policy plus ordered static-file rule overrides. */
@@ -143,8 +219,9 @@ struct StaticCacheConfig {
    * @return The first matching rule, or the default policy.
    */
   const StaticCacheRule& Match(const std::string& path) const {
+    const cache_detail::StaticPathContext context(path);
     for (const auto& rule : rules) {
-      if (rule.Matches(path)) return rule;
+      if (rule.MatchesWithContext(path, context)) return rule;
     }
     return defaults;
   }
