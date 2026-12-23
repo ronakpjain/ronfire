@@ -7,6 +7,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -14,6 +15,11 @@
 #include "tls_io.h"
 
 namespace ronfire {
+
+namespace http_internal {
+runtime::Expected<HttpRequest, RequestReadError> ParseRequestBlock(
+    std::string_view bytes, RequestBodyPolicy policy);
+}  // namespace http_internal
 
 using http_internal::kTerminator;
 using http_internal::ToLowerAscii;
@@ -60,14 +66,16 @@ BufferedReader::read_next(std::optional<runtime::TimePoint> deadline,
                           RequestBodyPolicy policy) {
   using Result =
       runtime::Expected<std::optional<HttpRequest>, RequestReadError>;
+  std::size_t scan_from = 0;
   for (;;) {
     // Count the terminating blank line toward the header budget.
-    const std::size_t pos = buffer_.find(kTerminator);
+    const std::size_t pos = buffer_.find(kTerminator, scan_from);
     if (pos != std::string::npos &&
         pos + kTerminator.size() <= kMaxRequestHeaderBytes) {
-      const std::string block = buffer_.substr(0, pos + kTerminator.size());
-      buffer_.erase(0, pos + kTerminator.size());
-      auto parsed = parse_http_request(block, policy);
+      const std::size_t block_size = pos + kTerminator.size();
+      auto parsed = http_internal::ParseRequestBlock(
+          std::string_view(buffer_.data(), block_size), policy);
+      buffer_.erase(0, block_size);
       if (parsed.has_value()) {
         co_return Result::ok(
             std::optional<HttpRequest>(std::move(parsed.value())));
@@ -95,7 +103,11 @@ BufferedReader::read_next(std::optional<runtime::TimePoint> deadline,
       co_return Result::fail(RequestReadError::malformed(
           "connection closed before request headers completed"));
     }
+    const std::size_t before = buffer_.size();
     buffer_.append(chunk, static_cast<std::size_t>(got.value()));
+    scan_from = before > kTerminator.size() - 1
+                    ? before - (kTerminator.size() - 1)
+                    : 0;
   }
 }
 
@@ -167,7 +179,11 @@ BufferedReader::read_exact(std::uint64_t count,
     const std::uint64_t take = std::min<std::uint64_t>(count, buffer_.size());
     out.insert(out.end(), buffer_.begin(),
                buffer_.begin() + static_cast<std::ptrdiff_t>(take));
-    buffer_.erase(0, static_cast<std::size_t>(take));
+    if (take == buffer_.size()) {
+      buffer_.clear();
+    } else {
+      buffer_.erase(0, static_cast<std::size_t>(take));
+    }
     count -= take;
   }
   co_return Result::ok(true);
@@ -188,6 +204,7 @@ BufferedReader::read_body(const HttpRequest& request, std::size_t max_bytes,
     if (length > static_cast<std::uint64_t>(max_bytes)) {
       co_return Result::fail(RequestBodyReadError::too_large());
     }
+    body.reserve(static_cast<std::size_t>(length));
     auto got = co_await read_exact(length, body, deadline);
     if (!got.has_value()) {
       co_return Result::fail(got.error());
