@@ -135,7 +135,8 @@ bool UringQueue::submit_poll(int fd, short events, std::uint64_t user_data) {
   return true;
 }
 
-bool UringQueue::submit_timeout(TimePoint deadline, std::uint64_t user_data) {
+bool UringQueue::submit_timeout(std::chrono::steady_clock::time_point deadline,
+                                std::uint64_t user_data) {
   auto* sqe = next_sqe();
   if (!sqe) return false;
   const auto remaining = deadline - Clock::now();

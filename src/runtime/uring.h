@@ -7,6 +7,7 @@
 #include <sys/uio.h>
 #include <time.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -42,7 +43,8 @@ class UringQueue {
   bool submit_writev(int fd, const struct iovec* iov, int count,
                      std::uint64_t user_data);
   bool submit_poll(int fd, short events, std::uint64_t user_data);
-  bool submit_timeout(TimePoint deadline, std::uint64_t user_data);
+  bool submit_timeout(std::chrono::steady_clock::time_point deadline,
+                      std::uint64_t user_data);
 
   /**
    * @brief Submits queued SQEs and reaps completions.
