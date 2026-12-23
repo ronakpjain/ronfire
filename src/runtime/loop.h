@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <coroutine>
 #include <memory>
 #include <mutex>
@@ -154,10 +155,6 @@ class EventLoop {
   /// @brief Submits an io_uring vectored write on behalf of a coroutine.
   bool submit_uring_writev(int fd, const struct iovec* iov, int count,
                            std::coroutine_handle<> handle, int* result);
-  /// @brief Submits an io_uring readiness wait for a suspended coroutine.
-  void submit_uring_poll(int fd, short events,
-                         std::coroutine_handle<> handle, WaiterState* state,
-                         std::shared_ptr<WaiterState> owner);
 #endif
 
   /** @return The current thread's event loop, or @c nullptr if none is installed. */
@@ -238,6 +235,11 @@ class EventLoop {
   void wait_uring(int timeout_ms);
   /** @brief Dispatches one io_uring completion to its suspended coroutine. */
   void on_uring_complete(std::uint64_t id, int res);
+  /// @brief Registers a logical wait (descriptors and optional deadline) in uring.
+  bool submit_uring_wait(const std::vector<FdWatch>& watches,
+                         std::optional<TimePoint> deadline,
+                         std::coroutine_handle<> handle, WaiterState* state,
+                         std::shared_ptr<WaiterState> owner);
   /** @brief Registers a deadline for an in-flight uring read operation. */
   void add_uring_deadline(std::uint64_t id, TimePoint deadline,
                           std::coroutine_handle<> handle, int* result,
@@ -294,6 +296,8 @@ class EventLoop {
     bool has_deadline = false;
     bool settled = false;
     bool is_timeout = false; ///< Came from an IORING_OP_TIMEOUT SQE.
+    std::vector<std::uint64_t> siblings; ///< Paired SQEs for one logical wait.
+    std::shared_ptr<std::atomic<bool>> done; ///< First completion wins.
   };
   std::unique_ptr<UringQueue> uring_; ///< Linux io_uring backend, if available.
   std::unordered_map<std::uint64_t, UringOp> uring_ops_; ///< Live operations.

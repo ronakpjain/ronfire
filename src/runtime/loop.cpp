@@ -192,25 +192,9 @@ EventLoop::Waiter& EventLoop::acquire(std::coroutine_handle<> handle,
 void EventLoop::add_waiter(int fd, short events, std::coroutine_handle<> handle,
                            std::optional<TimePoint> deadline, WaiterState& state) {
 #if defined(__linux__)
-  if (uring_) {
-    if (fd < 0 && deadline.has_value()) {
-      const auto id = next_uring_id_++;
-      if (uring_->submit_timeout(*deadline, id)) {
-        uring_ops_.emplace(id, UringOp{handle, nullptr, nullptr, &state, {}, -1,
-                                       {}, false, false, true});
-        return;
-      }
-    }
-    if (fd >= 0) {
-      // Timed descriptor waits use the poll path so the shared timer heap
-      // can wake them without a paired io_uring timeout SQE.
-      if (deadline.has_value()) {
-        acquire(handle, deadline, state).first = {fd, events};
-      } else {
-        submit_uring_poll(fd, events, handle, &state, {});
-      }
-      return;
-    }
+  if (uring_ &&
+      submit_uring_wait({{fd, events}}, deadline, handle, &state, {})) {
+    return;
   }
 #endif
   acquire(handle, deadline, state).first = {fd, events};
@@ -220,14 +204,9 @@ void EventLoop::add_waiter(int fd, short events, std::coroutine_handle<> handle,
                            std::optional<TimePoint> deadline,
                            std::shared_ptr<WaiterState> state) {
 #if defined(__linux__)
-  if (uring_ && fd >= 0) {
-    if (deadline.has_value()) {
-      auto& waiter = acquire(handle, deadline, *state);
-      waiter.first = {fd, events};
-      waiter.owner = std::move(state);
-    } else {
-      submit_uring_poll(fd, events, handle, state.get(), std::move(state));
-    }
+  if (uring_ &&
+      submit_uring_wait({{fd, events}}, deadline, handle, state.get(),
+                        std::move(state))) {
     return;
   }
 #endif
@@ -240,6 +219,12 @@ void EventLoop::add_waiter_any(const std::vector<FdWatch>& watches,
                                std::coroutine_handle<> handle,
                                std::optional<TimePoint> deadline,
                                std::shared_ptr<WaiterState> state) {
+#if defined(__linux__)
+  if (uring_ && submit_uring_wait(watches, deadline, handle, state.get(),
+                                  std::move(state))) {
+    return;
+  }
+#endif
   auto& waiter = acquire(handle, deadline, *state);
   waiter.first = {};
   if (!watches.empty()) {
@@ -448,24 +433,40 @@ bool EventLoop::submit_uring_writev(int fd, const struct iovec* iov, int count,
   return true;
 }
 
-void EventLoop::submit_uring_poll(int fd, short events,
+bool EventLoop::submit_uring_wait(const std::vector<FdWatch>& watches,
+                                  std::optional<TimePoint> deadline,
                                   std::coroutine_handle<> handle,
                                   WaiterState* state,
                                   std::shared_ptr<WaiterState> owner) {
-  const auto id = next_uring_id_++;
-  if (uring_->submit_poll(fd, events, id)) {
+  std::vector<std::pair<std::uint64_t, int>> entries;
+  for (const auto watch : watches) {
+    if (watch.fd < 0) continue;
+    const auto id = next_uring_id_++;
+    if (!uring_->submit_poll(watch.fd, watch.events, id)) return false;
+    entries.emplace_back(id, watch.fd);
+  }
+  if (entries.empty() && !deadline.has_value()) return false;
+  if (deadline.has_value()) {
+    const auto id = next_uring_id_++;
+    if (!uring_->submit_timeout(*deadline, id)) return false;
+    entries.emplace_back(id, -1);
+  }
+  std::vector<std::uint64_t> ids;
+  ids.reserve(entries.size());
+  for (const auto& [id, fd] : entries) ids.push_back(id);
+  auto done = std::make_shared<std::atomic<bool>>(false);
+  for (std::size_t i = 0; i < entries.size(); ++i) {
     UringOp op;
     op.handle = handle;
     op.state = state;
-    op.owner = std::move(owner);
-    op.fd = fd;
-    uring_ops_.emplace(id, std::move(op));
-  } else {
-    // Ring full: fall back to the descriptor waiter path.
-    auto& waiter = acquire(handle, std::nullopt, *state);
-    waiter.first = {fd, events};
-    waiter.owner = std::move(owner);
+    op.owner = owner;
+    op.fd = entries[i].second;
+    op.is_timeout = entries[i].second < 0;
+    op.siblings = ids;
+    op.done = done;
+    uring_ops_.emplace(entries[i].first, std::move(op));
   }
+  return true;
 }
 
 void EventLoop::on_uring_complete(std::uint64_t id, int res) {
@@ -473,12 +474,20 @@ void EventLoop::on_uring_complete(std::uint64_t id, int res) {
   if (it == uring_ops_.end()) return;
   UringOp op = std::move(it->second);
   uring_ops_.erase(it);
+  if (op.done != nullptr) {
+    if (op.done->exchange(true)) return;
+    for (auto sibling : op.siblings) uring_ops_.erase(sibling);
+  }
   if (op.settled) return;
   op.settled = true;
   if (op.result != nullptr) *op.result = res;
   if (op.state != nullptr) {
-    op.state->ready_fd = op.is_timeout ? -1 : op.fd;
-    if (op.is_timeout) op.state->timed_out = true;
+    if (op.is_timeout) {
+      op.state->timed_out = true;
+      op.state->ready_fd = -1;
+    } else {
+      op.state->ready_fd = op.fd;
+    }
   }
   if (op.handle) settled_.push_back(op.handle);
 }
