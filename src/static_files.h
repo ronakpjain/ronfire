@@ -2,9 +2,11 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -86,10 +88,18 @@ class DocumentRoot {
   std::string canonical_root_; ///< Resolved boundary for static lookups.
   std::vector<std::string> denied_; ///< Canonical files excluded from serving.
   StaticCacheConfig cache_config_; ///< Ordered policies for request paths.
-  /// Guards cache_ across worker threads.
-  mutable std::mutex cache_mutex_;
-  /// Successful URL to canonical file mappings.
-  mutable std::unordered_map<std::string, std::string> cache_;
+  /** @brief One shard of the resolved-path cache. */
+  struct PathShard {
+    mutable std::shared_mutex mutex; ///< Guards entries.
+    std::unordered_map<std::string, std::string> entries; ///< Path to file.
+  };
+
+  /// Number of resolved-path shards.
+  static constexpr std::size_t kPathShards = 16;
+  /// Sharded successful URL to canonical file mappings.
+  mutable std::array<PathShard, kPathShards> cache_shards_;
+  /** @param path Request path. @return Shard owning its cached resolution. */
+  PathShard& path_shard(const std::string& path) const;
   /**
    * @brief Checks candidates without consulting or updating the cache.
    * @param path Query-free request path.

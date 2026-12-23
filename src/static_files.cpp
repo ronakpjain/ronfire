@@ -119,9 +119,18 @@ timespec MtimeOf(const struct stat& info) {
 #endif
 }
 
+/**
+ * @param key Cache key.
+ * @param shards Number of shards.
+ * @return Shard index for this key.
+ */
+std::size_t ShardIndex(const std::string& key, std::size_t shards) {
+  return std::hash<std::string>{}(key) % shards;
+}
+
 /** @brief One independent shard of the process-wide response cache. */
 struct CacheShard {
-  std::mutex mutex; ///< Guards entries.
+  mutable std::shared_mutex mutex; ///< Guards entries.
   std::unordered_map<std::string, CachedResponse> entries; ///< Cached by path.
 };
 
@@ -136,7 +145,7 @@ std::array<CacheShard, kCacheShards>& ResponseShards() {
 
 /** @param path Canonical file path. @return Shard owning this path. */
 CacheShard& ResponseShard(const std::string& path) {
-  return ResponseShards()[std::hash<std::string>{}(path) % kCacheShards];
+  return ResponseShards()[ShardIndex(path, kCacheShards)];
 }
 
 /**
@@ -418,36 +427,48 @@ runtime::Expected<DocumentRoot, std::string> DocumentRoot::make(
 }
 
 DocumentRoot::DocumentRoot(DocumentRoot&& other) {
-  std::lock_guard<std::mutex> guard(other.cache_mutex_);
   canonical_root_ = std::move(other.canonical_root_);
   denied_ = std::move(other.denied_);
   cache_config_ = std::move(other.cache_config_);
-  cache_ = std::move(other.cache_);
+  for (std::size_t i = 0; i < kPathShards; ++i) {
+    std::unique_lock<std::shared_mutex> guard(other.cache_shards_[i].mutex);
+    cache_shards_[i].entries = std::move(other.cache_shards_[i].entries);
+  }
 }
 
 DocumentRoot& DocumentRoot::operator=(DocumentRoot&& other) {
   if (this != &other) {
-    std::scoped_lock lock(cache_mutex_, other.cache_mutex_);
     canonical_root_ = std::move(other.canonical_root_);
     denied_ = std::move(other.denied_);
     cache_config_ = std::move(other.cache_config_);
-    cache_ = std::move(other.cache_);
+    for (std::size_t i = 0; i < kPathShards; ++i) {
+      std::unique_lock<std::shared_mutex> dst(cache_shards_[i].mutex);
+      std::unique_lock<std::shared_mutex> src(other.cache_shards_[i].mutex);
+      cache_shards_[i].entries = std::move(other.cache_shards_[i].entries);
+    }
   }
   return *this;
 }
 
+/** @param path Request path. @return Shard owning the cached resolution. */
+DocumentRoot::PathShard& DocumentRoot::path_shard(
+    const std::string& path) const {
+  return cache_shards_[ShardIndex(path, kPathShards)];
+}
+
 std::optional<std::string> DocumentRoot::resolve(const std::string& path) const {
+  auto& shard = path_shard(path);
   {
-    std::lock_guard<std::mutex> guard(cache_mutex_);
-    const auto cached = cache_.find(path);
-    if (cached != cache_.end()) {
+    std::shared_lock<std::shared_mutex> guard(shard.mutex);
+    const auto cached = shard.entries.find(path);
+    if (cached != shard.entries.end()) {
       return cached->second;
     }
   }
   const std::optional<std::string> resolved = ResolveOnce(path);
   if (resolved.has_value()) {
-    std::lock_guard<std::mutex> guard(cache_mutex_);
-    cache_.emplace(path, *resolved);
+    std::unique_lock<std::shared_mutex> guard(shard.mutex);
+    shard.entries.emplace(path, *resolved);
   }
   return resolved;
 }
@@ -668,7 +689,7 @@ HttpResponse BuildHeadOrRangeResponse(const std::string& full_path,
   std::optional<CachedResponse> cached;
   if (rule.memory) {
     auto& shard = ResponseShard(full_path);
-    std::lock_guard<std::mutex> guard(shard.mutex);
+    std::shared_lock<std::shared_mutex> guard(shard.mutex);
     const auto it = shard.entries.find(full_path);
     if (it != shard.entries.end() && CacheValid(it->second, info, rule)) {
       cached = it->second;
@@ -750,7 +771,7 @@ HttpResponse BuildFileResponse(const std::string& full_path,
                                const StaticCacheRule& rule) {
   auto& shard = ResponseShard(full_path);
   if (rule.memory) {
-    std::lock_guard<std::mutex> guard(shard.mutex);
+    std::shared_lock<std::shared_mutex> guard(shard.mutex);
     const auto it = shard.entries.find(full_path);
     if (it != shard.entries.end() && CacheValid(it->second, info, rule)) {
       // HEAD, ranges and HTTP/2 need an independently mutable response.
@@ -806,7 +827,7 @@ HttpResponse BuildFileResponse(const std::string& full_path,
     entry.last_modified = rule.last_modified;
     entry.mtime = MtimeOf(info);
     entry.size = info.st_size;
-    std::lock_guard<std::mutex> guard(shard.mutex);
+    std::unique_lock<std::shared_mutex> guard(shard.mutex);
     shard.entries[full_path] = std::move(entry);
   }
   return response;
@@ -829,7 +850,7 @@ HttpResponse generate_response(const std::string& full_path) {
 
 void clear_static_cache() {
   for (auto& shard : ResponseShards()) {
-    std::lock_guard<std::mutex> guard(shard.mutex);
+    std::unique_lock<std::shared_mutex> guard(shard.mutex);
     shard.entries.clear();
   }
 }
@@ -840,9 +861,10 @@ std::shared_ptr<const std::string> DocumentRoot::cached_get(
     return {};
   std::string full_path;
   {
-    std::lock_guard<std::mutex> guard(cache_mutex_);
-    const auto path = cache_.find(request.path);
-    if (path == cache_.end()) return {};
+    auto& shard = path_shard(request.path);
+    std::shared_lock<std::shared_mutex> guard(shard.mutex);
+    const auto path = shard.entries.find(request.path);
+    if (path == shard.entries.end()) return {};
     full_path = path->second;
   }
   const auto& rule = cache_config_.Match(request.path);
@@ -852,7 +874,7 @@ std::shared_ptr<const std::string> DocumentRoot::cached_get(
   CachedResponse entry;
   {
     auto& shard = ResponseShard(full_path);
-    std::lock_guard<std::mutex> guard(shard.mutex);
+    std::shared_lock<std::shared_mutex> guard(shard.mutex);
     const auto found = shard.entries.find(full_path);
     if (found == shard.entries.end()) return {};
     entry = found->second;
