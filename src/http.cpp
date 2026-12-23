@@ -244,8 +244,8 @@ bool ParseU64(std::string_view digits, std::uint64_t& out) {
  * @param value New value to append after the other headers.
  * @return Updated block including its terminating blank line.
  */
-std::string SetHeader(std::string_view headers, std::string_view name,
-                      std::string_view value) {
+std::string SetHeaderImpl(std::string_view headers, std::string_view name,
+                          std::string_view value) {
   std::string joined;
   joined.reserve(headers.size() + name.size() + value.size() + 6);
   bool first = true;
@@ -889,15 +889,15 @@ std::optional<std::pair<std::size_t, std::size_t>> ResolvedRange(
  * @param head Whether to omit the error body.
  * @return The response with an unsatisfied Content-Range value.
  */
-HttpResponse RangeError(const std::string& headers, std::size_t original_length,
-                        bool head) {
+HttpResponse RangeErrorImpl(const std::string& headers,
+                            std::size_t original_length, bool head) {
   HttpResponse response;
   response.status = "HTTP/1.1 416 Range Not Satisfiable\r\n";
   response.body = ToBytes("<h1>416 Range Not Satisfiable</h1>");
-  response.headers = SetHeader(headers, "Content-Range",
-                               "bytes */" + std::to_string(original_length));
-  response.headers = SetHeader(response.headers, "Content-Length",
-                               std::to_string(response.body.size()));
+  response.headers = SetHeaderImpl(
+      headers, "Content-Range", "bytes */" + std::to_string(original_length));
+  response.headers = SetHeaderImpl(response.headers, "Content-Length",
+                                   std::to_string(response.body.size()));
   if (head) {
     response.body.clear();
   }
@@ -906,17 +906,37 @@ HttpResponse RangeError(const std::string& headers, std::size_t original_length,
 
 }  // namespace
 
+namespace http_internal {
+
+std::string SetHeader(std::string_view headers, std::string_view name,
+                      std::string_view value) {
+  return SetHeaderImpl(headers, name, value);
+}
+
+std::optional<std::pair<std::size_t, std::size_t>> ResolveRange(
+    const ByteRangeSpec& spec, std::size_t length) {
+  return ResolvedRange(spec, length);
+}
+
+HttpResponse RangeError(const std::string& headers, std::size_t original_length,
+                        bool head) {
+  return RangeErrorImpl(headers, original_length, head);
+}
+
+}  // namespace http_internal
+
 HttpResponse finalize_response(HttpResponse response,
                                const HttpRequest& request) {
   const std::size_t original_length = response.body.size();
   const bool successful = response.status.rfind("HTTP/1.1 200 ", 0) == 0;
   if (successful) {
-    response.headers = SetHeader(response.headers, "Accept-Ranges", "bytes");
+    response.headers =
+        SetHeaderImpl(response.headers, "Accept-Ranges", "bytes");
   }
   if (successful) {
     if (request.range.kind == RequestRange::Kind::Invalid) {
       HttpResponse error =
-          RangeError(response.headers, original_length, false);
+          RangeErrorImpl(response.headers, original_length, false);
       response.headers = error.headers;
       response.status = error.status;
       response.body = error.body;
@@ -925,8 +945,8 @@ HttpResponse finalize_response(HttpResponse response,
                request.range.spec.has_value()) {
       const auto resolved = ResolvedRange(*request.range.spec, original_length);
       if (!resolved.has_value()) {
-        return RangeError(response.headers, original_length,
-                          request.is_head());
+        return RangeErrorImpl(response.headers, original_length,
+                              request.is_head());
       }
       const auto [start, end] = *resolved;
       response.status = "HTTP/1.1 206 Partial Content\r\n";
@@ -934,15 +954,15 @@ HttpResponse finalize_response(HttpResponse response,
           response.body.begin() + static_cast<std::ptrdiff_t>(start),
           response.body.begin() + static_cast<std::ptrdiff_t>(end) + 1);
       response.headers =
-          SetHeader(response.headers, "Content-Range",
-                    "bytes " + std::to_string(start) + "-" +
-                        std::to_string(end) + "/" +
-                        std::to_string(original_length));
-      response.headers = SetHeader(response.headers, "Content-Length",
-                                   std::to_string(response.body.size()));
+          SetHeaderImpl(response.headers, "Content-Range",
+                        "bytes " + std::to_string(start) + "-" +
+                            std::to_string(end) + "/" +
+                            std::to_string(original_length));
+      response.headers = SetHeaderImpl(response.headers, "Content-Length",
+                                       std::to_string(response.body.size()));
     } else {
-      response.headers = SetHeader(response.headers, "Content-Length",
-                                   std::to_string(original_length));
+      response.headers = SetHeaderImpl(response.headers, "Content-Length",
+                                       std::to_string(original_length));
     }
   }
   if (request.is_head()) {

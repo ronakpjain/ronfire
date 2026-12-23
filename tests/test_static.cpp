@@ -331,3 +331,179 @@ TEST(Static, DocumentRootContainment) {
   fs::remove_all(base, ec);
 }
 
+/** @brief Verifies optimized HEAD/range replies match finalized full-read replies. */
+TEST(Static, HeadAndRangesPreserveSemantics) {
+  namespace fs = std::filesystem;
+  const fs::path base = fs::temp_directory_path() /
+                        ("ronfire-partial-" + std::to_string(::getpid()));
+  fs::remove_all(base);
+  fs::create_directories(base);
+  WriteFile(base / "data.txt", "0123456789abcdefghijklmnopqrstuvwxyz");
+
+  ronfire::StaticCacheConfig cache;
+  cache.defaults.policy.max_age = 45;
+  cache.defaults.etag = true;
+  cache.defaults.last_modified = true;
+  auto root_result =
+      ronfire::DocumentRoot::make(base.string(), std::nullopt, cache);
+  ASSERT_TRUE(root_result.has_value()) << root_result.error();
+  const auto& root = root_result.value();
+  const auto full_path = root.resolve("/data.txt");
+  ASSERT_TRUE(full_path.has_value());
+  const ronfire::StaticCacheRule& rule =
+      root.cache_config().Match("/data.txt");
+  const auto get =
+      parse_http_request("GET /data.txt HTTP/1.1\r\n\r\n").value();
+
+  for (const char* raw : {
+           "HEAD /data.txt HTTP/1.1\r\n\r\n",
+           "GET /data.txt HTTP/1.1\r\nRange: bytes=2-5\r\n\r\n",
+           "GET /data.txt HTTP/1.1\r\nRange: bytes=-4\r\n\r\n",
+           "GET /data.txt HTTP/1.1\r\nRange: bytes=30-\r\n\r\n",
+           "HEAD /data.txt HTTP/1.1\r\nRange: bytes=2-5\r\n\r\n",
+           "GET /data.txt HTTP/1.1\r\nRange: bytes=999-1000\r\n\r\n",
+           "HEAD /data.txt HTTP/1.1\r\nRange: bytes=999-1000\r\n\r\n",
+           "GET /data.txt HTTP/1.1\r\nRange: bytes=0-1,4-5\r\n\r\n",
+           "HEAD /data.txt HTTP/1.1\r\nRange: bytes=0-1,4-5\r\n\r\n",
+       }) {
+    const auto request = parse_http_request(raw).value();
+    auto reference = ronfire::generate_response(*full_path, rule);
+    const auto expected =
+        ronfire::finalize_response(std::move(reference), request);
+    ronfire::clear_static_cache();
+    const auto uncached = ronfire::serve_static_request(request, root);
+    EXPECT_EQ(uncached.status, expected.status) << raw;
+    EXPECT_EQ(uncached.headers, expected.headers) << raw;
+    EXPECT_EQ(uncached.body, expected.body) << raw;
+
+    // Prime the process cache with a full GET and verify partial reuse too.
+    const auto primed = ronfire::serve_static_request(get, root);
+    EXPECT_EQ(primed.status, "HTTP/1.1 200 OK\r\n");
+    const auto cached = ronfire::serve_static_request(request, root);
+    EXPECT_EQ(cached.status, expected.status) << raw;
+    EXPECT_EQ(cached.headers, expected.headers) << raw;
+    EXPECT_EQ(cached.body, expected.body) << raw;
+    ronfire::clear_static_cache();
+  }
+  fs::remove_all(base);
+}
+
+/** @brief Serves HEAD and tiny ranges from a large sparse file by offset. */
+TEST(Static, HeadAndSmallRangeOnLargeFile) {
+  namespace fs = std::filesystem;
+  const fs::path base = fs::temp_directory_path() /
+                        ("ronfire-large-" + std::to_string(::getpid()));
+  fs::remove_all(base);
+  fs::create_directories(base);
+  const fs::path big = base / "big.bin";
+  const off_t size = static_cast<off_t>(64) * 1024 * 1024;
+  const std::string tail = "0123456789ABCDEF";
+  const int fd = ::open(big.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+  ASSERT_GE(fd, 0);
+  ASSERT_EQ(::ftruncate(fd, size), 0);
+  ASSERT_EQ(::pwrite(fd, tail.data(), tail.size(), size - tail.size()),
+            static_cast<ssize_t>(tail.size()));
+  ASSERT_EQ(::close(fd), 0);
+  WriteFile(base / "empty.txt", "");
+  ronfire::clear_static_cache();
+
+  auto root_result = ronfire::DocumentRoot::make(base.string(), std::nullopt);
+  ASSERT_TRUE(root_result.has_value()) << root_result.error();
+  const auto& root = root_result.value();
+
+  const auto head = ronfire::serve_static_request(
+      parse_http_request("HEAD /big.bin HTTP/1.1\r\n\r\n").value(), root);
+  EXPECT_EQ(head.status, "HTTP/1.1 200 OK\r\n");
+  EXPECT_TRUE(head.body.empty());
+  EXPECT_EQ(ResponseHeader(head.headers, "Content-Length"),
+            std::to_string(static_cast<long long>(size)));
+  EXPECT_EQ(ResponseHeader(head.headers, "Accept-Ranges"), "bytes");
+
+  const auto tail_range = ronfire::serve_static_request(
+      parse_http_request("GET /big.bin HTTP/1.1\r\nRange: bytes=" +
+                         std::to_string(static_cast<long long>(size - 8)) +
+                         "-" + std::to_string(static_cast<long long>(size - 1)) +
+                         "\r\n\r\n")
+          .value(),
+      root);
+  EXPECT_EQ(tail_range.status, "HTTP/1.1 206 Partial Content\r\n");
+  EXPECT_EQ(std::string(tail_range.body.begin(), tail_range.body.end()),
+            "89ABCDEF");
+  EXPECT_EQ(ResponseHeader(tail_range.headers, "Content-Range"),
+            "bytes " + std::to_string(static_cast<long long>(size - 8)) + "-" +
+                std::to_string(static_cast<long long>(size - 1)) + "/" +
+                std::to_string(static_cast<long long>(size)));
+  EXPECT_EQ(ResponseHeader(tail_range.headers, "Content-Length"), "8");
+
+  const auto suffix = ronfire::serve_static_request(
+      parse_http_request("GET /big.bin HTTP/1.1\r\nRange: bytes=-4\r\n\r\n")
+          .value(),
+      root);
+  EXPECT_EQ(suffix.status, "HTTP/1.1 206 Partial Content\r\n");
+  EXPECT_EQ(std::string(suffix.body.begin(), suffix.body.end()), "CDEF");
+
+  const auto head_range = ronfire::serve_static_request(
+      parse_http_request("HEAD /big.bin HTTP/1.1\r\nRange: bytes=-4\r\n\r\n")
+          .value(),
+      root);
+  EXPECT_EQ(head_range.status, "HTTP/1.1 206 Partial Content\r\n");
+  EXPECT_TRUE(head_range.body.empty());
+  EXPECT_EQ(ResponseHeader(head_range.headers, "Content-Length"), "4");
+
+  const auto unsat = ronfire::serve_static_request(
+      parse_http_request("GET /big.bin HTTP/1.1\r\nRange: bytes=" +
+                         std::to_string(static_cast<long long>(size)) +
+                         "-\r\n\r\n")
+          .value(),
+      root);
+  EXPECT_EQ(unsat.status, "HTTP/1.1 416 Range Not Satisfiable\r\n");
+  EXPECT_EQ(ResponseHeader(unsat.headers, "Content-Range"),
+            "bytes */" + std::to_string(static_cast<long long>(size)));
+
+  const auto empty_head = ronfire::serve_static_request(
+      parse_http_request("HEAD /empty.txt HTTP/1.1\r\n\r\n").value(), root);
+  EXPECT_EQ(empty_head.status, "HTTP/1.1 200 OK\r\n");
+  EXPECT_TRUE(empty_head.body.empty());
+  EXPECT_EQ(ResponseHeader(empty_head.headers, "Content-Length"), "0");
+  const auto empty_range = ronfire::serve_static_request(
+      parse_http_request("GET /empty.txt HTTP/1.1\r\nRange: bytes=0-0\r\n\r\n")
+          .value(),
+      root);
+  EXPECT_EQ(empty_range.status, "HTTP/1.1 416 Range Not Satisfiable\r\n");
+  EXPECT_EQ(ResponseHeader(empty_range.headers, "Content-Range"), "bytes */0");
+  ronfire::clear_static_cache();
+  fs::remove_all(base);
+}
+
+/** @brief Rejects a cached path replaced by a symlink after resolution. */
+TEST(Static, SymlinkSwapAfterResolveRejected) {
+  namespace fs = std::filesystem;
+  const fs::path base = fs::temp_directory_path() /
+                        ("ronfire-swap-" + std::to_string(::getpid()));
+  const fs::path root = base / "root";
+  std::error_code ec;
+  fs::remove_all(base, ec);
+  fs::create_directories(root);
+  WriteFile(root / "page.html", "inside");
+  WriteFile(base / "outside.txt", "secret");
+  auto docroot = ronfire::DocumentRoot::make(root.string(), std::nullopt);
+  ASSERT_TRUE(docroot.has_value()) << docroot.error();
+  const auto& root_ref = docroot.value();
+  ASSERT_TRUE(root_ref.resolve("/page.html").has_value());
+  fs::remove(root / "page.html");
+  fs::create_symlink(base / "outside.txt", root / "page.html");
+  ronfire::clear_static_cache();
+
+  const auto get = ronfire::serve_static_request(
+      parse_http_request("GET /page.html HTTP/1.1\r\n\r\n").value(), root_ref);
+  EXPECT_EQ(get.status, "HTTP/1.1 404 Not Found\r\n");
+  EXPECT_EQ(std::string(get.body.begin(), get.body.end()),
+            "<h1>404 Not Found</h1>");
+  const auto head = ronfire::serve_static_request(
+      parse_http_request("HEAD /page.html HTTP/1.1\r\n\r\n").value(),
+      root_ref);
+  EXPECT_EQ(head.status, "HTTP/1.1 404 Not Found\r\n");
+  EXPECT_TRUE(head.body.empty());
+  fs::remove_all(base, ec);
+}
+
