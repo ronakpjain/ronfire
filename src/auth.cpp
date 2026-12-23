@@ -27,7 +27,7 @@ char ToLowerAscii(char c) {
  * @param b Second string.
  * @return Whether both strings match with ASCII case folded.
  */
-bool EqIgnoreCase(const std::string& a, const std::string& b) {
+bool EqIgnoreCase(std::string_view a, std::string_view b) {
   if (a.size() != b.size()) {
     return false;
   }
@@ -47,9 +47,9 @@ bool IsOws(char c) { return c == ' ' || c == '\t'; }
 
 /**
  * @param text Input header value.
- * @return A copy without surrounding SP or HTAB bytes.
+ * @return The value without surrounding SP or HTAB bytes.
  */
-std::string TrimOws(std::string text) {
+std::string_view TrimOws(std::string_view text) {
   std::size_t begin = 0;
   while (begin < text.size() && IsOws(text[begin])) {
     ++begin;
@@ -106,8 +106,18 @@ bool DecodeBase64(std::string_view text, std::string& out) {
       return false;
     }
   }
-  std::string decoded;
-  decoded.reserve((text.size() / 4) * 3);
+  const std::size_t initial_size = out.size();
+  struct Rollback {
+    std::string& out;
+    std::size_t size;
+    bool active = true;
+    ~Rollback() {
+      if (active) {
+        out.resize(size);
+      }
+    }
+  } rollback{out, initial_size};
+  out.reserve(initial_size + (text.size() / 4) * 3);
   for (std::size_t i = 0; i < text.size(); i += 4) {
     const bool third_padding = text[i + 2] == '=';
     const bool fourth_padding = text[i + 3] == '=';
@@ -134,16 +144,16 @@ bool DecodeBase64(std::string_view text, std::string& out) {
     if (fourth_padding && !third_padding && (value[2] & 0x03) != 0) {
       return false;
     }
-    decoded.push_back(static_cast<char>((value[0] << 2) | (value[1] >> 4)));
+    out.push_back(static_cast<char>((value[0] << 2) | (value[1] >> 4)));
     if (!third_padding) {
-      decoded.push_back(
+      out.push_back(
           static_cast<char>(((value[1] & 0x0f) << 4) | (value[2] >> 2)));
     }
     if (!fourth_padding) {
-      decoded.push_back(static_cast<char>(((value[2] & 0x03) << 6) | value[3]));
+      out.push_back(static_cast<char>(((value[2] & 0x03) << 6) | value[3]));
     }
   }
-  out += decoded;
+  rollback.active = false;
   return true;
 }
 
@@ -266,12 +276,12 @@ std::optional<std::string> DecodeCredentials(
   if (field == nullptr) {
     return std::nullopt;
   }
-  const std::string value = TrimOws(field->second);
+  const std::string_view value = TrimOws(field->second);
   const std::size_t separator = value.find_first_of(" \t");
-  if (separator == std::string::npos) {
+  if (separator == std::string_view::npos) {
     return std::nullopt;
   }
-  const std::string scheme = value.substr(0, separator);
+  const std::string_view scheme = value.substr(0, separator);
   if (!EqIgnoreCase(scheme, "Basic")) {
     return std::nullopt;
   }
@@ -282,11 +292,12 @@ std::optional<std::string> DecodeCredentials(
   if (at == value.size()) {
     return std::nullopt;
   }
-  const std::string_view token(value.data() + at, value.size() - at);
+  const std::string_view token = value.substr(at);
   if (!IsBase64Text(token)) {
     return std::nullopt;
   }
   std::string decoded;
+  decoded.reserve((token.size() / 4) * 3);
   if (!DecodeBase64(token, decoded)) {
     return std::nullopt;
   }

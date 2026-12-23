@@ -185,3 +185,48 @@ TEST(Auth, ChallengeAndStrip) {
   EXPECT_EQ(headers.front().first, "X-Keep");
   EXPECT_EQ(headers.front().second, "yes");
 }
+
+/** @brief Accepts OWS around and between Basic scheme and token68. */
+TEST(Auth, WhitespaceAndMixedCase) {
+  EXPECT_EQ(ronfire::auth::DecodeCredentials(
+                Authorization("  \tbasic\t\t" + std::string(kCredentials) +
+                             "\t  ")),
+            std::optional<std::string>(kDecoded));
+  EXPECT_EQ(ronfire::auth::DecodeCredentials(
+                {{"X-Before", "one"},
+                 {"AUTHORIZATION", "BASIC " + std::string(kCredentials)},
+                 {"X-After", "two"}}),
+            std::optional<std::string>(kDecoded));
+  EXPECT_FALSE(ronfire::auth::DecodeCredentials(
+                   Authorization("Basic\t" + std::string(kCredentials) + " x"))
+                   .has_value());
+  EXPECT_FALSE(ronfire::auth::DecodeCredentials(
+                   Authorization("\t \t"))
+                   .has_value());
+  EXPECT_FALSE(ronfire::auth::DecodeCredentials(
+                   Authorization("Basic " + std::string(kCredentials) + '\0'))
+                   .has_value());
+  EXPECT_FALSE(ronfire::auth::DecodeCredentials(
+                   {{"X-Auth", "Basic " + std::string(kCredentials)},
+                    {"Auth", "Basic " + std::string(kCredentials)}})
+                   .has_value());
+}
+
+/** @brief Strips every authorization variant and preserves other headers. */
+TEST(Auth, StripPreservesUnrelatedHeaders) {
+  std::vector<Header> headers = {
+      {"X-Authorization", "keep-1"},
+      {"authorization", "Basic abc"},
+      {"AUTHORIZATION", ""},
+      {"Authorization-Extra", "keep-2"},
+      {"authorization", "Bearer xyz"},
+      {"X-Keep", "yes"}};
+  ronfire::auth::StripAuthorization(headers);
+  ASSERT_EQ(headers.size(), 3U);
+  EXPECT_EQ(headers[0].first, "X-Authorization");
+  EXPECT_EQ(headers[0].second, "keep-1");
+  EXPECT_EQ(headers[1].first, "Authorization-Extra");
+  EXPECT_EQ(headers[1].second, "keep-2");
+  EXPECT_EQ(headers[2].first, "X-Keep");
+  EXPECT_EQ(headers[2].second, "yes");
+}
