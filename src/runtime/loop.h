@@ -103,8 +103,9 @@ class EventLoop {
  private:
   /** @brief One suspended coroutine and its alternative wake-up conditions. */
   struct Waiter {
-    std::vector<int> fds; ///< Watched descriptors, empty for timers.
-    std::vector<short> events; ///< Requested poll masks parallel to fds.
+    FdWatch first; ///< Single socket registrations require no vector allocation.
+    std::vector<FdWatch> additional;
+    std::size_t poll_end = 0; ///< Exclusive end in this cycle's flattened poll array.
     std::coroutine_handle<> handle{}; ///< Borrowed continuation resumed at most once.
     std::optional<TimePoint> deadline{}; ///< Optional monotonic timeout.
     std::shared_ptr<WaiterState> state; ///< Shared wake-up result read by the awaiter.

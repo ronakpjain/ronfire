@@ -9,7 +9,6 @@
 #include <cstdio>
 #include <stdexcept>
 #include <system_error>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -35,7 +34,7 @@ void EventLoop::spawn(Task<void> task) {
 void EventLoop::add_waiter(int fd, short events, std::coroutine_handle<> handle,
                            std::optional<TimePoint> deadline,
                            std::shared_ptr<WaiterState> state) {
-  add_waiter_any({{fd, events}}, handle, deadline, std::move(state));
+  waiters_.push_back(Waiter{{fd, events}, {}, 0, handle, deadline, std::move(state)});
 }
 
 void EventLoop::add_waiter_any(const std::vector<FdWatch>& watches,
@@ -43,11 +42,9 @@ void EventLoop::add_waiter_any(const std::vector<FdWatch>& watches,
                                std::optional<TimePoint> deadline,
                                std::shared_ptr<WaiterState> state) {
   Waiter waiter;
-  waiter.fds.reserve(watches.size());
-  waiter.events.reserve(watches.size());
-  for (const auto& watch : watches) {
-    waiter.fds.push_back(watch.fd);
-    waiter.events.push_back(watch.events);
+  if (!watches.empty()) {
+    waiter.first = watches.front();
+    waiter.additional.assign(watches.begin() + 1, watches.end());
   }
   waiter.handle = handle;
   waiter.deadline = deadline;
@@ -79,19 +76,15 @@ void EventLoop::run_until(bool* done) {
 
     pollfds_.clear();
     pollfds_.reserve(waiters_.size());
-    for (const auto& waiter : waiters_) {
-      for (std::size_t i = 0; i < waiter.fds.size(); ++i) {
-        if (waiter.fds[i] >= 0) {
-          pollfds_.push_back(pollfd{waiter.fds[i], waiter.events[i], 0});
-        }
-      }
-    }
-    const struct pollfd* fds = pollfds_.data();
-    const std::size_t fds_size = pollfds_.size();
-
     int timeout_ms = -1;
     auto now = Clock::now();
-    for (const auto& waiter : waiters_) {
+    const auto append = [this](FdWatch watch) {
+      if (watch.fd >= 0) pollfds_.push_back({watch.fd, watch.events, 0});
+    };
+    for (auto& waiter : waiters_) {
+      append(waiter.first);
+      for (auto watch : waiter.additional) append(watch);
+      waiter.poll_end = pollfds_.size();
       if (waiter.deadline.has_value()) {
         const auto ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(*waiter.deadline - now)
@@ -115,43 +108,24 @@ void EventLoop::run_until(bool* done) {
 
     settled_.clear();
     pending_.clear();
-    std::vector<char> settle_mark(waiters_.size(), 0);
-    if (ready > 0) {
-      // Index descriptor/event pairs once, then settle each ready fd in O(1).
-      struct WatchIndex {
-        std::size_t waiter = 0;
-        short events = 0;
-      };
-      std::unordered_map<int, WatchIndex> by_fd;
-      by_fd.reserve(waiters_.size() * 2);
-      for (std::size_t i = 0; i < waiters_.size(); ++i) {
-        for (std::size_t k = 0; k < waiters_[i].fds.size(); ++k) {
-          if (waiters_[i].fds[k] >= 0) {
-            by_fd.emplace(waiters_[i].fds[k],
-                          WatchIndex{i, waiters_[i].events[k]});
-          }
-        }
-      }
-      for (std::size_t j = 0; j < fds_size; ++j) {
-        const auto& pfd = fds[j];
-        const auto it = by_fd.find(pfd.fd);
-        if (it == by_fd.end() || pfd.revents == 0) {
-          continue;
-        }
-        if ((pfd.revents &
-             (it->second.events | POLLHUP | POLLERR | POLLNVAL)) != 0) {
-          settle_mark[it->second.waiter] = 1;
-          waiters_[it->second.waiter].state->ready_fd = pfd.fd;
-        }
-      }
-    }
     settled_.reserve(16);
     pending_.reserve(waiters_.size());
     auto& settled = settled_;
     auto& pending = pending_;
-    for (std::size_t i = 0; i < waiters_.size(); ++i) {
-      auto& waiter = waiters_[i];
-      bool settle = settle_mark[i] != 0;
+    // poll preserves input order. Each waiter owns a contiguous range, empty
+    // for timers. Finish classifying all ranges before resuming any coroutine.
+    std::size_t cursor = 0;
+    for (auto& waiter : waiters_) {
+      bool settle = false;
+      if (ready > 0) {
+        for (; cursor < waiter.poll_end; ++cursor) {
+          const auto& pfd = pollfds_[cursor];
+          if (pfd.revents & (pfd.events | POLLHUP | POLLERR | POLLNVAL)) {
+            settle = true;
+            waiter.state->ready_fd = pfd.fd;
+          }
+        }
+      }
       if (!settle && waiter.deadline.has_value() && *waiter.deadline <= now) {
         waiter.state->timed_out = true;
         settle = true;
