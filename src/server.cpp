@@ -9,11 +9,13 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -24,6 +26,7 @@
 #include "http2.h"
 #include "plugins.h"
 #include "redirect.h"
+#include "runtime/pool.h"
 #include "static_files.h"
 #include "tls.h"
 #include "transport.h"
@@ -496,10 +499,11 @@ runtime::Task<void> ServeConnection(
 /**
  * @brief Accepts connections on one listener until an accept call fails.
  *
- * Each accepted descriptor is dispatched as a detached connection task on the
- * current event loop. Multiple listeners can run independent loops; the
- * logger is serialized, and the route table and caches are only touched by
- * tasks on the loop thread.
+ * Each accepted descriptor is dispatched as a detached connection task to the
+ * next worker in @p pool. That worker owns the connection for its whole
+ * lifetime, including HTTP/2 handler tasks, so per-connection state stays on
+ * one event loop. Shared caches, configuration snapshots, and the logger are
+ * synchronized across workers.
  *
  * @param listener Borrowed listening descriptor.
  * @param tls Identity store for HTTPS, or @c nullptr for plain HTTP.
@@ -507,12 +511,14 @@ runtime::Task<void> ServeConnection(
  * @param cache Shared cache.
  * @param redirect Plaintext-to-HTTPS policy, or @c nullptr to serve normally.
  * @param logger Logger for connection failures.
+ * @param pool Worker loops that serve accepted connections.
  * @return A task that only finishes when accepting fails.
  */
 runtime::Task<void> AcceptLoop(int listener, const TlsContextStore* tls,
                                ConfigStore& config_store, TtlCache& cache,
                                const RedirectPolicy* redirect,
-                               const AsyncLogger& logger) {
+                               const AsyncLogger& logger,
+                               runtime::EventLoopPool& pool) {
   for (;;) {
     auto accepted = co_await accept_once(listener, std::nullopt);
     if (!accepted.has_value()) {
@@ -522,9 +528,8 @@ runtime::Task<void> AcceptLoop(int listener, const TlsContextStore* tls,
       throw std::runtime_error(std::strerror(accepted.error().err));
     }
     std::shared_ptr<ConfigSnapshot> config = config_store.current();
-    runtime::EventLoop::current()->spawn(
-        ServeConnection(accepted.value(), tls, std::move(config), cache,
-                        redirect, logger));
+    pool.spawn(ServeConnection(accepted.value(), tls, std::move(config), cache,
+                               redirect, logger));
   }
 }
 
@@ -618,6 +623,12 @@ runtime::Task<void> run(std::vector<std::string> args) {
   }
   TtlCache cache;
   const AsyncLogger logger;
+  std::size_t workers = static_cast<std::size_t>(options.threads);
+  if (workers == 0) {
+    const unsigned detected = std::thread::hardware_concurrency();
+    workers = detected == 0 ? 1 : std::min<unsigned>(detected, 32);
+  }
+  runtime::EventLoopPool pool(workers);
   auto listener = options.port.has_value()
                       ? create_tcp_socket(*options.port)
                       : create_socket(options.socket_path);
@@ -640,12 +651,12 @@ runtime::Task<void> run(std::vector<std::string> args) {
   }
   runtime::EventLoop::current()->spawn(WatchConfig(config_store, cache, logger));
   if (http_listener >= 0) {
-    runtime::EventLoop::current()->spawn(
-        AcceptLoop(http_listener, nullptr, config_store, cache,
-                   redirect ? &*redirect : nullptr, logger));
+    runtime::EventLoop::current()->spawn(AcceptLoop(
+        http_listener, nullptr, config_store, cache,
+        redirect ? &*redirect : nullptr, logger, pool));
   }
   co_await AcceptLoop(listener.value(), tls.get(), config_store, cache, nullptr,
-                      logger);
+                      logger, pool);
 }
 
 }  // namespace ronfire

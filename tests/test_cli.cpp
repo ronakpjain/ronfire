@@ -12,6 +12,7 @@ TEST(Cli, DefaultsAndFlags) {
   EXPECT_EQ(defaults.value().config_path, "ronfire.conf");
   EXPECT_FALSE(defaults.value().config_explicit);
   EXPECT_EQ(defaults.value().root_path, ".");
+  EXPECT_EQ(defaults.value().threads, 0);
   EXPECT_FALSE(defaults.value().port.has_value());
   const auto full = parse_args(
       {"ronfire", "/tmp/a.sock", "--config=/x.conf", "--root", "/srv"});
@@ -53,6 +54,25 @@ TEST(Cli, Errors) {
   EXPECT_EQ(bad_port.error(), "invalid port: not-a-port");
   EXPECT_FALSE(parse_args({"ronfire", "--port=65536"}).has_value());
   EXPECT_FALSE(parse_args({"ronfire", "/a", "--port=80"}).has_value());
+  EXPECT_FALSE(parse_args({"ronfire", "--threads"}).has_value());
+  EXPECT_FALSE(parse_args({"ronfire", "--threads="}).has_value());
+  EXPECT_FALSE(parse_args({"ronfire", "--threads=65"}).has_value());
+  const auto bad_threads = parse_args({"ronfire", "--threads=many"});
+  ASSERT_FALSE(bad_threads.has_value());
+  EXPECT_EQ(bad_threads.error(), "invalid worker count: many");
+}
+
+/** @brief Checks the worker count option and its bounds. */
+TEST(Cli, Threads) {
+  const auto auto_threads = parse_args({"ronfire", "--threads=0"});
+  ASSERT_TRUE(auto_threads.has_value());
+  EXPECT_EQ(auto_threads.value().threads, 0);
+  const auto single = parse_args({"ronfire", "--threads", "1"});
+  ASSERT_TRUE(single.has_value());
+  EXPECT_EQ(single.value().threads, 1);
+  const auto many = parse_args({"ronfire", "--threads=64"});
+  ASSERT_TRUE(many.has_value());
+  EXPECT_EQ(many.value().threads, 64);
 }
 
 

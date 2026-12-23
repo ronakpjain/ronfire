@@ -35,13 +35,14 @@ struct Args {
   std::optional<std::string> tls_cert_path;      ///< PEM certificate chain for HTTPS.
   std::optional<std::string> tls_key_path;       ///< PEM private key for HTTPS.
   std::vector<TlsIdentityArgs> tls_identities;   ///< Explicit SNI identities.
+  int threads = 0;                               ///< Worker count, 0 = auto.
 };
 
 /**
  * @brief Parses one optional socket path and the @c --root, @c --config,
  *        @c --port, @c --http-port, @c --redirect-to-https,
- *        @c --redirect-host, @c --tls-cert, @c --tls-key, and
- *        @c --tls-host options.
+ *        @c --redirect-host, @c --tls-cert, @c --tls-key, @c --tls-host,
+ *        and @c --threads options.
  *
  * Path options accept a separate argument or an equals sign, such as
  * @c --root=public. If a path option appears more than once, its last value
@@ -64,6 +65,9 @@ struct Args {
  * @c --redirect-host @c NAME. Redirect hostnames use the same normalization
  * as TLS identities and must each be covered by a configured certificate at
  * startup.
+ *
+ * @c --threads sets the number of event-loop worker threads. Zero (the
+ * default) uses the hardware concurrency, and one keeps a single worker.
  *
  * @param args Process arguments, with the program name at index zero when present.
  * @return Parsed options, or an error explaining an unknown option, missing

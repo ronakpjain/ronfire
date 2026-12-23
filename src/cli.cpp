@@ -43,6 +43,30 @@ bool ParsePort(const std::string& text, int& port) {
   return true;
 }
 
+/**
+ * @brief Parses a decimal worker-thread count.
+ * @param text Count text without a sign.
+ * @param[out] count Parsed count, unchanged on failure.
+ * @return Whether the text is a decimal count in the range 0-64.
+ */
+bool ParseThreadCount(const std::string& text, int& count) {
+  if (text.empty() || text.size() > 2) {
+    return false;
+  }
+  int value = 0;
+  for (char c : text) {
+    if (c < '0' || c > '9') {
+      return false;
+    }
+    value = value * 10 + (c - '0');
+  }
+  if (value > 64) {
+    return false;
+  }
+  count = value;
+  return true;
+}
+
 }  // namespace
 
 runtime::Expected<Args, std::string> parse_args(
@@ -79,6 +103,7 @@ runtime::Expected<Args, std::string> parse_args(
     const bool is_key = flag == "--tls-key";
     const bool is_host = flag == "--tls-host";
     const bool is_redirect_host = flag == "--redirect-host";
+    const bool is_threads = flag == "--threads";
     if (flag == "--redirect-to-https") {
       if (equals != std::string::npos) {
         return Result::fail("--redirect-to-https does not take a value");
@@ -87,7 +112,7 @@ runtime::Expected<Args, std::string> parse_args(
       continue;
     }
     if (is_config || is_root || is_port || is_http_port || is_cert || is_key ||
-        is_host || is_redirect_host) {
+        is_host || is_redirect_host || is_threads) {
       std::string value;
       if (equals == std::string::npos && i + 1 < args.size()) {
         value = args[++i];
@@ -98,8 +123,18 @@ runtime::Expected<Args, std::string> parse_args(
             std::string(flag) +
             (is_port || is_http_port
                  ? " requires a port"
-                 : (is_host || is_redirect_host) ? " requires a hostname"
-                                                 : " requires a path"));
+                 : is_threads
+                       ? " requires a worker count"
+                       : (is_host || is_redirect_host) ? " requires a hostname"
+                                                       : " requires a path"));
+      }
+      if (is_threads) {
+        int count = 0;
+        if (!ParseThreadCount(value, count)) {
+          return Result::fail("invalid worker count: " + value);
+        }
+        parsed.threads = count;
+        continue;
       }
       if (is_port || is_http_port) {
         int port = 0;
