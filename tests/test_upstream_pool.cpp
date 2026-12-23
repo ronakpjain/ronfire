@@ -212,6 +212,48 @@ Task<void> WaitFor(bool* done) {
 }
 
 /**
+ * @brief Builds a patterned payload large enough to cross reader refills.
+ * @return Deterministic payload bytes.
+ */
+std::string TinyChunkPayload() {
+  std::string payload;
+  payload.reserve(16384);
+  for (std::size_t i = 0; i < 16384; ++i) {
+    payload.push_back(static_cast<char>('a' + (i % 26)));
+  }
+  return payload;
+}
+
+/**
+ * @brief Encodes @p payload as many one-byte HTTP/1.1 chunks.
+ * @param payload Decoded body bytes.
+ * @return Complete raw chunked response bytes.
+ */
+std::string BuildTinyChunkedResponse(const std::string& payload) {
+  std::string response =
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+  response.reserve(response.size() + payload.size() * 7 + 5);
+  for (char c : payload) {
+    response += "1\r\n";
+    response.push_back(c);
+    response += "\r\n";
+  }
+  response += "0\r\n\r\n";
+  return response;
+}
+
+/**
+ * @brief Builds one upstream request that admits the tiny-chunk payload.
+ * @param target Origin-form target.
+ * @return Request fields with a larger response bound.
+ */
+ronfire::upstream::Request MakeTinyChunkRequest(const std::string& target) {
+  ronfire::upstream::Request request = MakeRequest(target);
+  request.max_response_bytes = 32768;
+  return request;
+}
+
+/**
  * @brief Issues two buffered requests and checks that one connection was reused.
  * @return A task yielding true when the pool reused the connection.
  */
@@ -436,6 +478,88 @@ Task<bool> CheckStreamCompletionReturnsToPool() {
 }
 
 /**
+ * @brief Verifies buffered decoding of a chunked body split into tiny chunks.
+ * @return A task yielding true when the body matched and the connection pooled.
+ */
+Task<bool> CheckTinyChunkedBuffered() {
+  Listener server;
+  std::string error;
+  auto url = ronfire::upstream::parse_url(server.url(), error);
+  if (!url.has_value()) {
+    co_return false;
+  }
+  const std::string payload = TinyChunkPayload();
+  const std::string response = BuildTinyChunkedResponse(payload);
+  std::atomic<int> accepted{0};
+  std::atomic<int> requests{0};
+  bool done = false;
+  EventLoop::current()->spawn(ServeScripted(&server, 1, 2, response, 0,
+                                           &accepted, &requests, &done));
+  ronfire::upstream::ConnectionPool pool;
+  auto first = co_await ronfire::upstream::perform(
+      *url, MakeTinyChunkRequest("/tiny"), pool);
+  if (!first.has_value() || first.value().status != 200) {
+    co_return false;
+  }
+  const std::string body(first.value().body.begin(), first.value().body.end());
+  if (body != payload) {
+    co_return false;
+  }
+  auto second = co_await ronfire::upstream::perform(
+      *url, MakeTinyChunkRequest("/again"), pool);
+  co_await WaitFor(&done);
+  const auto stats = pool.stats();
+  co_return second.has_value() && accepted.load() == 1 &&
+      requests.load() == 2 && stats.hits == 1 && pool.idle_count() == 1;
+}
+
+/**
+ * @brief Verifies streamed decoding of a chunked body split into tiny chunks.
+ * @return A task yielding true when the body matched and the connection pooled.
+ */
+Task<bool> CheckTinyChunkedStreamed() {
+  Listener server;
+  std::string error;
+  auto url = ronfire::upstream::parse_url(server.url(), error);
+  if (!url.has_value()) {
+    co_return false;
+  }
+  const std::string payload = TinyChunkPayload();
+  const std::string response = BuildTinyChunkedResponse(payload);
+  std::atomic<int> accepted{0};
+  std::atomic<int> requests{0};
+  bool done = false;
+  EventLoop::current()->spawn(ServeScripted(&server, 1, 2, response, 0,
+                                           &accepted, &requests, &done));
+  ronfire::upstream::ConnectionPool pool;
+  auto stream = co_await ronfire::upstream::perform_stream(
+      *url, MakeTinyChunkRequest("/tiny"), std::chrono::milliseconds(1000),
+      pool);
+  if (!stream.has_value() || stream.value().body == nullptr) {
+    co_return false;
+  }
+  std::string body;
+  for (;;) {
+    auto chunk = co_await stream.value().body->next();
+    if (!chunk.has_value()) {
+      co_return false;
+    }
+    body.append(chunk.value().data.begin(), chunk.value().data.end());
+    if (chunk.value().end) {
+      break;
+    }
+  }
+  if (body != payload || pool.idle_count() != 1) {
+    co_return false;
+  }
+  auto second = co_await ronfire::upstream::perform(
+      *url, MakeTinyChunkRequest("/again"), pool);
+  co_await WaitFor(&done);
+  co_return second.has_value() && accepted.load() == 1 &&
+      requests.load() == 2 && pool.stats().hits == 1;
+}
+
+/**
  * @brief Verifies that cancelling an incomplete stream closes the connection.
  * @return A task yielding true when the cancelled connection was not pooled.
  */
@@ -501,6 +625,16 @@ TEST(UpstreamPool, StaleConnectionIsDiscarded) {
 /** @brief A fully consumed streamed body returns its connection to the pool. */
 TEST(UpstreamPool, StreamCompletionReturnsToPool) {
   EXPECT_TRUE(block_on(CheckStreamCompletionReturnsToPool()));
+}
+
+/** @brief Tiny chunked bodies decode in linear time and remain poolable. */
+TEST(UpstreamPool, TinyChunkedBuffered) {
+  EXPECT_TRUE(block_on(CheckTinyChunkedBuffered()));
+}
+
+/** @brief Tiny streamed chunks decode in linear time and remain poolable. */
+TEST(UpstreamPool, TinyChunkedStreamed) {
+  EXPECT_TRUE(block_on(CheckTinyChunkedStreamed()));
 }
 
 /** @brief Cancelling an incomplete stream closes instead of pooling. */

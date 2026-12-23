@@ -399,9 +399,50 @@ runtime::Task<WriteOutcome> WriteAll(
 struct Reader {
   int fd;                          ///< Borrowed descriptor.
   runtime::TimePoint deadline;     ///< Absolute deadline for waits.
-  std::string buffer;              ///< Bytes read but not yet consumed.
+  std::string buffer;              ///< Bytes read, including a consumed prefix.
   std::shared_ptr<TlsChannel> tls; ///< TLS session, or empty for plain transport.
   int cancel_fd = -1;              ///< Optional cancellation-notification descriptor.
+  std::size_t offset = 0;          ///< First unconsumed byte in @ref buffer.
+
+  /** @return Bytes read but not yet consumed. */
+  std::size_t pending() const noexcept { return buffer.size() - offset; }
+
+  /** @return Whether no unread bytes remain buffered. */
+  bool empty() const noexcept { return offset == buffer.size(); }
+
+  /** @return A view of the unread bytes; valid until the next mutation. */
+  std::string_view peek() const noexcept {
+    return std::string_view(buffer.data() + offset, pending());
+  }
+
+  /**
+   * @brief Advances past @p count buffered bytes and compacts opportunistically.
+   * @param count Number of unread bytes to consume.
+   */
+  void consume(std::size_t count) {
+    offset += count;
+    if (offset == buffer.size()) {
+      buffer.clear();
+      offset = 0;
+      return;
+    }
+    if (offset >= 4096 && offset * 2 >= buffer.size()) {
+      buffer.erase(0, offset);
+      offset = 0;
+    }
+  }
+
+  /**
+   * @brief Moves up to @p count unread bytes into @p out.
+   * @param[in,out] out Destination appended to.
+   * @param count Number of unread bytes to move.
+   */
+  void take_into(std::vector<std::uint8_t>& out, std::size_t count) {
+    const std::string_view data = peek();
+    out.insert(out.end(), data.begin(),
+               data.begin() + static_cast<std::ptrdiff_t>(count));
+    consume(count);
+  }
 
   /**
    * @brief Waits for descriptor readiness or cancellation.
@@ -521,11 +562,11 @@ struct Reader {
   runtime::Task<runtime::Expected<std::size_t, Error>> find_headers() {
     using Result = runtime::Expected<std::size_t, Error>;
     for (;;) {
-      const std::size_t pos = buffer.find("\r\n\r\n");
-      if (pos != std::string::npos) {
+      const std::size_t pos = peek().find("\r\n\r\n");
+      if (pos != std::string_view::npos) {
         co_return Result::ok(pos);
       }
-      if (buffer.size() > kMaxResponseHeaderBytes) {
+      if (pending() > kMaxResponseHeaderBytes) {
         co_return Result::fail(
             MakeError(Error::Kind::Protocol, "upstream response headers too large"));
       }
@@ -553,7 +594,7 @@ struct Reader {
       std::size_t max_bytes) {
     using Result = runtime::Expected<bool, Error>;
     while (count > 0) {
-      if (buffer.empty()) {
+      if (empty()) {
         auto more = co_await fill();
         if (!more.has_value()) {
           co_return Result::fail(more.error());
@@ -566,14 +607,12 @@ struct Reader {
         continue;
       }
       const std::uint64_t take =
-          std::min<std::uint64_t>(count, buffer.size());
+          std::min<std::uint64_t>(count, pending());
       if (out.size() + take > max_bytes) {
         co_return Result::fail(
             MakeError(Error::Kind::TooLarge, "upstream response exceeded limit"));
       }
-      out.insert(out.end(), buffer.begin(),
-                 buffer.begin() + static_cast<std::ptrdiff_t>(take));
-      buffer.erase(0, static_cast<std::size_t>(take));
+      take_into(out, static_cast<std::size_t>(take));
       count -= take;
     }
     co_return Result::ok(true);
@@ -585,7 +624,7 @@ struct Reader {
    */
   runtime::Task<runtime::Expected<bool, Error>> read_crlf() {
     using Result = runtime::Expected<bool, Error>;
-    while (buffer.size() < 2) {
+    while (pending() < 2) {
       auto more = co_await fill();
       if (!more.has_value()) {
         co_return Result::fail(more.error());
@@ -596,11 +635,12 @@ struct Reader {
             "connection closed before upstream chunk delimiter"));
       }
     }
-    if (buffer[0] != '\r' || buffer[1] != '\n') {
+    const std::string_view data = peek();
+    if (data[0] != '\r' || data[1] != '\n') {
       co_return Result::fail(
           MakeError(Error::Kind::Protocol, "malformed upstream chunk delimiter"));
     }
-    buffer.erase(0, 2);
+    consume(2);
     co_return Result::ok(true);
   }
 
@@ -614,13 +654,13 @@ struct Reader {
       std::vector<std::uint8_t>& out, std::size_t max_bytes) {
     using Result = runtime::Expected<bool, Error>;
     for (;;) {
-      if (!buffer.empty()) {
-        if (out.size() + buffer.size() > max_bytes) {
+      if (!empty()) {
+        const std::size_t available = pending();
+        if (out.size() + available > max_bytes) {
           co_return Result::fail(MakeError(
               Error::Kind::TooLarge, "upstream response exceeded limit"));
         }
-        out.insert(out.end(), buffer.begin(), buffer.end());
-        buffer.clear();
+        take_into(out, available);
       }
       auto more = co_await fill();
       if (!more.has_value()) {
@@ -641,17 +681,18 @@ struct Reader {
       std::size_t max_bytes) {
     using Result = runtime::Expected<std::string, Error>;
     for (;;) {
-      const std::size_t pos = buffer.find("\r\n");
-      if (pos != std::string::npos) {
+      const std::string_view data = peek();
+      const std::size_t pos = data.find("\r\n");
+      if (pos != std::string_view::npos) {
         if (pos > max_bytes) {
           co_return Result::fail(MakeError(
               Error::Kind::Protocol, "upstream framing line too long"));
         }
-        std::string line = buffer.substr(0, pos);
-        buffer.erase(0, pos + 2);
+        std::string line(data.substr(0, pos));
+        consume(pos + 2);
         co_return Result::ok(std::move(line));
       }
-      if (buffer.size() > max_bytes) {
+      if (pending() > max_bytes) {
         co_return Result::fail(MakeError(
             Error::Kind::Protocol, "upstream framing line too long"));
       }
@@ -981,9 +1022,9 @@ runtime::Task<runtime::Expected<ResponseHead, Error>> Connection::read_head(
     if (!header_end.has_value()) {
       co_return Result::fail(header_end.error());
     }
-    const std::string head_block =
-        reader.buffer.substr(0, header_end.value());
-    reader.buffer.erase(0, header_end.value() + 4);
+    const std::string head_block(
+        reader.peek().substr(0, header_end.value()));
+    reader.consume(header_end.value() + 4);
     auto head = ParseResponseHead(head_block);
     if (!head.has_value()) {
       co_return Result::fail(head.error());
@@ -999,7 +1040,9 @@ runtime::Task<runtime::Expected<ResponseHead, Error>> Connection::read_head(
   result.reason = std::move(parsed.reason);
   result.version = std::move(parsed.version);
   result.headers = std::move(parsed.headers);
-  result.buffered = std::move(reader.buffer);
+  if (!reader.empty()) {
+    result.buffered = std::string(reader.peek());
+  }
   co_return Result::ok(std::move(result));
 }
 
@@ -1022,7 +1065,7 @@ runtime::Task<runtime::Expected<Response, Error>> Connection::read_response(
     co_return Result::fail(got.error());
   }
   if (unread_tail != nullptr) {
-    *unread_tail = !reader.buffer.empty();
+    *unread_tail = !reader.empty();
   }
   co_return Result::ok(std::move(response));
 }
@@ -1434,7 +1477,7 @@ struct BodyStream::Impl {
     if (returned || !poolable || pool == nullptr || !done || cancelled) {
       return;
     }
-    if (!reader.buffer.empty()) {
+    if (!reader.empty()) {
       return;
     }
     returned = true;
@@ -1492,7 +1535,7 @@ BodyStream::next() {
       chunk.end = true;
       co_return Result::ok(std::move(chunk));
     }
-    while (state.reader.buffer.empty()) {
+    while (state.reader.empty()) {
       auto more = co_await fill_one();
       if (!more.has_value()) {
         co_return Result::fail(more.error().message());
@@ -1503,11 +1546,8 @@ BodyStream::next() {
       }
     }
     const std::uint64_t take = std::min<std::uint64_t>(
-        {*state.remaining, state.reader.buffer.size(), kStreamChunkBytes});
-    chunk.data.insert(chunk.data.end(), state.reader.buffer.begin(),
-                      state.reader.buffer.begin() +
-                          static_cast<std::ptrdiff_t>(take));
-    state.reader.buffer.erase(0, static_cast<std::size_t>(take));
+        {*state.remaining, state.reader.pending(), kStreamChunkBytes});
+    state.reader.take_into(chunk.data, static_cast<std::size_t>(take));
     *state.remaining -= take;
     if (*state.remaining == 0) {
       state.done = true;
@@ -1518,7 +1558,7 @@ BodyStream::next() {
   }
 
   if (state.framing == Impl::Framing::CloseDelimited) {
-    if (state.reader.buffer.empty()) {
+    if (state.reader.empty()) {
       auto more = co_await fill_one();
       if (!more.has_value()) {
         co_return Result::fail(more.error().message());
@@ -1530,11 +1570,8 @@ BodyStream::next() {
       }
     }
     const std::size_t take =
-        std::min<std::size_t>(state.reader.buffer.size(), kStreamChunkBytes);
-    chunk.data.insert(chunk.data.end(), state.reader.buffer.begin(),
-                      state.reader.buffer.begin() +
-                          static_cast<std::ptrdiff_t>(take));
-    state.reader.buffer.erase(0, take);
+        std::min<std::size_t>(state.reader.pending(), kStreamChunkBytes);
+    state.reader.take_into(chunk.data, take);
     co_return Result::ok(std::move(chunk));
   }
 
@@ -1591,7 +1628,7 @@ BodyStream::next() {
     }
     state.chunk_remaining = size;
   }
-  while (state.reader.buffer.empty()) {
+  while (state.reader.empty()) {
     auto more = co_await fill_one();
     if (!more.has_value()) {
       co_return Result::fail(more.error().message());
@@ -1602,11 +1639,8 @@ BodyStream::next() {
     }
   }
   const std::uint64_t take = std::min<std::uint64_t>(
-      {state.chunk_remaining, state.reader.buffer.size(), kStreamChunkBytes});
-  chunk.data.insert(chunk.data.end(), state.reader.buffer.begin(),
-                    state.reader.buffer.begin() +
-                        static_cast<std::ptrdiff_t>(take));
-  state.reader.buffer.erase(0, static_cast<std::size_t>(take));
+      {state.chunk_remaining, state.reader.pending(), kStreamChunkBytes});
+  state.reader.take_into(chunk.data, static_cast<std::size_t>(take));
   state.chunk_remaining -= take;
   if (state.chunk_remaining == 0) {
     state.need_chunk_crlf = true;
@@ -1664,9 +1698,9 @@ runtime::Task<runtime::Expected<StreamResponse, Error>> perform_stream(
       if (!header_end.has_value()) {
         co_return Result::fail(header_end.error());
       }
-      const std::string head_block =
-          reader.buffer.substr(0, header_end.value());
-      reader.buffer.erase(0, header_end.value() + 4);
+      const std::string head_block(
+          reader.peek().substr(0, header_end.value()));
+      reader.consume(header_end.value() + 4);
       auto parsed = ParseResponseHead(head_block);
       if (!parsed.has_value()) {
         co_return Result::fail(parsed.error());
@@ -1736,7 +1770,7 @@ runtime::Task<runtime::Expected<StreamResponse, Error>> perform_stream(
         !response.no_body && !chunked && !content_length.has_value();
     const bool reusable =
         ResponseAllowsReuse(version, response.headers, response.close_delimited,
-                            response.no_body && !reader.buffer.empty());
+                            response.no_body && !reader.empty());
     if (response.no_body) {
       if (reusable) {
         pool.release(url, std::move(connection), runtime::Clock::now());
