@@ -3,7 +3,8 @@
  * @brief Process entry point for the ronfire web server.
  *
  * Ignores SIGPIPE so writes to a closed socket report an error instead of
- * terminating the process. The main coroutine runs on a single event loop.
+ * terminating the process. The main coroutine accepts connections and
+ * dispatches them to a pool of worker event loops.
  */
 
 #include <csignal>

@@ -21,8 +21,9 @@ Implement `PluginFactory` from [`src/plugins.h`](../src/plugins.h):
 - For a route, return a `PluginHandler` from `build()`.
 - To observe requests without owning a route, return `true` from
   `observer_only()` and a `RequestObserver` from `build_observer()`.
-  `observe()` runs on the serving thread when ronfire chooses a final
-  response, including redirects and errors. Keep it fast. Each event includes
+  `observe()` runs on the serving worker thread when ronfire chooses a final
+  response, including redirects and errors, so it may be called concurrently
+  across workers. Keep it fast and synchronized. Each event includes
   the numeric TCP peer, `User-Agent`, the normalized host of an `http` or
   `https` `Referer`, and the raw `CF-Connecting-IP` and `CF-IPCountry` hints.
   The peer is empty for Unix sockets, and duplicate Cloudflare fields are

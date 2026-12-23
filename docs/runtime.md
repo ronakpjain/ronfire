@@ -1,27 +1,36 @@
 # Coroutine runtime
 
-ronfire runs its server on a custom, **single-threaded C++20 coroutine runtime**
-in [`src/runtime/`](../src/runtime/). The main thread runs a readiness event
-loop that multiplexes socket I/O and timers. Each connection has its own
-coroutine, and several connections can make progress on the same thread as
-their sockets become ready. There is no thread per connection or worker pool.
+ronfire runs its server on a custom **C++20 coroutine runtime** in
+[`src/runtime/`](../src/runtime/). Each `EventLoop` is a single-threaded
+readiness loop that multiplexes socket I/O and timers for the coroutines
+assigned to it. There is no thread per connection: a fixed pool of worker
+threads (one `EventLoop` per thread) shares the accepted connections, with
+`--threads` selecting the count and `0` using hardware concurrency. All
+coroutines for one connection stay on the same worker for its whole lifetime.
 
 ## From process startup to a response
 
 1. [`main()`](../src/main.cpp) calls `block_on(run(args))`. `block_on` installs
    an `EventLoop` on the calling thread and starts the main server task.
-2. The server task binds its Unix socket or TCP listener, plus an optional
-   plaintext listener, before accepting any connection. It then awaits
-   `accept_once()` independently for each listener. If a listener has no
-   queued connection, that loop suspends until the listener becomes readable.
-3. For each accepted socket, the server takes the current
-   [configuration snapshot](plugins.md#live-reload) and calls `EventLoop::spawn()` with a
-   connection task. `spawn()` starts it immediately on the same thread. When
-   the task suspends or finishes, the accept loop can continue.
-4. For HTTP/1.x the connection task reads one request, dispatches it to a plugin or the
+2. The server task creates an `EventLoopPool` with one worker thread per loop,
+   binds its Unix socket or TCP listener plus an optional plaintext listener,
+   and starts the configuration watcher on the main loop.
+3. The main loop awaits `accept_once()` independently for each listener. If a
+   listener has no queued connection, that loop suspends until the listener
+   becomes readable.
+4. For each accepted socket, the server takes the current
+   [configuration snapshot](plugins.md#live-reload) and submits a connection
+   task to `EventLoopPool::spawn()`, which picks the next worker in round-robin
+   order. `EventLoop::schedule()` queues the task under a mutex and writes one
+   byte to a non-blocking wake pipe so the worker's `poll()` or native queue
+   wakes immediately. When the task suspends or finishes, the accept loop can
+   continue.
+5. For HTTP/1.x the connection task reads one request, dispatches it to a plugin or the
    static file handler, and sends the response. Requests on a persistent
    connection are handled in order. While a socket operation waits for
-   readiness, the event loop can resume the listener or other connections.
+   readiness, the worker can resume its other connections. For HTTP/2, all
+   handler tasks and the completion queue for a connection live on that same
+   worker, so no cross-thread synchronization is needed for stream state.
 
 The accept and connection loops are in [`src/server.cpp`](../src/server.cpp).
 [`src/transport.cpp`](../src/transport.cpp) implements Unix and TCP listener
@@ -84,10 +93,10 @@ been sent or an error occurs.
 
 When a call would block, `ReadyAwaitable` registers the descriptor, event
 mask, optional deadline, and suspended coroutine with the current loop.
-The [event loop](../src/runtime/loop.cpp) uses `poll()` for small sets. At 64
-active waits it switches to a persistent kqueue on macOS or epoll on Linux.
-It switches back below 32 waits or falls back to `poll()` if registration
-fails. An indexed min-heap tracks deadlines. The loop chooses a timeout
+The [event loop](../src/runtime/loop.cpp) uses `poll()` for very small sets.
+At 8 active waits it switches to a persistent kqueue on macOS or epoll on
+Linux. It switches back below 4 waits or falls back to `poll()` if
+registration fails. An indexed min-heap tracks deadlines. The loop chooses a timeout
 from the nearest deadline and resumes waiters whose
 descriptors are ready or whose deadlines have expired. It also wakes socket
 waiters for hangups and errors so the next system call can report the
@@ -167,11 +176,17 @@ c++ -std=c++20 -Isrc runtime_demo.cpp \
 
 ## Constraints when extending the runtime
 
-- **Keep the event-loop thread available.** Scheduling is cooperative: a
-  coroutine that does lengthy computation or blocking I/O delays all other
-  tasks. Static file access and upstream DNS resolution currently run
-  synchronously. Deadlines govern readiness waits; they cannot interrupt
-  synchronous work.
+- **Keep every worker's event-loop thread available.** Scheduling is
+  cooperative: a coroutine that does lengthy computation or blocking I/O
+  delays all other connections assigned to that worker. Static file access and
+  upstream DNS resolution currently run synchronously on the serving thread.
+  Deadlines govern readiness waits; they cannot interrupt synchronous work.
+- **Synchronize shared state across workers.** Configuration snapshots,
+  `DocumentRoot` resolution, the static response cache, `TtlCache`, the
+  upstream `ConnectionPool`, and `AsyncLogger` are shared by all workers and
+  synchronized internally. Per-connection state (including HTTP/2 streams and
+  the completion queue) must stay on its owning worker. Custom plugins and
+  request observers must be safe to call concurrently.
 - **Register one readiness wait per descriptor.** The loop associates each
   ready descriptor with one waiter. Use `ReadyAnyAwaitable` when one coroutine
   must watch several descriptors at once; it still creates one logical waiter

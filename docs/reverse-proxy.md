@@ -232,7 +232,7 @@ OpenSSL's default trust store. There is no option to disable verification.
   WebSocket proxying is a pure byte relay with no frame or Close handling.
   Per-route Basic authentication is opt-in via `auth_sha256`; configure it
   before exposing a backend that previously relied on ingress authentication.
-- DNS resolution is synchronous on the event-loop thread.
+- DNS resolution is synchronous on the serving worker's event-loop thread.
 
 See [`websocket.md`](websocket.md) for the WebSocket relay's framing and idle
 timeout semantics.

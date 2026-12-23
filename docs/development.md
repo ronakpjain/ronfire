@@ -30,7 +30,7 @@ suspension, timeout units, and error returns alongside the declarations.
 [`src/handler.cpp`](../src/handler.cpp), which dispatches to the configured plugins
 before falling back to the website. The build separates these responsibilities:
 
-- `ronfire_runtime`: the single-threaded [coroutine scheduler and I/O](runtime.md).
+- `ronfire_runtime`: the [coroutine scheduler, I/O, and worker pool](runtime.md).
 - `ronfire_tls` and `ronfire_http`: TLS identities and session I/O, HTTP parsing
   and framing, HPACK, and downstream transport.
 - `ronfire_reverse_proxy`: the built-in proxy plugins, using `ronfire_routes`
