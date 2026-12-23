@@ -43,7 +43,17 @@ bool EqIgnoreCase(std::string_view a, std::string_view b) {
     return false;
   }
   for (std::size_t i = 0; i < a.size(); ++i) {
-    if (ToLowerAscii(a[i]) != ToLowerAscii(b[i])) {
+    const auto left = static_cast<unsigned char>(a[i]);
+    const auto right = static_cast<unsigned char>(b[i]);
+    const unsigned char diff = left ^ right;
+    if (diff == 0) {
+      continue;
+    }
+    if (diff != 0x20) {
+      return false;
+    }
+    const unsigned char lower = left | 0x20;
+    if (lower < 'a' || lower > 'z') {
       return false;
     }
   }
@@ -58,8 +68,17 @@ bool IsValidUtf8(std::string_view s) {
   const auto* bytes = reinterpret_cast<const std::uint8_t*>(s.data());
   std::size_t i = 0;
   while (i < s.size()) {
-    // Validate runs of ASCII eight bytes at a time, without an alignment
+    // Validate runs of ASCII thirty-two bytes at a time, without an alignment
     // requirement or reading beyond the header block.
+    if (s.size() - i >= 32) {
+      std::uint64_t words[4];
+      std::memcpy(words, bytes + i, sizeof(words));
+      if (((words[0] | words[1] | words[2] | words[3]) &
+           0x8080808080808080ULL) == 0) {
+        i += 32;
+        continue;
+      }
+    }
     if (s.size() - i >= sizeof(std::uint64_t)) {
       std::uint64_t word;
       std::memcpy(&word, bytes + i, sizeof(word));
@@ -155,6 +174,43 @@ bool IsHeaderToken(std::string_view value) {
     }
   }
   return true;
+}
+
+/**
+ * @param value Trimmed header field value.
+ * @return Whether the value contains a control byte other than tab.
+ */
+bool HasInvalidHeaderValueByte(std::string_view value) {
+  const auto* bytes = reinterpret_cast<const std::uint8_t*>(value.data());
+  constexpr std::uint64_t kHighBits = 0x8080808080808080ULL;
+  constexpr std::uint64_t kLow7Bits = 0x7f7f7f7f7f7f7f7fULL;
+  constexpr std::uint64_t kBias = 0x6060606060606060ULL;
+  std::size_t i = 0;
+  while (i < value.size()) {
+    if (value.size() - i >= sizeof(std::uint64_t)) {
+      std::uint64_t word;
+      std::memcpy(&word, bytes + i, sizeof(word));
+      // Low seven bits below 0x20 plus 0x60 leave bit 7 clear. Mask out
+      // high-bit bytes, which belong to UTF-8 sequences rather than controls.
+      const std::uint64_t biased = (word & kLow7Bits) + kBias;
+      if (((~biased) & kHighBits & ~word) == 0) {
+        i += sizeof(word);
+        continue;
+      }
+      const std::size_t end = i + sizeof(word);
+      for (; i < end; ++i) {
+        if (bytes[i] < 0x20 && bytes[i] != '\t') {
+          return true;
+        }
+      }
+      continue;
+    }
+    if (bytes[i] < 0x20 && bytes[i] != '\t') {
+      return true;
+    }
+    ++i;
+  }
+  return false;
 }
 
 /**
@@ -277,11 +333,46 @@ bool SplitRequestLine(std::string_view line, std::string_view& method,
 }
 
 /**
+ * @param raw One Transfer-Encoding field value.
+ * @param[in,out] coding_count Number of codings accumulated so far.
+ * @param[in,out] single_is_chunked Whether the first coding is chunked.
+ * @return Whether every coding is a nonempty token without parameters.
+ */
+bool AccumulateTransferCodings(std::string_view raw,
+                               std::size_t& coding_count,
+                               bool& single_is_chunked) {
+  std::size_t at = 0;
+  for (;;) {
+    const std::size_t comma = raw.find(',', at);
+    const std::size_t end =
+        comma == std::string_view::npos ? raw.size() : comma;
+    const std::string_view coding = TrimView(raw.substr(at, end - at));
+    if (coding.empty() || coding.find(';') != std::string_view::npos) {
+      return false;
+    }
+    ++coding_count;
+    if (coding_count == 1) {
+      single_is_chunked = EqIgnoreCase(coding, "chunked");
+    } else {
+      single_is_chunked = false;
+    }
+    if (comma == std::string_view::npos) {
+      break;
+    }
+    at = comma + 1;
+  }
+  return true;
+}
+
+/**
  * @brief Validates and records request body framing from parsed headers.
  * @param headers Wire-order headers.
  * @param policy Whether body framing is accepted.
  * @param transfer_encoding_count Number of Transfer-Encoding headers.
+ * @param first_transfer_encoding_index Index of the first Transfer-Encoding
+ *        header.
  * @param content_length_count Number of Content-Length headers.
+ * @param first_content_length_index Index of the first Content-Length header.
  * @param expect_count Number of Expect headers.
  * @param first_expect_index Index of the first Expect header.
  * @param[out] framing Framing fields populated on success.
@@ -291,7 +382,9 @@ bool SplitRequestLine(std::string_view line, std::string_view& method,
 std::optional<std::string> ParseRequestBodyFraming(
     const std::vector<std::pair<std::string, std::string>>& headers,
     RequestBodyPolicy policy, std::size_t transfer_encoding_count,
-    std::size_t content_length_count, std::size_t expect_count,
+    std::size_t first_transfer_encoding_index,
+    std::size_t content_length_count,
+    std::size_t first_content_length_index, std::size_t expect_count,
     std::size_t first_expect_index, RequestBodyFraming& framing) {
   if (expect_count != 0) {
     if (expect_count != 1) {
@@ -314,31 +407,22 @@ std::optional<std::string> ParseRequestBodyFraming(
   if (transfer_encoding_count != 0) {
     std::size_t coding_count = 0;
     bool single_is_chunked = false;
-    for (const auto& [name, value] : headers) {
-      if (!EqIgnoreCase(name, "transfer-encoding")) {
-        continue;
+    if (transfer_encoding_count == 1) {
+      if (!AccumulateTransferCodings(
+              headers[first_transfer_encoding_index].second, coding_count,
+              single_is_chunked)) {
+        return "unsupported transfer-encoding";
       }
-      const std::string_view raw = value;
-      std::size_t at = 0;
-      for (;;) {
-        const std::size_t comma = raw.find(',', at);
-        const std::size_t end =
-            comma == std::string_view::npos ? raw.size() : comma;
-        const std::string_view coding = TrimView(raw.substr(at, end - at));
-        if (coding.empty() ||
-            coding.find(';') != std::string_view::npos) {
+    } else {
+      for (std::size_t i = first_transfer_encoding_index;
+           i < headers.size(); ++i) {
+        if (!EqIgnoreCase(headers[i].first, "transfer-encoding")) {
+          continue;
+        }
+        if (!AccumulateTransferCodings(headers[i].second, coding_count,
+                                       single_is_chunked)) {
           return "unsupported transfer-encoding";
         }
-        ++coding_count;
-        if (coding_count == 1) {
-          single_is_chunked = EqIgnoreCase(coding, "chunked");
-        } else {
-          single_is_chunked = false;
-        }
-        if (comma == std::string_view::npos) {
-          break;
-        }
-        at = comma + 1;
       }
     }
     if (coding_count != 1 || !single_is_chunked) {
@@ -353,10 +437,7 @@ std::optional<std::string> ParseRequestBodyFraming(
 
   if (content_length_count != 0) {
     std::optional<std::uint64_t> length;
-    for (const auto& [name, raw] : headers) {
-      if (!EqIgnoreCase(name, "content-length")) {
-        continue;
-      }
+    auto consume = [&](std::string_view raw) -> std::optional<std::string> {
       std::uint64_t parsed = 0;
       if (!ParseU64(TrimView(raw), parsed)) {
         return "invalid Content-Length header";
@@ -365,6 +446,23 @@ std::optional<std::string> ParseRequestBodyFraming(
         return "ambiguous Content-Length headers";
       }
       length = parsed;
+      return std::nullopt;
+    };
+    if (content_length_count == 1) {
+      if (auto error = consume(headers[first_content_length_index].second);
+          error.has_value()) {
+        return error;
+      }
+    } else {
+      for (std::size_t i = first_content_length_index; i < headers.size();
+           ++i) {
+        if (!EqIgnoreCase(headers[i].first, "content-length")) {
+          continue;
+        }
+        if (auto error = consume(headers[i].second); error.has_value()) {
+          return error;
+        }
+      }
     }
     if (policy == RequestBodyPolicy::Reject) {
       return "GET and HEAD bodies or content-length framing are not supported";
@@ -571,7 +669,9 @@ runtime::Expected<bool, RequestReadError> ParseRequestBlock(
   std::size_t range_count = 0;
   std::size_t first_range_index = 0;
   std::size_t transfer_encoding_count = 0;
+  std::size_t first_transfer_encoding_index = 0;
   std::size_t content_length_count = 0;
+  std::size_t first_content_length_index = 0;
   std::size_t expect_count = 0;
   std::size_t first_expect_index = 0;
 
@@ -590,40 +690,57 @@ runtime::Expected<bool, RequestReadError> ParseRequestBlock(
       }
       const std::string_view name = TrimView(line.substr(0, colon));
       const std::string_view value = TrimView(line.substr(colon + 1));
-      bool bad_value = false;
-      for (char c : value) {
-        const auto byte = static_cast<unsigned char>(c);
-        if (byte < 0x20 && byte != '\t') {
-          bad_value = true;
-          break;
-        }
-      }
-      if (!IsHeaderToken(name) || bad_value) {
+      if (!IsHeaderToken(name) || HasInvalidHeaderValueByte(value)) {
         return Result::fail(
             RequestReadError::malformed("invalid header"));
       }
       request.headers.emplace_back(name, value);
-      if (EqIgnoreCase(name, "host")) {
-        ++host_fields;
-        if (host_fields == 1) {
-          request.authority.assign(value.data(), value.size());
-        } else if (host_fields == 2) {
-          request.authority.clear();
-        }
-      } else if (EqIgnoreCase(name, "range")) {
-        if (range_count == 0) {
-          first_range_index = request.headers.size() - 1;
-        }
-        ++range_count;
-      } else if (EqIgnoreCase(name, "transfer-encoding")) {
-        ++transfer_encoding_count;
-      } else if (EqIgnoreCase(name, "content-length")) {
-        ++content_length_count;
-      } else if (EqIgnoreCase(name, "expect")) {
-        if (expect_count == 0) {
-          first_expect_index = request.headers.size() - 1;
-        }
-        ++expect_count;
+      const std::size_t header_index = request.headers.size() - 1;
+      switch (ToLowerAscii(name.front())) {
+        case 'c':
+          if (EqIgnoreCase(name, "content-length")) {
+            if (content_length_count == 0) {
+              first_content_length_index = header_index;
+            }
+            ++content_length_count;
+          }
+          break;
+        case 'e':
+          if (EqIgnoreCase(name, "expect")) {
+            if (expect_count == 0) {
+              first_expect_index = header_index;
+            }
+            ++expect_count;
+          }
+          break;
+        case 'h':
+          if (EqIgnoreCase(name, "host")) {
+            ++host_fields;
+            if (host_fields == 1) {
+              request.authority.assign(value.data(), value.size());
+            } else if (host_fields == 2) {
+              request.authority.clear();
+            }
+          }
+          break;
+        case 'r':
+          if (EqIgnoreCase(name, "range")) {
+            if (range_count == 0) {
+              first_range_index = header_index;
+            }
+            ++range_count;
+          }
+          break;
+        case 't':
+          if (EqIgnoreCase(name, "transfer-encoding")) {
+            if (transfer_encoding_count == 0) {
+              first_transfer_encoding_index = header_index;
+            }
+            ++transfer_encoding_count;
+          }
+          break;
+        default:
+          break;
       }
       if (eol == std::string_view::npos) {
         break;
@@ -651,7 +768,8 @@ runtime::Expected<bool, RequestReadError> ParseRequestBlock(
 
   if (auto framing_error = ParseRequestBodyFraming(
           request.headers, policy, transfer_encoding_count,
-          content_length_count, expect_count, first_expect_index,
+          first_transfer_encoding_index, content_length_count,
+          first_content_length_index, expect_count, first_expect_index,
           request.framing);
       framing_error.has_value()) {
     return Result::fail(RequestReadError::malformed(*framing_error));

@@ -298,3 +298,100 @@ TEST(Http, BodyFramingAndPipelining) {
   EXPECT_TRUE(block_on(truncated_scenario()));
 }
 
+/** @brief Checks mixed-case dispatch, strict folding, and value byte rules. */
+TEST(Http, HeaderValidationAndLookupEdges) {
+  const auto mixed = parse_http_request(
+      "GET / HTTP/1.1\r\nhOsT: Example.COM\r\nX^Y: one\r\nx~y: two\r\n"
+      "ExPeCt: 100-Continue\r\n\r\n",
+      ronfire::RequestBodyPolicy::Allow);
+  ASSERT_TRUE(mixed.has_value());
+  EXPECT_EQ(mixed.value().authority, "Example.COM");
+  EXPECT_EQ(mixed.value().header("HOST"),
+            std::optional<std::string>("Example.COM"));
+  EXPECT_EQ(mixed.value().header("x^y"), std::optional<std::string>("one"));
+  EXPECT_EQ(mixed.value().header("X~Y"), std::optional<std::string>("two"));
+  EXPECT_TRUE(mixed.value().framing.expects_continue);
+  EXPECT_FALSE(mixed.value().framing.unsupported_expectation);
+
+  const auto caret_only =
+      parse_http_request("GET / HTTP/1.1\r\nX^Y: one\r\n\r\n");
+  ASSERT_TRUE(caret_only.has_value());
+  EXPECT_EQ(caret_only.value().header("x^y"),
+            std::optional<std::string>("one"));
+  EXPECT_FALSE(caret_only.value().header("X~Y").has_value());
+
+  const auto duplicate = parse_http_request(
+      "GET / HTTP/1.1\r\nX-Dup: one\r\nx-dup: two\r\n\r\n");
+  ASSERT_TRUE(duplicate.has_value());
+  EXPECT_EQ(duplicate.value().header("X-DUP"),
+            std::optional<std::string>("one"));
+
+  const auto utf8 = parse_http_request(
+      "GET / HTTP/1.1\r\nX-Text: \xc3\xa9\xc2\x85 value\twith-tab\r\n\r\n");
+  ASSERT_TRUE(utf8.has_value());
+  EXPECT_EQ(utf8.value().header("x-text"),
+            std::optional<std::string>(
+                "\xc3\xa9\xc2\x85 value\twith-tab"));
+
+  for (std::size_t lead : {std::size_t{0}, std::size_t{7}, std::size_t{8},
+                           std::size_t{31}}) {
+    std::string bad = "GET / HTTP/1.1\r\nX: " + std::string(lead, 'a') +
+                      '\x01' + "b\r\n\r\n";
+    EXPECT_FALSE(parse_http_request(bad).has_value());
+    std::string tabbed = "GET / HTTP/1.1\r\nX: " + std::string(lead, 'a') +
+                         '\t' + "b\r\n\r\n";
+    EXPECT_TRUE(parse_http_request(tabbed).has_value());
+  }
+}
+
+/** @brief Checks tracked framing positions across repeated mixed-case fields. */
+TEST(Http, FramingUsesTrackedHeaderPositions) {
+  const auto repeated = parse_http_request(
+      "POST /x HTTP/1.1\r\nX-First: a\r\ncOnTeNt-LeNgTh: 5\r\n"
+      "Content-Length: 5\r\n\r\n",
+      ronfire::RequestBodyPolicy::Allow);
+  ASSERT_TRUE(repeated.has_value());
+  EXPECT_TRUE(repeated.value().framing.present);
+  EXPECT_EQ(repeated.value().framing.content_length,
+            std::optional<std::uint64_t>(5));
+  EXPECT_FALSE(parse_http_request(
+                   "POST /x HTTP/1.1\r\nContent-Length: 5\r\nX: y\r\n"
+                   "content-length: 6\r\n\r\n",
+                   ronfire::RequestBodyPolicy::Allow)
+                   .has_value());
+
+  const auto similar = parse_http_request(
+      "POST /x HTTP/1.1\r\nContent-Lengths: 99\r\n"
+      "Transfer-Encodings: gzip\r\nX: y\r\nContent-Length: 0\r\n\r\n",
+      ronfire::RequestBodyPolicy::Allow);
+  ASSERT_TRUE(similar.has_value());
+  EXPECT_EQ(similar.value().framing.content_length,
+            std::optional<std::uint64_t>(0));
+  EXPECT_FALSE(similar.value().framing.chunked);
+
+  const auto chunked = parse_http_request(
+      "POST /x HTTP/1.1\r\nHost: example\r\nX: y\r\n"
+      "tRaNsFeR-eNcOdInG: ChUnKeD\r\n\r\n",
+      ronfire::RequestBodyPolicy::Allow);
+  ASSERT_TRUE(chunked.has_value());
+  EXPECT_TRUE(chunked.value().framing.present);
+  EXPECT_TRUE(chunked.value().framing.chunked);
+  EXPECT_FALSE(parse_http_request(
+                   "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nX: y\r\n"
+                   "transfer-encoding: chunked\r\n\r\n",
+                   ronfire::RequestBodyPolicy::Allow)
+                   .has_value());
+  EXPECT_FALSE(parse_http_request(
+                   "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nX: y\r\n"
+                   "Transfer-Encoding: gzip\r\n\r\n",
+                   ronfire::RequestBodyPolicy::Allow)
+                   .has_value());
+
+  const auto expects = parse_http_request(
+      "POST /x HTTP/1.1\r\nExpect: 100-continue\r\nX: y\r\n"
+      "Expect: 100-continue\r\n\r\n",
+      ronfire::RequestBodyPolicy::Allow);
+  ASSERT_TRUE(expects.has_value());
+  EXPECT_TRUE(expects.value().framing.unsupported_expectation);
+  EXPECT_FALSE(expects.value().framing.expects_continue);
+}
