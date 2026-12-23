@@ -470,8 +470,9 @@ void EventLoop::on_uring_complete(std::uint64_t id, int res) {
   if (it == uring_ops_.end()) return;
   UringOp op = std::move(it->second);
   uring_ops_.erase(it);
-  if (!op.is_timeout && op.fd >= 0 && op.done == nullptr) {
-    // IORING_OP_POLL_ADD is level-triggered; remove it once consumed.
+  if (!op.is_timeout && op.fd >= 0) {
+    // IORING_OP_POLL_ADD is level-triggered; remove it once consumed,
+    // whether it completed alone or as part of a paired wait.
     uring_->submit_poll_remove(id, next_uring_id_++);
   }
   if (op.done != nullptr) {
