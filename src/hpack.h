@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <span>
 #include <string>
 #include <utility>
@@ -119,7 +120,7 @@ class HpackDecoder {
   };
 
   /**
-   * @brief Resolves an HPACK address-space index.
+   * @brief Resolves only the name of an HPACK address-space index.
    *
    * Indices 1..61 address the static table; larger indices address dynamic
    * entries with index 62 being the newest. Index zero and out-of-range values
@@ -127,11 +128,9 @@ class HpackDecoder {
    *
    * @param index One-based static or dynamic table index.
    * @param name Receives the referenced name.
-   * @param value Receives the referenced value.
    * @return False when the index is zero or outside both tables.
    */
-  bool resolve_index(std::uint64_t index, std::string& name,
-                     std::string& value) const;
+  bool resolve_name(std::uint64_t index, std::string& name) const;
 
   /**
    * @brief Evicts entries and installs a new dynamic-table entry.
@@ -159,7 +158,7 @@ class HpackDecoder {
    */
   void set_dynamic_table_size(std::size_t size);
 
-  std::vector<Entry> dynamic_;              ///< Newest entry first.
+  std::deque<Entry> dynamic_;               ///< Newest entry first.
   std::size_t dynamic_size_ = 0;            ///< Sum of current entry sizes.
   std::size_t max_dynamic_size_ = 4096;     ///< Current table capacity.
   std::size_t allowed_dynamic_size_ = 4096; ///< Protocol maximum capacity.

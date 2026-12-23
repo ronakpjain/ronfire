@@ -5,7 +5,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -202,81 +204,163 @@ struct HuffmanNode {
   int symbol = -1;         ///< Symbol index for a leaf, or -1.
 };
 
+/** @brief One four-bit transition in the Huffman decoding state machine. */
+struct HuffmanTransition {
+  std::uint16_t next; ///< Tree node after consuming the nibble.
+  std::int16_t symbol; ///< Decoded symbol, or a kHuffman* sentinel.
+};
+
+constexpr std::int16_t kHuffmanNoSymbol = -1;
+constexpr std::int16_t kHuffmanInvalid = -2;
+
+/** @brief Immutable Huffman decoding tree plus its nibble lookup table. */
+struct HuffmanDecoder {
+  std::vector<HuffmanNode> tree;           ///< Prefix tree rooted at node zero.
+  std::vector<HuffmanTransition> table;    ///< Node x 16 nibble transitions.
+  std::vector<std::uint8_t> padding_depth; ///< Valid EOS-prefix padding depth.
+};
+
 /**
- * @brief Builds the Huffman decoding tree exactly once.
- * @return Immutable tree with the root at index zero.
+ * @brief Builds the Huffman decoding tables exactly once.
+ *
+ * The nibble table turns eight input bits into two table lookups instead of
+ * eight tree walks. Each nibble can complete at most one symbol because the
+ * shortest HPACK code is five bits, so one output symbol and the next state
+ * fully describe every transition. EOS and missing branches map to
+ * kHuffmanInvalid.
+ *
+ * @return Immutable decoder state with the root at index zero.
  */
-const std::vector<HuffmanNode>& huffman_tree() {
-  static const std::vector<HuffmanNode> tree = [] {
-    std::vector<HuffmanNode> nodes;
-    nodes.emplace_back();
+const HuffmanDecoder& huffman_decoder() {
+  static const HuffmanDecoder decoder = [] {
+    HuffmanDecoder built;
+    std::vector<std::uint8_t> depths;
+    built.tree.emplace_back();
+    depths.push_back(0);
     for (std::size_t symbol = 0; symbol < kHuffmanCodes.size(); ++symbol) {
       const HuffmanCode& code = kHuffmanCodes[symbol];
       std::size_t node = 0;
       for (int bit = static_cast<int>(code.bits) - 1; bit >= 0; --bit) {
         const int branch = static_cast<int>((code.code >> bit) & 1U);
-        int child = nodes[node].child[branch];
+        int child = built.tree[node].child[branch];
         if (child < 0) {
-          child = static_cast<int>(nodes.size());
-          nodes[node].child[branch] = child;
+          child = static_cast<int>(built.tree.size());
+          built.tree[node].child[branch] = child;
           // Growing may reallocate, so the child index is copied locally
-          // instead of holding a reference into nodes.
-          nodes.emplace_back();
+          // instead of holding a reference into the tree.
+          built.tree.emplace_back();
+          depths.push_back(static_cast<std::uint8_t>(depths[node] + 1));
         }
         node = static_cast<std::size_t>(child);
       }
-      nodes[node].symbol = static_cast<int>(symbol);
+      built.tree[node].symbol = static_cast<int>(symbol);
     }
-    return nodes;
+
+    const std::size_t node_count = built.tree.size();
+    built.table.resize(node_count * 16);
+    for (std::size_t start = 0; start < node_count; ++start) {
+      for (int nibble = 0; nibble < 16; ++nibble) {
+        HuffmanTransition transition{
+            static_cast<std::uint16_t>(start), kHuffmanNoSymbol};
+        std::size_t node = start;
+        int bits = depths[start];
+        bool invalid = false;
+        bool emitted = false;
+        for (int shift = 3; shift >= 0; --shift) {
+          const int branch = (nibble >> shift) & 1;
+          const int child = built.tree[node].child[branch];
+          if (child < 0) {
+            invalid = true;
+            break;
+          }
+          node = static_cast<std::size_t>(child);
+          ++bits;
+          if (bits > kMaxHuffmanBits) {
+            invalid = true;
+            break;
+          }
+          const int symbol = built.tree[node].symbol;
+          if (symbol < 0) continue;
+          if (symbol == kHuffmanEos || emitted) {
+            invalid = true;
+            break;
+          }
+          transition.symbol = static_cast<std::int16_t>(symbol);
+          emitted = true;
+          node = 0;
+          bits = 0;
+        }
+        if (invalid) {
+          transition.symbol = kHuffmanInvalid;
+          transition.next = 0;
+        } else {
+          transition.next = static_cast<std::uint16_t>(node);
+        }
+        built.table[start * 16 + static_cast<std::size_t>(nibble)] = transition;
+      }
+    }
+
+    // RFC 7541 Section 5.2 permits only a 1..7 bit all-ones tail, which is a
+    // prefix of the EOS code. Record which tree nodes correspond to those
+    // legal tail lengths.
+    built.padding_depth.assign(node_count, 0);
+    std::size_t node = 0;
+    for (int depth = 1; depth <= 7; ++depth) {
+      const int child = built.tree[node].child[1];
+      if (child < 0) break;
+      node = static_cast<std::size_t>(child);
+      if (built.tree[node].symbol >= 0) break;
+      built.padding_depth[node] = static_cast<std::uint8_t>(depth);
+    }
+    return built;
   }();
-  return tree;
+  return decoder;
 }
 
 /**
  * @brief Decodes one RFC 7541 Huffman string with padding validation.
  *
- * Bits are walked through a static prefix tree. Every complete symbol is
- * emitted immediately; symbol 256 (EOS) is rejected. After the last octet the
- * remaining bits must be an incomplete code no longer than 7 bits and must
- * consist entirely of ones, the most-significant prefix of the EOS code
- * (RFC 7541 Section 5.2). Any other tail, an 8-bit-or-longer tail, an invalid
- * branch, or an embedded EOS returns false.
+ * Input octets are consumed two nibbles at a time through the lookup table.
+ * Every complete symbol is emitted immediately; symbol 256 (EOS) is rejected.
+ * After the last octet the remaining bits must be an incomplete code no longer
+ * than 7 bits and must consist entirely of ones, the most-significant prefix
+ * of the EOS code (RFC 7541 Section 5.2). Any other tail, an 8-bit-or-longer
+ * tail, an invalid branch, or an embedded EOS returns false.
  *
  * @param encoded Huffman-coded octets.
  * @param out Receives decoded octets, cleared first.
  * @return False for EOS, invalid padding, or an invalid code.
  */
 bool decode_huffman(std::span<const std::uint8_t> encoded, std::string& out) {
-  const std::vector<HuffmanNode>& tree = huffman_tree();
+  const HuffmanDecoder& decoder = huffman_decoder();
+  const HuffmanTransition* table = decoder.table.data();
   out.clear();
+  if (encoded.empty()) return true;
+  if (encoded.size() <= std::numeric_limits<std::size_t>::max() / 8) {
+    out.reserve(encoded.size() * 8 / 5 + 1);
+  }
   std::size_t node = 0;
-  int bits = 0;
-  std::uint64_t pending = 0;
 
   for (const std::uint8_t byte : encoded) {
-    for (int shift = 7; shift >= 0; --shift) {
-      const int branch = static_cast<int>((byte >> shift) & 1U);
-      const int child = tree[node].child[branch];
-      if (child < 0) return false;
-      node = static_cast<std::size_t>(child);
-      pending = (pending << 1U) | static_cast<std::uint64_t>(branch);
-      ++bits;
-      if (bits > kMaxHuffmanBits) return false;
-      const int symbol = tree[node].symbol;
-      if (symbol >= 0) {
-        if (symbol == kHuffmanEos) return false;
-        out.push_back(static_cast<char>(static_cast<unsigned char>(symbol)));
-        node = 0;
-        bits = 0;
-        pending = 0;
-      }
+    const HuffmanTransition& high =
+        table[(node << 4) | static_cast<std::size_t>(byte >> 4)];
+    if (high.symbol == kHuffmanInvalid) return false;
+    if (high.symbol >= 0) {
+      out.push_back(static_cast<char>(static_cast<unsigned char>(high.symbol)));
     }
+    node = high.next;
+
+    const HuffmanTransition& low =
+        table[(node << 4) | static_cast<std::size_t>(byte & 0x0fU)];
+    if (low.symbol == kHuffmanInvalid) return false;
+    if (low.symbol >= 0) {
+      out.push_back(static_cast<char>(static_cast<unsigned char>(low.symbol)));
+    }
+    node = low.next;
   }
 
-  if (bits == 0) return true;
-  if (bits > 7) return false;
-  const std::uint64_t eos_prefix = (std::uint64_t{1} << bits) - 1;
-  return pending == eos_prefix;
+  if (node == 0) return true;
+  return decoder.padding_depth[node] != 0;
 }
 
 /**
@@ -363,9 +447,8 @@ bool decode_string(std::span<const std::uint8_t> block, std::size_t& pos,
   if (huffman) return decode_huffman(data, out);
 
   out.clear();
-  out.reserve(data.size());
-  for (const std::uint8_t byte : data) {
-    out.push_back(static_cast<char>(byte));
+  if (!data.empty()) {
+    out.assign(reinterpret_cast<const char*>(data.data()), data.size());
   }
   return true;
 }
@@ -390,7 +473,7 @@ bool add_size(std::size_t a, std::size_t b, std::size_t& out) {
  * @param out Receives name length + value length + 32.
  * @return False when the entry size is not representable.
  */
-bool compute_entry_size(const std::string& name, const std::string& value,
+bool compute_entry_size(std::string_view name, std::string_view value,
                         std::size_t& out) {
   std::size_t joined = 0;
   if (!add_size(name.size(), value.size(), joined)) return false;
@@ -398,40 +481,64 @@ bool compute_entry_size(const std::string& name, const std::string& value,
 }
 
 /**
- * @brief Appends an HPACK integer with a caller-supplied pattern byte.
- * @param out Destination buffer.
- * @param pattern High bits of the first octet.
- * @param prefix_bits Number of integer bits in the first octet.
+ * @brief Computes the octet length of an HPACK variable-length integer.
  * @param value Value to encode.
+ * @param prefix_bits Number of integer bits in the first octet.
+ * @return Number of octets the encoding occupies.
  */
-void encode_integer(std::vector<std::uint8_t>& out, std::uint8_t pattern,
-                    int prefix_bits, std::uint64_t value) {
+std::size_t encoded_integer_size(std::uint64_t value, int prefix_bits) {
   const std::uint64_t prefix_max =
       (std::uint64_t{1} << prefix_bits) - 1U;
-  if (value < prefix_max) {
-    out.push_back(static_cast<std::uint8_t>(
-        static_cast<std::uint64_t>(pattern) | value));
-    return;
-  }
-
-  out.push_back(static_cast<std::uint8_t>(
-      static_cast<std::uint64_t>(pattern) | prefix_max));
+  if (value < prefix_max) return 1;
   value -= prefix_max;
+  std::size_t size = 2;
   while (value >= 128U) {
-    out.push_back(static_cast<std::uint8_t>((value % 128U) + 128U));
     value /= 128U;
+    ++size;
   }
-  out.push_back(static_cast<std::uint8_t>(value));
+  return size;
 }
 
 /**
- * @brief Appends an uncompressed HPACK string literal.
- * @param out Destination buffer.
- * @param value String octets.
+ * @brief Writes an HPACK integer with a caller-supplied pattern byte.
+ * @param out Destination cursor, advanced past the encoded octets.
+ * @param pattern High bits of the first octet.
+ * @param prefix_bits Number of integer bits in the first octet.
+ * @param value Value to encode.
+ * @return Updated destination cursor.
  */
-void encode_string(std::vector<std::uint8_t>& out, std::string_view value) {
-  encode_integer(out, 0x00U, 7, static_cast<std::uint64_t>(value.size()));
-  out.insert(out.end(), value.begin(), value.end());
+std::uint8_t* write_integer(std::uint8_t* out, std::uint8_t pattern,
+                            int prefix_bits, std::uint64_t value) {
+  const std::uint64_t prefix_max =
+      (std::uint64_t{1} << prefix_bits) - 1U;
+  if (value < prefix_max) {
+    *out++ = static_cast<std::uint8_t>(pattern | value);
+    return out;
+  }
+
+  *out++ = static_cast<std::uint8_t>(pattern | prefix_max);
+  value -= prefix_max;
+  while (value >= 128U) {
+    *out++ = static_cast<std::uint8_t>((value & 0x7fU) | 0x80U);
+    value >>= 7U;
+  }
+  *out++ = static_cast<std::uint8_t>(value);
+  return out;
+}
+
+/**
+ * @brief Appends an uncompressed HPACK string literal to a sized buffer.
+ * @param out Destination cursor, advanced past the encoded string.
+ * @param value String octets.
+ * @return Updated destination cursor.
+ */
+std::uint8_t* write_string(std::uint8_t* out, std::string_view value) {
+  out = write_integer(out, 0x00U, 7, static_cast<std::uint64_t>(value.size()));
+  if (!value.empty()) {
+    std::memcpy(out, value.data(), value.size());
+    out += value.size();
+  }
+  return out;
 }
 
 }  // namespace
@@ -442,24 +549,21 @@ HpackDecoder::HpackDecoder(std::size_t max_dynamic_table_size)
     : max_dynamic_size_(max_dynamic_table_size),
       allowed_dynamic_size_(max_dynamic_table_size) {}
 
-bool HpackDecoder::resolve_index(std::uint64_t index, std::string& name,
-                                 std::string& value) const {
+bool HpackDecoder::resolve_name(std::uint64_t index,
+                                std::string& name) const {
   if (index == 0) return false;
 
   if (index <= kStaticTable.size()) {
     const StaticTableEntry& entry =
         kStaticTable[static_cast<std::size_t>(index - 1)];
     name.assign(entry.name);
-    value.assign(entry.value);
     return true;
   }
 
   const std::uint64_t dynamic_index =
       index - static_cast<std::uint64_t>(kStaticTable.size()) - 1U;
   if (dynamic_index >= dynamic_.size()) return false;
-  const Entry& entry = dynamic_[static_cast<std::size_t>(dynamic_index)];
-  name = entry.name;
-  value = entry.value;
+  name = dynamic_[static_cast<std::size_t>(dynamic_index)].name;
   return true;
 }
 
@@ -479,8 +583,7 @@ void HpackDecoder::insert_dynamic(std::string name, std::string value,
     dynamic_.pop_back();
   }
 
-  dynamic_.insert(dynamic_.begin(),
-                  Entry{std::move(name), std::move(value), size});
+  dynamic_.push_front(Entry{std::move(name), std::move(value), size});
   dynamic_size_ += size;
 }
 
@@ -516,6 +619,8 @@ HpackDecodeResult HpackDecoder::decode(std::span<const std::uint8_t> block,
     header_list_size += entry_size;
   };
 
+  std::string name;
+  std::string value;
   while (pos < block.size()) {
     const std::uint8_t first = block[pos];
 
@@ -537,24 +642,38 @@ HpackDecodeResult HpackDecoder::decode(std::span<const std::uint8_t> block,
     saw_header_field = true;
     const std::uint64_t max_index =
         static_cast<std::uint64_t>(kStaticTable.size()) + dynamic_.size();
-    std::string name;
-    std::string value;
 
     if ((first & 0x80U) != 0) {
-      // Indexed Header Field (1xxxxxxx).
+      // Indexed Header Field (1xxxxxxx). Copy directly from the referenced
+      // table entry only when the field will be emitted, and use the stored
+      // dynamic entry size instead of recomputing it from temporary strings.
       std::uint64_t index = 0;
-      if (!decode_integer(block, pos, 7, max_index, index) ||
-          !resolve_index(index, name, value)) {
+      if (!decode_integer(block, pos, 7, max_index, index) || index == 0) {
         return HpackDecodeResult::CompressionError;
       }
-      std::size_t entry_size = 0;
-      if (!compute_entry_size(name, value, entry_size)) {
-        header_list_too_large = true;
+      if (index <= kStaticTable.size()) {
+        const StaticTableEntry& entry =
+            kStaticTable[static_cast<std::size_t>(index - 1)];
+        std::size_t entry_size = 0;
+        if (!compute_entry_size(entry.name, entry.value, entry_size)) {
+          header_list_too_large = true;
+          continue;
+        }
+        count_field(entry_size);
+        if (!header_list_too_large) {
+          headers.emplace_back(entry.name, entry.value);
+        }
         continue;
       }
-      count_field(entry_size);
+      const std::uint64_t dynamic_index =
+          index - static_cast<std::uint64_t>(kStaticTable.size()) - 1U;
+      if (dynamic_index >= dynamic_.size()) {
+        return HpackDecodeResult::CompressionError;
+      }
+      const Entry& entry = dynamic_[static_cast<std::size_t>(dynamic_index)];
+      count_field(entry.size);
       if (!header_list_too_large) {
-        headers.emplace_back(std::move(name), std::move(value));
+        headers.emplace_back(entry.name, entry.value);
       }
       continue;
     }
@@ -573,7 +692,7 @@ HpackDecodeResult HpackDecoder::decode(std::span<const std::uint8_t> block,
       if (!decode_string(block, pos, name)) {
         return HpackDecodeResult::CompressionError;
       }
-    } else if (!resolve_index(name_index, name, value)) {
+    } else if (!resolve_name(name_index, name)) {
       return HpackDecodeResult::CompressionError;
     }
     value.clear();
@@ -609,12 +728,28 @@ HpackDecodeResult HpackDecoder::decode(std::span<const std::uint8_t> block,
 }
 
 std::vector<std::uint8_t> encode_hpack(const HpackHeaders& headers) {
-  std::vector<std::uint8_t> out;
+  std::size_t total = 0;
+  const auto add = [&](std::size_t part) {
+    if (part > std::numeric_limits<std::size_t>::max() - total) {
+      throw std::length_error("HPACK header block too large");
+    }
+    total += part;
+  };
   for (const auto& [name, value] : headers) {
     // Literal Header Field without Indexing, New Name (0000).
-    out.push_back(0x00U);
-    encode_string(out, name);
-    encode_string(out, value);
+    add(1);
+    add(encoded_integer_size(name.size(), 7));
+    add(name.size());
+    add(encoded_integer_size(value.size(), 7));
+    add(value.size());
+  }
+
+  std::vector<std::uint8_t> out(total);
+  std::uint8_t* cursor = out.data();
+  for (const auto& [name, value] : headers) {
+    *cursor++ = 0x00U;
+    cursor = write_string(cursor, name);
+    cursor = write_string(cursor, value);
   }
   return out;
 }

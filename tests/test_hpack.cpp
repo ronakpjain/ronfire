@@ -366,6 +366,17 @@ TEST(Hpack, HeaderListLimitKeepsState) {
             HpackDecodeResult::HeaderListTooLarge);
 }
 
+/** @brief Checks indexed fields still validate past the list limit. */
+TEST(Hpack, HeaderListLimitStillValidates) {
+  HpackDecoder decoder;
+  HpackHeaders headers;
+
+  // The first indexed field crosses the limit; the zero index that follows is
+  // still a fatal compression error rather than a skipped field.
+  EXPECT_EQ(Decode(decoder, "8280", headers, 1),
+            HpackDecodeResult::CompressionError);
+}
+
 /** @brief Checks an empty block, including a zero header-list limit. */
 TEST(Hpack, EmptyBlock) {
   HpackDecoder decoder;
@@ -433,6 +444,75 @@ TEST(Hpack, HuffmanPaddingValid) {
   EXPECT_EQ(headers, Headers({{"x", ""}}));
 }
 
+/** @brief Checks every legal EOS-prefix padding length across nibble states. */
+TEST(Hpack, HuffmanPaddingLengths) {
+  HpackDecoder decoder;
+  HpackHeaders headers;
+  const std::pair<const char*, const char*> cases[] = {
+      {"00017881e9", "j"},    // 1 pad bit
+      {"000178818f", "b"},    // 2 pad bits
+      {"000178811f", "a"},    // 3 pad bits
+      {"000178821f4f", "aj"}, // 4 pad bits
+      {"000178821c7f", "ab"}, // 5 pad bits
+      {"00017882fe3f", "!"},  // 6 pad bits
+      {"00017883e9fc7f", "j!"}, // 7 pad bits
+  };
+  for (const auto& [block, expected] : cases) {
+    EXPECT_EQ(Decode(decoder, block, headers), HpackDecodeResult::Ok)
+        << block;
+    EXPECT_EQ(headers, Headers({{"x", expected}})) << block;
+  }
+}
+
+/** @brief Checks long Huffman values and all 256 symbol values. */
+TEST(Hpack, HuffmanLongAndAllSymbols) {
+  HpackDecoder decoder;
+  HpackHeaders headers;
+
+  // "the quick brown fox jumps over the lazy dog 0123456789"
+  EXPECT_EQ(Decode(decoder,
+                   "000178a84ce553b5a6275523b0fe2a5253f953a5b4d6850fdcb6"
+                   "2899caa503f7e9490f3280089969b71d79ff",
+                   headers),
+            HpackDecodeResult::Ok);
+  EXPECT_EQ(headers,
+            Headers({{"x", "the quick brown fox jumps over the lazy dog "
+                           "0123456789"}}));
+
+  // Every octet value, including 20..30-bit codes, in one Huffman string.
+  EXPECT_EQ(Decode(decoder,
+                   "000178ffc803ffc7fffd8fffffe2fffffe3fffffe4fffffe5fffffe6"
+                   "fffffe7fffffe8ffffeafffffff3fffffa7fffffabffffffdfffffebf"
+                   "ffffecfffffedfffffeefffffefffffff0ffffff1ffffff2fffffffbff"
+                   "fffcffffffd3fffffd7fffffdbfffffdffffffe3fffffe7fffffebffff"
+                   "fed4fe3f9ffaffcabf1febfafefe7fdfd2cbb00089969b71d79fb9f7"
+                   "fff20ffbff3ff50ddbd7f061c58f265cd9f469d5af66dddbf871e5f9"
+                   "cff7ff7fffc3ff9ffe45fff4719242cb34e6e9d68a6a3d7dac426def"
+                   "e3cfaf7fffbfe7ffbffdffffffcfffe6ffff4bfff9ffffa3fffd3fff"
+                   "f53fffd5ffffb3fffeb7fffdaffffb7ffff73fffeeffffdeffffebff"
+                   "ffbfffffd9ffffdbfffebffffe0ffffeeffffc3ffff8bffff1ffffe4f"
+                   "ffee7fffb1ffff97fffd9ffffcdffff9fffffbffffdafffeeffff4ff"
+                   "ffb7fffee7fffe8ffffd3fffdeffffd5fffeeffffbdffffe1fffdffff"
+                   "f7fffff5ffffecffff07fff87fffe0ffff17fffedffff87ffff77fffe"
+                   "ffffeaffff8bfffe3ffff93ffff87fffcbffff37ffff1fffff83ffff"
+                   "e1fffebfffe3ffff3fffff2ffffa3ffffd9fffff17ffffc7fffff27ff"
+                   "ffdefffffbffffff2fffff8fffffb7fff97fff8fffffe6fffffc1ffff"
+                   "f87ffffe7fffffc5ffffe5fffe4ffff2fffffd1fffff4ffffffefffff"
+                   "e3fffffc9fffff97fffb3ffffcffffb7fffcdffff4ffff9ffffd1fff"
+                   "fcffffeaffffafffffddffffeffffff4fffff5fffffabffffa7ffffd7"
+                   "fffff9bffffecfffffb7fffff3fffffe8fffffd3fffffabfffff5ffff"
+                   "fff7ffffecfffffdbfffffbbfffff7ffffff0fffffbbf",
+                   headers),
+            HpackDecodeResult::Ok);
+  ASSERT_EQ(headers.size(), 1U);
+  EXPECT_EQ(headers[0].first, "x");
+  std::string all_bytes;
+  for (int value = 0; value < 256; ++value) {
+    all_bytes.push_back(static_cast<char>(value));
+  }
+  EXPECT_EQ(headers[0].second, all_bytes);
+}
+
 /** @brief Checks EOS and padding rejection in Huffman string literals. */
 TEST(Hpack, HuffmanErrors) {
   HpackDecoder decoder;
@@ -448,6 +528,12 @@ TEST(Hpack, HuffmanErrors) {
 
   // "00" completes '0' (00000) and leaves non-EOS padding 000.
   EXPECT_EQ(Decode(decoder, "0001788100", headers),
+            HpackDecodeResult::CompressionError);
+
+  // Non-all-ones three-bit tails after '0' are also rejected.
+  EXPECT_EQ(Decode(decoder, "0001788101", headers),
+            HpackDecodeResult::CompressionError);
+  EXPECT_EQ(Decode(decoder, "0001788106", headers),
             HpackDecodeResult::CompressionError);
 }
 
@@ -485,6 +571,53 @@ TEST(Hpack, DuplicateDynamicEntries) {
   // Newest duplicate is index 62; the previous identical entry is index 63.
   EXPECT_EQ(Decode(decoder, "bebf", headers), HpackDecodeResult::Ok);
   EXPECT_EQ(headers, Headers({{"a", "b"}, {"a", "b"}}));
+}
+
+/** @brief Checks encoder integer boundaries and exact output sizing. */
+TEST(Hpack, EncodeIntegerBoundaries) {
+  {
+    const std::string value(126, 'v');
+    const std::vector<std::uint8_t> encoded =
+        ronfire::encode_hpack(Headers({{"x", value}}));
+    ASSERT_EQ(encoded.size(), 1U + 2U + 1U + 126U);
+    EXPECT_EQ(encoded[0], 0x00U);
+    EXPECT_EQ(encoded[1], 0x01U);
+    EXPECT_EQ(encoded[2], static_cast<std::uint8_t>('x'));
+    EXPECT_EQ(encoded[3], 0x7eU);
+    EXPECT_EQ(encoded[4], static_cast<std::uint8_t>('v'));
+    EXPECT_EQ(encoded.back(), static_cast<std::uint8_t>('v'));
+  }
+  {
+    const std::string value(127, 'v');
+    const std::vector<std::uint8_t> encoded =
+        ronfire::encode_hpack(Headers({{"x", value}}));
+    ASSERT_EQ(encoded.size(), 1U + 2U + 2U + 127U);
+    EXPECT_EQ(encoded[3], 0x7fU);
+    EXPECT_EQ(encoded[4], 0x00U);
+    EXPECT_EQ(encoded[5], static_cast<std::uint8_t>('v'));
+    EXPECT_EQ(encoded.back(), static_cast<std::uint8_t>('v'));
+  }
+  {
+    const std::string value(128, 'v');
+    const std::vector<std::uint8_t> encoded =
+        ronfire::encode_hpack(Headers({{"x", value}}));
+    ASSERT_EQ(encoded.size(), 1U + 2U + 2U + 128U);
+    EXPECT_EQ(encoded[3], 0x7fU);
+    EXPECT_EQ(encoded[4], 0x01U);
+    EXPECT_EQ(encoded[5], static_cast<std::uint8_t>('v'));
+    EXPECT_EQ(encoded.back(), static_cast<std::uint8_t>('v'));
+  }
+  {
+    const std::string value(16384, 'v');
+    const std::vector<std::uint8_t> encoded =
+        ronfire::encode_hpack(Headers({{"x", value}}));
+    ASSERT_EQ(encoded.size(), 1U + 2U + 3U + 16384U);
+    EXPECT_EQ(encoded[3], 0x7fU);
+    EXPECT_EQ(encoded[4], 0x81U);
+    EXPECT_EQ(encoded[5], 0x7fU);
+    EXPECT_EQ(encoded[6], static_cast<std::uint8_t>('v'));
+    EXPECT_EQ(encoded.back(), static_cast<std::uint8_t>('v'));
+  }
 }
 
 /** @brief Checks encoder round trips, long lengths, and byte transparency. */
