@@ -30,8 +30,10 @@ struct UringReadAwaitable {
 
   bool await_ready() const noexcept { return false; }
   std::coroutine_handle<> await_suspend(std::coroutine_handle<> h) {
-    if (!EventLoop::current()->submit_uring_read(fd, buffer, capacity, deadline,
-                                                 h, result, timed_out)) {
+    // Deadline is enforced on the paired readiness wait after EAGAIN.
+    if (!EventLoop::current()->submit_uring_read(fd, buffer, capacity,
+                                                 std::nullopt, h, result,
+                                                 timed_out)) {
       *fallback = true;
       return h;
     }
