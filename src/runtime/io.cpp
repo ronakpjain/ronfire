@@ -9,7 +9,56 @@
 #include <cerrno>
 #include <utility>
 
+#if defined(__linux__)
+#include "runtime/loop.h"
+#endif
+
 namespace ronfire::runtime {
+
+#if defined(__linux__)
+namespace {
+
+/** @brief Suspends a coroutine on one batched io_uring read SQE. */
+struct UringReadAwaitable {
+  int fd;
+  char* buffer;
+  std::size_t capacity;
+  int* result;
+  bool* fallback;
+
+  bool await_ready() const noexcept { return false; }
+  std::coroutine_handle<> await_suspend(std::coroutine_handle<> h) {
+    if (!EventLoop::current()->submit_uring_read(
+            fd, buffer, capacity, std::nullopt, h, result, nullptr)) {
+      *fallback = true;
+      return h;
+    }
+    return std::noop_coroutine();
+  }
+  void await_resume() const noexcept {}
+};
+
+/** @brief Suspends a coroutine on one batched io_uring writev SQE. */
+struct UringWritevAwaitable {
+  int fd;
+  const struct iovec* iov;
+  int count;
+  int* result;
+  bool* fallback;
+
+  bool await_ready() const noexcept { return false; }
+  std::coroutine_handle<> await_suspend(std::coroutine_handle<> h) {
+    if (!EventLoop::current()->submit_uring_writev(fd, iov, count, h, result)) {
+      *fallback = true;
+      return h;
+    }
+    return std::noop_coroutine();
+  }
+  void await_resume() const noexcept {}
+};
+
+}  // namespace
+#endif
 
 void set_nonblocking(int fd) {
   // FIONBIO updates only non-blocking state in one call, preserving other
@@ -26,6 +75,24 @@ void set_nonblocking(int fd) {
 
 Task<Expected<ssize_t>> read_once(int fd, char* buffer, std::size_t capacity,
                                   std::optional<TimePoint> deadline) {
+#if defined(__linux__)
+  if (auto* loop = EventLoop::current(); loop != nullptr && loop->has_uring()) {
+    for (;;) {
+      int result = 0;
+      bool fallback = false;
+      co_await UringReadAwaitable{fd, buffer, capacity, &result, &fallback};
+      if (fallback) break;
+      if (result >= 0) co_return Expected<ssize_t>::ok(result);
+      if (result == -EINTR) continue;
+      if (result == -EAGAIN || result == -EWOULDBLOCK) {
+        const bool timed_out = co_await ReadyAwaitable{fd, POLLIN, deadline};
+        if (timed_out) co_return Expected<ssize_t>::fail(IoError{0, true});
+        continue;
+      }
+      co_return Expected<ssize_t>::fail(IoError{-result, false});
+    }
+  }
+#endif
   for (;;) {
     // Try first: data is usually already buffered, avoiding a poll cycle.
     const ssize_t n = ::read(fd, buffer, capacity);
@@ -50,6 +117,30 @@ Task<Expected<ssize_t>> read_once(int fd, char* buffer, std::size_t capacity,
 Task<Expected<bool>> write_all(int fd, const char* buffer, std::size_t length,
                                std::optional<TimePoint> deadline) {
   std::size_t sent = 0;
+#if defined(__linux__)
+  if (auto* loop = EventLoop::current(); loop != nullptr && loop->has_uring()) {
+    while (sent < length) {
+      struct iovec iov{const_cast<char*>(buffer + sent), length - sent};
+      int result = 0;
+      bool fallback = false;
+      co_await UringWritevAwaitable{fd, &iov, 1, &result, &fallback};
+      if (fallback) break;
+      if (result > 0) {
+        sent += static_cast<std::size_t>(result);
+        continue;
+      }
+      if (result == 0) co_return Expected<bool>::fail(IoError{EIO, false});
+      if (result == -EINTR) continue;
+      if (result == -EAGAIN || result == -EWOULDBLOCK) {
+        const bool timed_out = co_await ReadyAwaitable{fd, POLLOUT, deadline};
+        if (timed_out) co_return Expected<bool>::fail(IoError{0, true});
+        continue;
+      }
+      co_return Expected<bool>::fail(IoError{-result, false});
+    }
+    if (sent == length) co_return Expected<bool>::ok(true);
+  }
+#endif
   while (sent < length) {
     const ssize_t n = ::write(fd, buffer + sent, length - sent);
     if (n > 0) {

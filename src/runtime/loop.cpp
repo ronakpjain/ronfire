@@ -60,6 +60,9 @@ void WakePipe(int fd) {
 }  // namespace
 
 EventLoop::EventLoop() {
+#if defined(__linux__)
+  uring_ = UringQueue::create();
+#endif
   int fds[2] = {-1, -1};
   if (::pipe(fds) == 0) {
     PrepareWakeFd(fds[0]);
@@ -131,8 +134,16 @@ void EventLoop::run() {
         (timeout() < 0 || timeout() > 10 ? 10 : timeout());
     ready_.clear();
     wake_signaled_ = false;
-    if (!wait_native(wait_ms)) poll_once(wait_ms);
     settled_.clear();
+#if defined(__linux__)
+    if (uring_) {
+      wait_uring(wait_ms);
+      if (wake_signaled_) drain_wake();
+      for (auto handle : settled_) handle.resume();
+      continue;
+    }
+#endif
+    if (!wait_native(wait_ms)) poll_once(wait_ms);
     // Detach every settled registration before callbacks can close or recycle
     // descriptors, then dispatch tasks submitted from other threads.
     for (auto slot : ready_) settle(slot);
@@ -177,12 +188,34 @@ EventLoop::Waiter& EventLoop::acquire(std::coroutine_handle<> handle,
 
 void EventLoop::add_waiter(int fd, short events, std::coroutine_handle<> handle,
                            std::optional<TimePoint> deadline, WaiterState& state) {
+#if defined(__linux__)
+  if (uring_) {
+    if (fd < 0 && deadline.has_value()) {
+      const auto id = next_uring_id_++;
+      if (uring_->submit_timeout(*deadline, id)) {
+        uring_ops_.emplace(id, UringOp{handle, nullptr, nullptr, &state, {}, -1,
+                                       {}, false, false});
+        return;
+      }
+    }
+    if (fd >= 0) {
+      submit_uring_poll(fd, events, handle, &state, {});
+      return;
+    }
+  }
+#endif
   acquire(handle, deadline, state).first = {fd, events};
 }
 
 void EventLoop::add_waiter(int fd, short events, std::coroutine_handle<> handle,
                            std::optional<TimePoint> deadline,
                            std::shared_ptr<WaiterState> state) {
+#if defined(__linux__)
+  if (uring_ && fd >= 0) {
+    submit_uring_poll(fd, events, handle, state.get(), std::move(state));
+    return;
+  }
+#endif
   auto& waiter = acquire(handle, deadline, *state);
   waiter.first = {fd, events};
   waiter.owner = std::move(state);
@@ -356,9 +389,139 @@ bool EventLoop::wait_native(int timeout_ms) {
   return true;
 }
 
+#if defined(__linux__)
+bool EventLoop::submit_uring_read(int fd, char* buffer, std::size_t length,
+                                  std::optional<TimePoint> deadline,
+                                  std::coroutine_handle<> handle, int* result,
+                                  bool* timed_out) {
+  if (!uring_) return false;
+  const auto id = next_uring_id_++;
+  if (!uring_->submit_read(fd, buffer, length, id)) return false;
+  UringOp op;
+  op.handle = handle;
+  op.result = result;
+  op.timed_out = timed_out;
+  op.deadline = deadline.value_or(TimePoint{});
+  op.has_deadline = deadline.has_value();
+  uring_ops_.emplace(id, std::move(op));
+  if (deadline.has_value()) {
+    // Min-heap keyed by deadline.
+    uring_timers_.push_back(id);
+    std::size_t index = uring_timers_.size() - 1;
+    while (index > 0) {
+      const auto parent = (index - 1) / 2;
+      if (uring_ops_.at(uring_timers_[parent]).deadline <=
+          uring_ops_.at(id).deadline) break;
+      uring_timers_[index] = uring_timers_[parent];
+      index = parent;
+    }
+    uring_timers_[index] = id;
+  }
+  return true;
+}
+
+bool EventLoop::submit_uring_writev(int fd, const struct iovec* iov, int count,
+                                    std::coroutine_handle<> handle,
+                                    int* result) {
+  if (!uring_) return false;
+  const auto id = next_uring_id_++;
+  if (!uring_->submit_writev(fd, iov, count, id)) return false;
+  UringOp op;
+  op.handle = handle;
+  op.result = result;
+  uring_ops_.emplace(id, std::move(op));
+  return true;
+}
+
+void EventLoop::submit_uring_poll(int fd, short events,
+                                  std::coroutine_handle<> handle,
+                                  WaiterState* state,
+                                  std::shared_ptr<WaiterState> owner) {
+  const auto id = next_uring_id_++;
+  if (uring_->submit_poll(fd, events, id)) {
+    UringOp op;
+    op.handle = handle;
+    op.state = state;
+    op.owner = std::move(owner);
+    op.fd = fd;
+    uring_ops_.emplace(id, std::move(op));
+  } else {
+    // Ring full: fall back to the descriptor waiter path.
+    if (owner) add_waiter(fd, events, handle, std::nullopt, std::move(owner));
+    else add_waiter(fd, events, handle, std::nullopt, *state);
+  }
+}
+
+void EventLoop::on_uring_complete(std::uint64_t id, int res) {
+  const auto it = uring_ops_.find(id);
+  if (it == uring_ops_.end()) return;
+  UringOp op = std::move(it->second);
+  uring_ops_.erase(it);
+  if (op.settled) return;
+  op.settled = true;
+  if (op.result != nullptr) *op.result = res;
+  if (op.state != nullptr) op.state->ready_fd = op.fd;
+  if (op.handle) settled_.push_back(op.handle);
+}
+
+void EventLoop::wait_uring(int timeout_ms) {
+  // A periodic timeout SQE guarantees io_uring_enter() returns even with no
+  // descriptor activity; explicit deadlines are handled by uring_timers_.
+  const auto wake_id = next_uring_id_++;
+  const int wake_ms = timeout_ms >= 0 ? timeout_ms : 1000;
+  if (!uring_->submit_timeout(
+          Clock::now() + std::chrono::milliseconds(wake_ms), wake_id)) {
+    native_.reset();
+    poll_once(timeout_ms);
+    return;
+  }
+  uring_ops_.emplace(wake_id, UringOp{});
+  uring_->wait(1, [this](std::uint64_t id, int res) {
+    on_uring_complete(id, res);
+  });
+  // Settle expired read deadlines whose CQEs did not arrive in time.
+  const auto now = Clock::now();
+  while (!uring_timers_.empty()) {
+    const auto id = uring_timers_.front();
+    const auto it = uring_ops_.find(id);
+    if (it == uring_ops_.end() || !it->second.has_deadline ||
+        it->second.settled) {
+      uring_timers_.erase(uring_timers_.begin());
+      continue;
+    }
+    if (it->second.deadline > now) break;
+    UringOp op = std::move(it->second);
+    uring_ops_.erase(it);
+    op.settled = true;
+    if (op.timed_out != nullptr) *op.timed_out = true;
+    if (op.handle) settled_.push_back(op.handle);
+    uring_timers_.erase(uring_timers_.begin());
+  }
+  // Fallback waiters and cross-thread wake pipe are checked without blocking.
+  if (wake_enabled_ || !active_.empty()) {
+    poll_once(0);
+  }
+}
+#endif
+
 void EventLoop::run_until(bool* done) {
   while (!*done) {
     sweep_finished();
+#if defined(__linux__)
+    if (uring_) {
+      if (active_.empty() && uring_ops_.empty()) {
+        throw std::runtime_error("event loop deadlock: no waiters and main task incomplete");
+      }
+      const auto timeout = [this] {
+        return timers_.empty() ? -1 :
+            MillisecondsUntil(*waiters_[timers_.front()].deadline, Clock::now());
+      };
+      settled_.clear();
+      wait_uring(timeout());
+      for (auto handle : settled_) handle.resume();
+      continue;
+    }
+#endif
     if (active_.empty()) {
       throw std::runtime_error("event loop deadlock: no waiters and main task incomplete");
     }

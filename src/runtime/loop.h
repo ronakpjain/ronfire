@@ -3,6 +3,7 @@
 #pragma once
 
 #include <poll.h>
+#include <sys/uio.h>
 
 #include <atomic>
 #include <chrono>
@@ -16,6 +17,9 @@
 #include <vector>
 
 #include "runtime/task.h"
+#if defined(__linux__)
+#include "runtime/uring.h"
+#endif
 
 namespace ronfire::runtime {
 
@@ -127,6 +131,35 @@ class EventLoop {
    */
   void run_until(bool* done);
 
+  /** @return Whether this loop uses an io_uring backend (Linux only). */
+  bool has_uring() const noexcept {
+#if defined(__linux__)
+    return uring_ != nullptr;
+#else
+    return false;
+#endif
+  }
+
+#if defined(__linux__)
+  /**
+   * @brief Submits an io_uring read on behalf of a suspended coroutine.
+   * @param result Receives the CQE result (byte count or negative errno).
+   * @param timed_out Set when the deadline expires before the CQE arrives.
+   * @return False when the ring is full, so the caller can retry.
+   */
+  bool submit_uring_read(int fd, char* buffer, std::size_t length,
+                         std::optional<TimePoint> deadline,
+                         std::coroutine_handle<> handle, int* result,
+                         bool* timed_out);
+  /// @brief Submits an io_uring vectored write on behalf of a coroutine.
+  bool submit_uring_writev(int fd, const struct iovec* iov, int count,
+                           std::coroutine_handle<> handle, int* result);
+  /// @brief Submits an io_uring readiness wait for a suspended coroutine.
+  void submit_uring_poll(int fd, short events,
+                         std::coroutine_handle<> handle, WaiterState* state,
+                         std::shared_ptr<WaiterState> owner);
+#endif
+
   /** @return The current thread's event loop, or @c nullptr if none is installed. */
   static EventLoop* current() noexcept;
 
@@ -198,6 +231,16 @@ class EventLoop {
   /// @param timeout_ms Maximum wait in milliseconds, or -1.
   /// @return Whether the native queue handled the batch.
   bool wait_native(int timeout_ms);
+#if defined(__linux__)
+  /** @brief Drives one io_uring batch when the uring backend is active. */
+  void wait_uring(int timeout_ms);
+  /** @brief Dispatches one io_uring completion to its suspended coroutine. */
+  void on_uring_complete(std::uint64_t id, int res);
+  /** @brief Registers a deadline for an in-flight uring read operation. */
+  void add_uring_deadline(std::uint64_t id, TimePoint deadline,
+                          std::coroutine_handle<> handle, int* result,
+                          bool* timed_out);
+#endif
 
   /** @brief Destroys finished detached frames. */
   void sweep_finished();
@@ -236,6 +279,25 @@ class EventLoop {
   bool wake_enabled_ = false; ///< Whether the wake pipe is watched by this loop.
   bool wake_armed_ = false;   ///< Wake descriptor is installed in native_.
   bool wake_signaled_ = false; ///< Wake pipe was ready in the latest wait batch.
+#if defined(__linux__)
+  /** @brief One suspended io_uring operation and its completion target. */
+  struct UringOp {
+    std::coroutine_handle<> handle{};
+    int* result = nullptr;     ///< Receives the read/write CQE result.
+    bool* timed_out = nullptr; ///< Set when the deadline expires first.
+    WaiterState* state = nullptr; ///< Poll readiness result, if any.
+    std::shared_ptr<WaiterState> owner;
+    int fd = -1;                  ///< Descriptor for poll completions.
+    TimePoint deadline{};      ///< Deadline for read operations.
+    bool has_deadline = false;
+    bool settled = false;
+  };
+  std::unique_ptr<UringQueue> uring_; ///< Linux io_uring backend, if available.
+  std::unordered_map<std::uint64_t, UringOp> uring_ops_; ///< Live operations.
+  std::uint64_t next_uring_id_ = 1; ///< Monotonic io_uring user_data.
+  /// Deadline min-heap of uring read user_data ids.
+  std::vector<std::uint64_t> uring_timers_;
+#endif
 };
 
 /**
