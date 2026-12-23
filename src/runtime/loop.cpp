@@ -204,10 +204,12 @@ void EventLoop::add_waiter(int fd, short events, std::coroutine_handle<> handle,
                            std::optional<TimePoint> deadline,
                            std::shared_ptr<WaiterState> state) {
 #if defined(__linux__)
-  if (uring_ &&
-      submit_uring_wait({{fd, events}}, deadline, handle, state.get(),
-                        std::move(state))) {
-    return;
+  if (uring_) {
+    WaiterState* raw = state.get();
+    if (submit_uring_wait({{fd, events}}, deadline, handle, raw,
+                          std::move(state))) {
+      return;
+    }
   }
 #endif
   auto& waiter = acquire(handle, deadline, *state);
@@ -220,9 +222,11 @@ void EventLoop::add_waiter_any(const std::vector<FdWatch>& watches,
                                std::optional<TimePoint> deadline,
                                std::shared_ptr<WaiterState> state) {
 #if defined(__linux__)
-  if (uring_ && submit_uring_wait(watches, deadline, handle, state.get(),
-                                  std::move(state))) {
-    return;
+  if (uring_) {
+    WaiterState* raw = state.get();
+    if (submit_uring_wait(watches, deadline, handle, raw, std::move(state))) {
+      return;
+    }
   }
 #endif
   auto& waiter = acquire(handle, deadline, *state);
