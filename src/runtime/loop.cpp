@@ -507,8 +507,8 @@ void EventLoop::wait_uring(int timeout_ms) {
   }
   if (!uring_->submit_timeout(
           Clock::now() + std::chrono::milliseconds(wake_ms), wake_id)) {
-    native_.reset();
-    poll_once(timeout_ms);
+    // Ring full: check fallback waiters without blocking, then retry next cycle.
+    poll_once(0);
     return;
   }
   uring_ops_.emplace(wake_id, UringOp{});

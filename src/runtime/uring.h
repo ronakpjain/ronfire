@@ -29,7 +29,7 @@ namespace ronfire::runtime {
 class UringQueue {
  public:
   /// Number of ring entries (power of two).
-  static constexpr std::size_t kEntries = 256;
+  static constexpr std::size_t kEntries = 512;
   /// A completion result: user data identifying the waiter and syscall result.
   using Completion = std::function<void(std::uint64_t, int)>;
 
