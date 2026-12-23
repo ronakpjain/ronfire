@@ -489,7 +489,6 @@ void EventLoop::on_uring_complete(std::uint64_t id, int res) {
 void EventLoop::wait_uring(int timeout_ms) {
   // A periodic timeout SQE guarantees io_uring_enter() returns even with no
   // descriptor activity; explicit deadlines are handled by uring_timers_.
-  const auto wake_id = next_uring_id_++;
   int wake_ms = timeout_ms >= 0 ? timeout_ms : 1000;
   for (std::size_t i = 0; i < uring_timers_.size();) {
     const auto it = uring_ops_.find(uring_timers_[i]);
@@ -503,16 +502,23 @@ void EventLoop::wait_uring(int timeout_ms) {
     if (wake_ms < 0 || read_ms < wake_ms) wake_ms = read_ms;
     ++i;
   }
-  if (!uring_->submit_timeout(
-          Clock::now() + std::chrono::milliseconds(wake_ms), wake_id)) {
-    // Ring full: check fallback waiters without blocking, then retry next cycle.
-    poll_once(0);
-    return;
+  if (wake_timeout_id_ == 0 || uring_ops_.find(wake_timeout_id_) == uring_ops_.end()) {
+    const auto wake_id = next_uring_id_++;
+    if (!uring_->submit_timeout(
+            Clock::now() + std::chrono::milliseconds(wake_ms), wake_id)) {
+      // Ring full: check fallback waiters without blocking, then retry next cycle.
+      poll_once(0);
+      return;
+    }
+    uring_ops_.emplace(wake_id, UringOp{});
+    wake_timeout_id_ = wake_id;
   }
-  uring_ops_.emplace(wake_id, UringOp{});
   uring_->wait(1, [this](std::uint64_t id, int res) {
     on_uring_complete(id, res);
   });
+  if (uring_ops_.find(wake_timeout_id_) == uring_ops_.end()) {
+    wake_timeout_id_ = 0;
+  }
   // Settle expired read deadlines whose CQEs did not arrive in time.
   const auto now = Clock::now();
   for (std::size_t i = 0; i < uring_timers_.size();) {

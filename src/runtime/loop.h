@@ -304,6 +304,7 @@ class EventLoop {
   std::uint64_t next_uring_id_ = 1; ///< Monotonic io_uring user_data.
   /// Active uring read user_data ids carrying deadlines.
   std::vector<std::uint64_t> uring_timers_;
+  std::uint64_t wake_timeout_id_ = 0; ///< Single in-flight loop wake timeout.
 #endif
 };
 
