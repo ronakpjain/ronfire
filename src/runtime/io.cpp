@@ -23,13 +23,15 @@ struct UringReadAwaitable {
   int fd;
   char* buffer;
   std::size_t capacity;
+  std::optional<TimePoint> deadline;
   int* result;
+  bool* timed_out;
   bool* fallback;
 
   bool await_ready() const noexcept { return false; }
   std::coroutine_handle<> await_suspend(std::coroutine_handle<> h) {
-    if (!EventLoop::current()->submit_uring_read(
-            fd, buffer, capacity, std::nullopt, h, result, nullptr)) {
+    if (!EventLoop::current()->submit_uring_read(fd, buffer, capacity, deadline,
+                                                 h, result, timed_out)) {
       *fallback = true;
       return h;
     }
@@ -79,9 +81,12 @@ Task<Expected<ssize_t>> read_once(int fd, char* buffer, std::size_t capacity,
   if (auto* loop = EventLoop::current(); loop != nullptr && loop->has_uring()) {
     for (;;) {
       int result = 0;
+      bool timed_out = false;
       bool fallback = false;
-      co_await UringReadAwaitable{fd, buffer, capacity, &result, &fallback};
+      co_await UringReadAwaitable{fd, buffer, capacity, deadline, &result,
+                                  &timed_out, &fallback};
       if (fallback) break;
+      if (timed_out) co_return Expected<ssize_t>::fail(IoError{0, true});
       if (result >= 0) co_return Expected<ssize_t>::ok(result);
       if (result == -EINTR) continue;
       if (result == -EAGAIN || result == -EWOULDBLOCK) {
@@ -118,7 +123,8 @@ Task<Expected<bool>> write_all(int fd, const char* buffer, std::size_t length,
                                std::optional<TimePoint> deadline) {
   std::size_t sent = 0;
 #if defined(__linux__)
-  if (auto* loop = EventLoop::current(); loop != nullptr && loop->has_uring()) {
+  if (auto* loop = EventLoop::current();
+      loop != nullptr && loop->has_uring() && !deadline.has_value()) {
     while (sent < length) {
       struct iovec iov{const_cast<char*>(buffer + sent), length - sent};
       int result = 0;

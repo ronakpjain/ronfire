@@ -202,7 +202,13 @@ void EventLoop::add_waiter(int fd, short events, std::coroutine_handle<> handle,
       }
     }
     if (fd >= 0) {
-      submit_uring_poll(fd, events, handle, &state, {});
+      // Timed descriptor waits use the poll path so the shared timer heap
+      // can wake them without a paired io_uring timeout SQE.
+      if (deadline.has_value()) {
+        acquire(handle, deadline, state).first = {fd, events};
+      } else {
+        submit_uring_poll(fd, events, handle, &state, {});
+      }
       return;
     }
   }
@@ -215,7 +221,13 @@ void EventLoop::add_waiter(int fd, short events, std::coroutine_handle<> handle,
                            std::shared_ptr<WaiterState> state) {
 #if defined(__linux__)
   if (uring_ && fd >= 0) {
-    submit_uring_poll(fd, events, handle, state.get(), std::move(state));
+    if (deadline.has_value()) {
+      auto& waiter = acquire(handle, deadline, *state);
+      waiter.first = {fd, events};
+      waiter.owner = std::move(state);
+    } else {
+      submit_uring_poll(fd, events, handle, state.get(), std::move(state));
+    }
     return;
   }
 #endif
@@ -475,7 +487,15 @@ void EventLoop::wait_uring(int timeout_ms) {
   // A periodic timeout SQE guarantees io_uring_enter() returns even with no
   // descriptor activity; explicit deadlines are handled by uring_timers_.
   const auto wake_id = next_uring_id_++;
-  const int wake_ms = timeout_ms >= 0 ? timeout_ms : 1000;
+  int wake_ms = timeout_ms >= 0 ? timeout_ms : 1000;
+  if (!uring_timers_.empty()) {
+    const auto& front = uring_ops_.find(uring_timers_.front());
+    if (front != uring_ops_.end() && front->second.has_deadline &&
+        !front->second.settled) {
+      const int read_ms = MillisecondsUntil(front->second.deadline, Clock::now());
+      if (wake_ms < 0 || read_ms < wake_ms) wake_ms = read_ms;
+    }
+  }
   if (!uring_->submit_timeout(
           Clock::now() + std::chrono::milliseconds(wake_ms), wake_id)) {
     native_.reset();
@@ -511,6 +531,7 @@ void EventLoop::wait_uring(int timeout_ms) {
 }
 #endif
 
+#if defined(__linux__)
 void EventLoop::expire_timers() {
   const auto now = Clock::now();
   while (!timers_.empty()) {
@@ -520,6 +541,7 @@ void EventLoop::expire_timers() {
     settle(slot);
   }
 }
+#endif
 
 void EventLoop::run_until(bool* done) {
   while (!*done) {
