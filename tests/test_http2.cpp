@@ -1191,3 +1191,196 @@ TEST(Http2, FlowControlLargeBodies) {
   EXPECT_TRUE(block_on(scenario()));
   fs::remove_all(base, ec);
 }
+
+/** @brief Consumes coalesced frames and keeps a split trailing frame buffered. */
+TEST(Http2, CoalescedFramesAndPartialFrame) {
+  namespace fs = std::filesystem;
+  const fs::path base = fs::temp_directory_path() /
+                        ("ronfire-h2-burst-" + std::to_string(::getpid()));
+  std::error_code ec;
+  fs::remove_all(base, ec);
+  fs::create_directories(base);
+  WriteFile(base / "index.html", "<h1>one</h1>");
+  WriteFile(base / "page.html", "<h1>two</h1>");
+  WriteFile(base / "last.html", "<h1>three</h1>");
+  auto root_result = ronfire::DocumentRoot::make(base.string(), std::nullopt);
+  ASSERT_TRUE(root_result.has_value()) << root_result.error();
+  const auto& root = root_result.value();
+  ronfire::RouteConfig routes;
+  ronfire::TtlCache cache;
+  const ronfire::AsyncLogger logger;
+
+  SocketPair pair;
+  const int server_fd = pair.release_first();
+  const int client_fd = pair.second();
+  bool server_done = false;
+
+  auto scenario = [&]() -> Task<bool> {
+    EventLoop::current()->spawn(
+        RunServer(server_fd, &routes, &root, &cache, &logger, &server_done));
+    H2Client client(client_fd);
+    if (!co_await client.Start()) co_return false;
+    auto request_block = [](std::string path) {
+      return ronfire::encode_hpack(
+          {{":method", "GET"},
+           {":scheme", "https"},
+           {":authority", "localhost"},
+           {":path", std::move(path)}});
+    };
+    const auto first = request_block("/");
+    const auto second = request_block("/page.html");
+    const auto third = request_block("/last.html");
+    std::string burst;
+    AppendFrame(burst, 6, 0, 0, "pingpong");
+    AppendFrame(burst, 0x0a, 0, 0, "ignored");
+    AppendFrame(burst, 1, 4 | 1, 1,
+                std::string_view(reinterpret_cast<const char*>(first.data()),
+                                 first.size()));
+    AppendFrame(burst, 1, 4 | 1, 3,
+                std::string_view(reinterpret_cast<const char*>(second.data()),
+                                 second.size()));
+    std::string last_frame;
+    AppendFrame(last_frame, 1, 4 | 1, 5,
+                std::string_view(reinterpret_cast<const char*>(third.data()),
+                                 third.size()));
+    constexpr std::size_t kSplit = 7;
+    burst.append(last_frame.data(), kSplit);
+    if (!co_await client.SendBytes(burst)) co_return false;
+
+    ronfire::HpackDecoder decoder;
+    std::unordered_map<std::uint32_t, ResponseState> responses;
+    bool decode_error = false;
+    bool saw_ping = false;
+    int ended = 0;
+    while (!saw_ping || ended < 2) {
+      Frame frame;
+      if (!co_await client.ReadFrame(frame)) {
+        co_return false;
+      }
+      if (frame.type == 6 && (frame.flags & 1) != 0) {
+        saw_ping = frame.payload == "pingpong";
+        continue;
+      }
+      if (frame.type != 0 && frame.type != 1 && frame.type != 9) {
+        continue;
+      }
+      if (frame.stream != 1 && frame.stream != 3) {
+        continue;
+      }
+      ResponseState& state = responses[frame.stream];
+      const bool was_ended = state.ended;
+      ApplyFrame(state, frame, decoder, decode_error);
+      if (!was_ended && state.ended) {
+        ++ended;
+      }
+    }
+    if (!co_await client.SendBytes(last_frame.substr(kSplit))) {
+      co_return false;
+    }
+    ResponseState last;
+    if (!co_await ReadResponse(client, 5, decoder, last)) {
+      co_return false;
+    }
+    ::shutdown(client_fd, SHUT_WR);
+    const bool stopped = co_await WaitForServer(&server_done);
+    co_return !decode_error && saw_ping && stopped &&
+              HeaderValue(responses[1].headers, ":status") == "200" &&
+              responses[1].body == "<h1>one</h1>" &&
+              HeaderValue(responses[3].headers, ":status") == "200" &&
+              responses[3].body == "<h1>two</h1>" &&
+              HeaderValue(last.headers, ":status") == "200" &&
+              last.body == "<h1>three</h1>";
+  };
+  EXPECT_TRUE(block_on(scenario()));
+  fs::remove_all(base, ec);
+}
+
+/** @brief Reassembles HEADERS/CONTINUATION and strips HEADERS padding/priority. */
+TEST(Http2, ContinuationAndPaddedPriorityHeaders) {
+  namespace fs = std::filesystem;
+  const fs::path base = fs::temp_directory_path() /
+                        ("ronfire-h2-cont-" + std::to_string(::getpid()));
+  std::error_code ec;
+  fs::remove_all(base, ec);
+  fs::create_directories(base);
+  WriteFile(base / "index.html", "<h1>split</h1>");
+  WriteFile(base / "page.html", "<h1>padded</h1>");
+  auto root_result = ronfire::DocumentRoot::make(base.string(), std::nullopt);
+  ASSERT_TRUE(root_result.has_value()) << root_result.error();
+  const auto& root = root_result.value();
+  ronfire::RouteConfig routes;
+  ronfire::TtlCache cache;
+  const ronfire::AsyncLogger logger;
+
+  SocketPair pair;
+  const int server_fd = pair.release_first();
+  const int client_fd = pair.second();
+  bool server_done = false;
+
+  auto scenario = [&]() -> Task<bool> {
+    EventLoop::current()->spawn(
+        RunServer(server_fd, &routes, &root, &cache, &logger, &server_done));
+    H2Client client(client_fd);
+    if (!co_await client.Start()) co_return false;
+    auto request_block = [](std::string path) {
+      return ronfire::encode_hpack(
+          {{":method", "GET"},
+           {":scheme", "https"},
+           {":authority", "localhost"},
+           {":path", std::move(path)}});
+    };
+    const auto split_block = request_block("/");
+    const std::size_t half = split_block.size() / 2;
+    const auto split_view =
+        std::string_view(reinterpret_cast<const char*>(split_block.data()),
+                         split_block.size());
+    const auto padded_block = request_block("/page.html");
+
+    std::string burst;
+    // END_STREAM stays on the initial HEADERS frame; END_HEADERS moves to
+    // the trailing CONTINUATION frame.
+    AppendFrame(burst, 1, 1, 1, split_view.substr(0, half));
+    AppendFrame(burst, 9, 4, 1, split_view.substr(half));
+    std::string padded_payload;
+    padded_payload.push_back(static_cast<char>(3));
+    padded_payload.append(5, '\0');
+    padded_payload.append(
+        reinterpret_cast<const char*>(padded_block.data()),
+        padded_block.size());
+    padded_payload.append(3, '\0');
+    AppendFrame(burst, 1, 8 | 0x20 | 4 | 1, 3, padded_payload);
+    if (!co_await client.SendBytes(burst)) co_return false;
+
+    ronfire::HpackDecoder decoder;
+    std::unordered_map<std::uint32_t, ResponseState> responses;
+    bool decode_error = false;
+    int ended = 0;
+    while (ended < 2) {
+      Frame frame;
+      if (!co_await client.ReadFrame(frame)) {
+        co_return false;
+      }
+      if (frame.type != 0 && frame.type != 1 && frame.type != 9) {
+        continue;
+      }
+      if (frame.stream != 1 && frame.stream != 3) {
+        continue;
+      }
+      ResponseState& state = responses[frame.stream];
+      const bool was_ended = state.ended;
+      ApplyFrame(state, frame, decoder, decode_error);
+      if (!was_ended && state.ended) {
+        ++ended;
+      }
+    }
+    ::shutdown(client_fd, SHUT_WR);
+    const bool stopped = co_await WaitForServer(&server_done);
+    co_return !decode_error && stopped &&
+              HeaderValue(responses[1].headers, ":status") == "200" &&
+              responses[1].body == "<h1>split</h1>" &&
+              HeaderValue(responses[3].headers, ":status") == "200" &&
+              responses[3].body == "<h1>padded</h1>";
+  };
+  EXPECT_TRUE(block_on(scenario()));
+  fs::remove_all(base, ec);
+}

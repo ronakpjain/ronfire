@@ -106,7 +106,7 @@ void AppendUint32(std::string& out, std::uint32_t value) {
  * @param offset Start offset.
  * @return The 32-bit value at @p offset.
  */
-std::uint32_t ReadUint32(const std::string& data, std::size_t offset) {
+std::uint32_t ReadUint32(std::string_view data, std::size_t offset) {
   return (static_cast<std::uint32_t>(
               static_cast<unsigned char>(data[offset]))
           << 24) |
@@ -558,6 +558,7 @@ class Http2Connection {
       co_return false;
     }
     in_.erase(0, kClientPreface.size());
+    in_offset_ = 0;
     co_return true;
   }
 
@@ -748,31 +749,48 @@ class Http2Connection {
 
   /** @return False on a connection error; partial frames stay buffered. */
   bool ProcessFrames() {
-    while (in_.size() >= kFrameHeaderBytes) {
+    const auto flush_consumed = [this]() {
+      if (in_offset_ == in_.size()) {
+        in_.clear();
+        in_offset_ = 0;
+      } else if (in_offset_ != 0) {
+        in_.erase(0, in_offset_);
+        in_offset_ = 0;
+      }
+    };
+    while (in_.size() - in_offset_ >= kFrameHeaderBytes) {
+      const char* const frame = in_.data() + in_offset_;
+      const auto* const bytes =
+          reinterpret_cast<const unsigned char*>(frame);
       const std::uint32_t length =
-          (static_cast<std::uint32_t>(static_cast<unsigned char>(in_[0])) << 16) |
-          (static_cast<std::uint32_t>(static_cast<unsigned char>(in_[1])) << 8) |
-          static_cast<std::uint32_t>(static_cast<unsigned char>(in_[2]));
+          (static_cast<std::uint32_t>(bytes[0]) << 16) |
+          (static_cast<std::uint32_t>(bytes[1]) << 8) |
+          static_cast<std::uint32_t>(bytes[2]);
       if (length > kMaxInboundFrameBytes) {
         FailConnection(kFrameSizeError, "inbound frame exceeds 16384 bytes");
         return false;
       }
-      if (in_.size() < kFrameHeaderBytes + length) {
+      if (in_.size() - in_offset_ < kFrameHeaderBytes + length) {
         break;
       }
-      const auto type = static_cast<std::uint8_t>(in_[3]);
-      const auto flags = static_cast<std::uint8_t>(in_[4]);
+      const auto type = static_cast<std::uint8_t>(bytes[3]);
+      const auto flags = static_cast<std::uint8_t>(bytes[4]);
       const std::uint32_t stream_id =
-          ReadUint32(in_, 5) & 0x7fffffffu;
-      std::string payload = in_.substr(kFrameHeaderBytes, length);
-      in_.erase(0, kFrameHeaderBytes + length);
-      if (!HandleFrame(type, flags, stream_id, std::move(payload))) {
+          (static_cast<std::uint32_t>(bytes[5]) << 24) |
+          (static_cast<std::uint32_t>(bytes[6]) << 16) |
+          (static_cast<std::uint32_t>(bytes[7]) << 8) |
+          static_cast<std::uint32_t>(bytes[8]);
+      const std::string_view payload(frame + kFrameHeaderBytes, length);
+      in_offset_ += kFrameHeaderBytes + length;
+      if (!HandleFrame(type, flags, stream_id & 0x7fffffffu, payload)) {
         return false;
       }
       if (fatal_ || close_after_flush_) {
+        flush_consumed();
         return true;
       }
     }
+    flush_consumed();
     return true;
   }
 
@@ -785,12 +803,12 @@ class Http2Connection {
    * @return False on a connection error; stream-local errors allow processing to continue.
    */
   bool HandleFrame(std::uint8_t type, std::uint8_t flags,
-                   std::uint32_t stream_id, std::string payload) {
+                   std::uint32_t stream_id, std::string_view payload) {
     switch (type) {
       case kData:
-        return HandleData(flags, stream_id, std::move(payload));
+        return HandleData(flags, stream_id, payload);
       case kHeaders:
-        return HandleHeaders(flags, stream_id, std::move(payload));
+        return HandleHeaders(flags, stream_id, payload);
       case kPriority:
         if (stream_id == 0 || payload.size() != 5) {
           FailConnection(kFrameSizeError, "malformed PRIORITY frame");
@@ -809,7 +827,7 @@ class Http2Connection {
         CloseStream(stream_id);
         return true;
       case kSettings:
-        return HandleSettings(flags, stream_id, std::move(payload));
+        return HandleSettings(flags, stream_id, payload);
       case kPushPromise:
         FailConnection(kProtocolError, "clients cannot send PUSH_PROMISE");
         return false;
@@ -830,9 +848,9 @@ class Http2Connection {
         close_after_flush_ = true;
         return true;
       case kWindowUpdate:
-        return HandleWindowUpdate(stream_id, std::move(payload));
+        return HandleWindowUpdate(stream_id, payload);
       case kContinuation:
-        return HandleContinuation(flags, stream_id, std::move(payload));
+        return HandleContinuation(flags, stream_id, payload);
       default:
         return true;
     }
@@ -846,7 +864,7 @@ class Http2Connection {
    * @return False on a connection error; stream-local errors allow processing to continue.
    */
   bool HandleSettings(std::uint8_t flags, std::uint32_t stream_id,
-                      std::string payload) {
+                      std::string_view payload) {
     if (stream_id != 0) {
       FailConnection(kProtocolError, "SETTINGS on a stream");
       return false;
@@ -899,7 +917,7 @@ class Http2Connection {
    * @param payload Frame bytes following the nine-byte header.
    * @return False on a connection error; stream-local errors allow processing to continue.
    */
-  bool HandleWindowUpdate(std::uint32_t stream_id, std::string payload) {
+  bool HandleWindowUpdate(std::uint32_t stream_id, std::string_view payload) {
     if (payload.size() != 4) {
       FailConnection(kFrameSizeError, "malformed WINDOW_UPDATE frame");
       return false;
@@ -940,7 +958,7 @@ class Http2Connection {
    * @return False on a connection error; stream-local errors allow processing to continue.
    */
   bool HandleData(std::uint8_t flags, std::uint32_t stream_id,
-                  std::string payload) {
+                  std::string_view payload) {
     if (stream_id == 0) {
       FailConnection(kProtocolError, "DATA on the connection");
       return false;
@@ -1047,7 +1065,7 @@ class Http2Connection {
    * @return False on a connection error; stream-local errors allow processing to continue.
    */
   bool HandleHeaders(std::uint8_t flags, std::uint32_t stream_id,
-                     std::string payload) {
+                     std::string_view payload) {
     if (stream_id == 0 || (stream_id & 1u) == 0 ||
         stream_id <= last_stream_id_) {
       FailConnection(kProtocolError,
@@ -1099,7 +1117,7 @@ class Http2Connection {
       continuation_stream_ = stream_id;
       continuation_end_stream_ = end_stream;
       header_deadline_ = runtime::Clock::now() + kRequestIdleTimeout;
-      header_block_ = payload.substr(offset, end - offset);
+      header_block_.assign(payload.data() + offset, end - offset);
       if (header_block_.size() > kMaxHeaderBlockBytes) {
         FailConnection(kEnhanceYourCalm, "header block is too large");
         return false;
@@ -1118,12 +1136,12 @@ class Http2Connection {
    * @return False on a connection error; stream-local errors allow processing to continue.
    */
   bool HandleContinuation(std::uint8_t flags, std::uint32_t stream_id,
-                          std::string payload) {
+                          std::string_view payload) {
     if (!continuation_active_ || stream_id != continuation_stream_) {
       FailConnection(kProtocolError, "unexpected CONTINUATION");
       return false;
     }
-    header_block_ += payload;
+    header_block_.append(payload.data(), payload.size());
     if (header_block_.size() > kMaxHeaderBlockBytes) {
       FailConnection(kEnhanceYourCalm, "header block is too large");
       return false;
@@ -1133,8 +1151,10 @@ class Http2Connection {
     }
     continuation_active_ = false;
     header_deadline_.reset();
-    return ProcessHeaderBlock(stream_id, continuation_end_stream_,
-                              std::move(header_block_));
+    const bool processed =
+        ProcessHeaderBlock(stream_id, continuation_end_stream_, header_block_);
+    header_block_.clear();
+    return processed;
   }
 
   /**
@@ -1145,7 +1165,7 @@ class Http2Connection {
    * @return False on a connection error, true for stream-local responses.
    */
   bool ProcessHeaderBlock(std::uint32_t stream_id, bool end_stream,
-                          std::string block) {
+                          std::string_view block) {
     HpackHeaders headers;
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(block.data());
     const HpackDecodeResult decoded = decoder_.decode(
@@ -1602,7 +1622,8 @@ class Http2Connection {
   std::string peer_ip_; ///< Numeric peer address, or empty without observers.
 
   HpackDecoder decoder_; ///< Connection-wide dynamic header table.
-  std::string in_; ///< Unconsumed wire bytes.
+  std::string in_; ///< Wire bytes, including any consumed prefix before @ref in_offset_.
+  std::size_t in_offset_ = 0; ///< Consumed prefix length in @ref in_.
   std::string out_; ///< Frames waiting for transport writes.
   std::unordered_map<std::uint32_t, Stream> streams_; ///< Live streams keyed by client ID.
   std::uint32_t last_stream_id_ = 0; ///< Highest accepted client stream ID.

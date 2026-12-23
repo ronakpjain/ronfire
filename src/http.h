@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -290,9 +291,39 @@ class BufferedReader {
    * @brief Seeds the buffer, for example to test pipelining without a socket.
    * @param bytes Bytes to append after the current buffered data.
    */
-  void append(std::string bytes) { buffer_ += bytes; }
+  void append(std::string bytes) {
+    compact_buffer();
+    buffer_ += bytes;
+  }
 
  private:
+  /// @return Unconsumed bytes remaining in @ref buffer_.
+  std::size_t buffered_size() const noexcept {
+    return buffer_.size() - buffer_offset_;
+  }
+
+  /// @return A view of the unconsumed bytes remaining in @ref buffer_.
+  std::string_view buffered_view() const noexcept {
+    return std::string_view(buffer_.data() + buffer_offset_, buffered_size());
+  }
+
+  /// @param count Leading unconsumed bytes to mark as read.
+  void consume_buffer(std::size_t count) noexcept { buffer_offset_ += count; }
+
+  /** @brief Removes any consumed prefix once, retaining unconsumed bytes. */
+  void compact_buffer() {
+    if (buffer_offset_ == 0) {
+      return;
+    }
+    if (buffer_offset_ >= buffer_.size()) {
+      buffer_.clear();
+      buffer_offset_ = 0;
+      return;
+    }
+    buffer_.erase(0, buffer_offset_);
+    buffer_offset_ = 0;
+  }
+
   /// Read into connection-owned storage with the correct transport.
   runtime::Task<runtime::Expected<ssize_t>> read_chunk(
       std::optional<runtime::TimePoint> deadline);
@@ -310,9 +341,10 @@ class BufferedReader {
    * @brief Reads one CRLF-terminated body-framing line.
    * @param deadline Absolute deadline for a readiness wait.
    * @param max_bytes Maximum line bytes, excluding CRLF.
-   * @return A task yielding the line without its delimiter, or an error.
+   * @return A task yielding a view of the line without its delimiter, or an
+   *         error. The view remains valid until the next buffer operation.
    */
-  runtime::Task<runtime::Expected<std::string, RequestBodyReadError>>
+  runtime::Task<runtime::Expected<std::string_view, RequestBodyReadError>>
   read_body_line(std::optional<runtime::TimePoint> deadline,
                  std::size_t max_bytes);
 
@@ -327,9 +359,21 @@ class BufferedReader {
       std::uint64_t count, std::vector<std::uint8_t>& out,
       std::optional<runtime::TimePoint> deadline);
 
+  /**
+   * @brief Consumes an exact byte count into a fixed destination.
+   * @param count Bytes to consume.
+   * @param[out] out Destination filled with exactly @p count bytes.
+   * @param deadline Absolute deadline for readiness waits.
+   * @return A task yielding @c true on success, or an I/O or EOF error.
+   */
+  runtime::Task<runtime::Expected<bool, RequestBodyReadError>> read_exact_into(
+      std::uint64_t count, std::uint8_t* out,
+      std::optional<runtime::TimePoint> deadline);
+
   int fd_; ///< Borrowed downstream socket.
   struct ssl_st* ssl_ = nullptr; ///< Borrowed TLS session, null for plaintext.
   std::string buffer_; ///< Unread bytes retained across pipelined requests.
+  std::size_t buffer_offset_ = 0; ///< Consumed prefix length in @ref buffer_.
   std::unique_ptr<char[]> chunk_; ///< Reused across reads and requests.
 };
 

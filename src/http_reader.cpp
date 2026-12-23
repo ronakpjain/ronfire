@@ -3,7 +3,9 @@
 #include "http.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <string>
@@ -16,9 +18,29 @@
 
 namespace ronfire {
 
+using http_internal::IsAsciiWs;
 using http_internal::kTerminator;
 using http_internal::ToLowerAscii;
-using http_internal::Trim;
+
+namespace {
+
+/**
+ * @param text Input view.
+ * @return The view without leading or trailing ASCII whitespace.
+ */
+std::string_view TrimView(std::string_view text) {
+  std::size_t start = 0;
+  while (start < text.size() && IsAsciiWs(text[start])) {
+    ++start;
+  }
+  std::size_t end = text.size();
+  while (end > start && IsAsciiWs(text[end - 1])) {
+    --end;
+  }
+  return text.substr(start, end - start);
+}
+
+}  // namespace
 
 RequestBodyReadError RequestBodyReadError::io_error(runtime::IoError error) {
   RequestBodyReadError result;
@@ -87,6 +109,7 @@ BufferedReader::read_next_into(HttpRequest& request,
   request = {};
   if (headers.capacity() <= 128) request.headers = std::move(headers);
   else decltype(headers){}.swap(headers);
+  compact_buffer();
   std::size_t scan_from = 0;
   for (;;) {
     // Count the terminating blank line toward the header budget.
@@ -150,26 +173,28 @@ BufferedReader::fill_body(std::optional<runtime::TimePoint> deadline) {
   if (got.value() == 0) {
     co_return Result::ok(false);
   }
+  compact_buffer();
   buffer_.append(chunk_.get(), static_cast<std::size_t>(got.value()));
   co_return Result::ok(true);
 }
 
-runtime::Task<runtime::Expected<std::string, RequestBodyReadError>>
+runtime::Task<runtime::Expected<std::string_view, RequestBodyReadError>>
 BufferedReader::read_body_line(std::optional<runtime::TimePoint> deadline,
                                std::size_t max_bytes) {
-  using Result = runtime::Expected<std::string, RequestBodyReadError>;
+  using Result =
+      runtime::Expected<std::string_view, RequestBodyReadError>;
   for (;;) {
-    const std::size_t pos = buffer_.find("\r\n");
-    if (pos != std::string::npos) {
+    const std::string_view available = buffered_view();
+    const std::size_t pos = available.find("\r\n");
+    if (pos != std::string_view::npos) {
       if (pos > max_bytes) {
         co_return Result::fail(RequestBodyReadError::malformed(
             "request body framing line too long"));
       }
-      std::string line = buffer_.substr(0, pos);
-      buffer_.erase(0, pos + 2);
-      co_return Result::ok(std::move(line));
+      consume_buffer(pos + 2);
+      co_return Result::ok(available.substr(0, pos));
     }
-    if (buffer_.size() > max_bytes) {
+    if (available.size() > max_bytes) {
       co_return Result::fail(RequestBodyReadError::malformed(
           "request body framing line too long"));
     }
@@ -190,7 +215,7 @@ BufferedReader::read_exact(std::uint64_t count,
                            std::optional<runtime::TimePoint> deadline) {
   using Result = runtime::Expected<bool, RequestBodyReadError>;
   while (count > 0) {
-    if (buffer_.empty()) {
+    if (buffered_size() == 0) {
       auto more = co_await fill_body(deadline);
       if (!more.has_value()) {
         co_return Result::fail(more.error());
@@ -201,14 +226,40 @@ BufferedReader::read_exact(std::uint64_t count,
       }
       continue;
     }
-    const std::uint64_t take = std::min<std::uint64_t>(count, buffer_.size());
-    out.insert(out.end(), buffer_.begin(),
-               buffer_.begin() + static_cast<std::ptrdiff_t>(take));
-    if (take == buffer_.size()) {
-      buffer_.clear();
-    } else {
-      buffer_.erase(0, static_cast<std::size_t>(take));
+    const std::uint64_t take = std::min<std::uint64_t>(
+        count, static_cast<std::uint64_t>(buffered_size()));
+    const auto begin =
+        buffer_.begin() + static_cast<std::ptrdiff_t>(buffer_offset_);
+    out.insert(out.end(), begin,
+               begin + static_cast<std::ptrdiff_t>(take));
+    consume_buffer(static_cast<std::size_t>(take));
+    count -= take;
+  }
+  co_return Result::ok(true);
+}
+
+runtime::Task<runtime::Expected<bool, RequestBodyReadError>>
+BufferedReader::read_exact_into(std::uint64_t count, std::uint8_t* out,
+                               std::optional<runtime::TimePoint> deadline) {
+  using Result = runtime::Expected<bool, RequestBodyReadError>;
+  while (count > 0) {
+    if (buffered_size() == 0) {
+      auto more = co_await fill_body(deadline);
+      if (!more.has_value()) {
+        co_return Result::fail(more.error());
+      }
+      if (!more.value()) {
+        co_return Result::fail(RequestBodyReadError::malformed(
+            "connection closed before request body completed"));
+      }
+      continue;
     }
+    const std::uint64_t take = std::min<std::uint64_t>(
+        count, static_cast<std::uint64_t>(buffered_size()));
+    std::memcpy(out, buffer_.data() + buffer_offset_,
+                static_cast<std::size_t>(take));
+    out += take;
+    consume_buffer(static_cast<std::size_t>(take));
     count -= take;
   }
   co_return Result::ok(true);
@@ -221,34 +272,42 @@ BufferedReader::read_body(const HttpRequest& request, std::size_t max_bytes,
   using Result =
       runtime::Expected<std::vector<std::uint8_t>, RequestBodyReadError>;
   std::vector<std::uint8_t> body;
+  auto finish = [this](RequestBodyReadError error) {
+    compact_buffer();
+    return Result::fail(std::move(error));
+  };
   if (!request.framing.present) {
+    compact_buffer();
     co_return Result::ok(std::move(body));
   }
   if (!request.framing.chunked) {
     const std::uint64_t length = request.framing.content_length.value_or(0);
     if (length > static_cast<std::uint64_t>(max_bytes)) {
-      co_return Result::fail(RequestBodyReadError::too_large());
+      co_return finish(RequestBodyReadError::too_large());
     }
     // Don't allocate the entire advertised body before receiving its bytes.
     body.reserve(std::min<std::size_t>(static_cast<std::size_t>(length), 16384));
     auto got = co_await read_exact(length, body, deadline);
     if (!got.has_value()) {
-      co_return Result::fail(got.error());
+      co_return finish(got.error());
     }
+    compact_buffer();
     co_return Result::ok(std::move(body));
   }
 
   for (;;) {
     auto size_line = co_await read_body_line(deadline, 4096);
     if (!size_line.has_value()) {
-      co_return Result::fail(size_line.error());
+      co_return finish(size_line.error());
     }
-    const std::string& raw = size_line.value();
+    const std::string_view raw = size_line.value();
     const std::size_t semicolon = raw.find(';');
-    std::string hex = Trim(raw.substr(0, semicolon));
+    const std::string_view hex =
+        TrimView(raw.substr(0, semicolon));
     if (hex.empty() ||
-        hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
-      co_return Result::fail(
+        hex.find_first_not_of("0123456789abcdefABCDEF") !=
+            std::string_view::npos) {
+      co_return finish(
           RequestBodyReadError::malformed("malformed chunked request body"));
     }
     std::uint64_t chunk_size = 0;
@@ -259,7 +318,7 @@ BufferedReader::read_body(const HttpRequest& request, std::size_t max_bytes,
               : static_cast<std::uint64_t>(ToLowerAscii(c) - 'a' + 10);
       if (chunk_size >
           (std::numeric_limits<std::uint64_t>::max() - digit) / 16) {
-        co_return Result::fail(RequestBodyReadError::too_large());
+        co_return finish(RequestBodyReadError::too_large());
       }
       chunk_size = chunk_size * 16 + digit;
     }
@@ -268,34 +327,35 @@ BufferedReader::read_body(const HttpRequest& request, std::size_t max_bytes,
       for (;;) {
         auto trailer = co_await read_body_line(deadline, 8192);
         if (!trailer.has_value()) {
-          co_return Result::fail(trailer.error());
+          co_return finish(trailer.error());
         }
-        trailer_bytes += trailer.value().size() + 2;
+        const std::string_view line = trailer.value();
+        trailer_bytes += line.size() + 2;
         if (trailer_bytes > kMaxRequestHeaderBytes) {
-          co_return Result::fail(RequestBodyReadError::malformed(
+          co_return finish(RequestBodyReadError::malformed(
               "chunked request trailers too large"));
         }
-        if (trailer.value().empty()) {
+        if (line.empty()) {
           break;
         }
       }
+      compact_buffer();
       co_return Result::ok(std::move(body));
     }
     if (chunk_size > static_cast<std::uint64_t>(max_bytes) - body.size()) {
-      co_return Result::fail(RequestBodyReadError::too_large());
+      co_return finish(RequestBodyReadError::too_large());
     }
     auto got = co_await read_exact(chunk_size, body, deadline);
     if (!got.has_value()) {
-      co_return Result::fail(got.error());
+      co_return finish(got.error());
     }
-    std::vector<std::uint8_t> delimiter;
-    auto terminator = co_await read_exact(2, delimiter, deadline);
+    std::array<std::uint8_t, 2> delimiter{};
+    auto terminator = co_await read_exact_into(2, delimiter.data(), deadline);
     if (!terminator.has_value()) {
-      co_return Result::fail(terminator.error());
+      co_return finish(terminator.error());
     }
-    if (delimiter.size() != 2 || delimiter[0] != '\r' ||
-        delimiter[1] != '\n') {
-      co_return Result::fail(
+    if (delimiter[0] != '\r' || delimiter[1] != '\n') {
+      co_return finish(
           RequestBodyReadError::malformed("malformed chunked request body"));
     }
   }

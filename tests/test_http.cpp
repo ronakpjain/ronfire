@@ -395,3 +395,131 @@ TEST(Http, FramingUsesTrackedHeaderPositions) {
   EXPECT_TRUE(expects.value().framing.unsupported_expectation);
   EXPECT_FALSE(expects.value().framing.expects_continue);
 }
+
+/** @brief Decodes many small chunks and leaves pipelined bytes intact. */
+TEST(Http, ChunkedManyChunksAndPipelinedBytes) {
+  SocketPair pair;
+  auto scenario = [&]() -> Task<bool> {
+    const std::string next = "GET /after HTTP/1.1\r\nHost: example\r\n\r\n";
+    constexpr std::size_t kChunkCount = 4096;
+    std::string wire =
+        "POST /many HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+    for (std::size_t i = 0; i < kChunkCount; ++i) {
+      wire += "1\r\nx\r\n";
+    }
+    wire += "0\r\n\r\n";
+    wire += next;
+    ronfire::BufferedReader reader(pair.first());
+    reader.append(wire);
+    auto parsed = co_await reader.read_next(
+        std::nullopt, ronfire::RequestBodyPolicy::Allow);
+    if (!(parsed.has_value() && parsed.value().has_value() &&
+          parsed.value()->framing.chunked)) {
+      co_return false;
+    }
+    auto body = co_await reader.read_body(
+        *parsed.value(), 1U << 20U, Clock::now() + std::chrono::seconds(2));
+    if (!body.has_value() || body.value().size() != kChunkCount ||
+        reader.buffered() != next) {
+      co_return false;
+    }
+    for (std::uint8_t byte : body.value()) {
+      if (byte != static_cast<std::uint8_t>('x')) {
+        co_return false;
+      }
+    }
+    auto after = co_await reader.read_next(std::nullopt);
+    co_return after.has_value() && after.value().has_value() &&
+              after.value()->path == "/after";
+  };
+  EXPECT_TRUE(block_on(scenario()));
+}
+
+/** @brief Reassembles chunked framing split across reads, including extensions. */
+TEST(Http, ChunkedFramingSplitAcrossReads) {
+  SocketPair pair;
+  auto scenario = [&]() -> Task<bool> {
+    const std::vector<std::string> parts = {
+        "POST /split HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "c;ext=fo",
+        "o\r\nhe",
+        "llo wor",
+        "ld!\r",
+        "\n0\r\nX-Trailer: v\r",
+        "\n\r",
+        "\nGET /after HTTP/1.1\r\nHost: example\r\n\r\n"};
+    bool writer_done = false;
+    auto writer = [&](const std::vector<std::string>& pieces) -> Task<void> {
+      for (std::size_t i = 0; i < pieces.size(); ++i) {
+        auto wrote = co_await write_all(
+            pair.second(), pieces[i].data(), pieces[i].size(),
+            Clock::now() + std::chrono::seconds(2));
+        if (!wrote.has_value()) {
+          break;
+        }
+        if (i + 1 < pieces.size()) {
+          co_await sleep(std::chrono::milliseconds(2));
+        }
+      }
+      writer_done = true;
+    };
+    EventLoop::current()->spawn(writer(parts));
+
+    bool ok = false;
+    ronfire::BufferedReader reader(pair.first());
+    const auto deadline = Clock::now() + std::chrono::seconds(3);
+    auto parsed = co_await reader.read_next(
+        deadline, ronfire::RequestBodyPolicy::Allow);
+    if (parsed.has_value() && parsed.value().has_value() &&
+        parsed.value()->framing.chunked) {
+      auto body = co_await reader.read_body(*parsed.value(), 64, deadline);
+      ok = body.has_value() &&
+           std::string(body.value().begin(), body.value().end()) ==
+               "hello world!";
+    }
+    while (!writer_done) {
+      co_await sleep(std::chrono::milliseconds(1));
+    }
+    if (ok) {
+      auto after = co_await reader.read_next(deadline);
+      ok = after.has_value() && after.value().has_value() &&
+           after.value()->path == "/after";
+    }
+    co_return ok;
+  };
+  EXPECT_TRUE(block_on(scenario()));
+}
+
+/** @brief Rejects malformed chunk sizes, delimiters, and overflowing sizes. */
+TEST(Http, ChunkedRejectsMalformedFraming) {
+  SocketPair pair;
+  auto scenario = [&]() -> Task<bool> {
+    struct Case {
+      std::string suffix;
+      ronfire::RequestBodyReadError::Kind kind;
+    };
+    const std::vector<Case> cases = {
+        {"Z\r\n", ronfire::RequestBodyReadError::Kind::Malformed},
+        {"1\r\nxX\r\n", ronfire::RequestBodyReadError::Kind::Malformed},
+        {"fffffffffffffffff\r\n",
+         ronfire::RequestBodyReadError::Kind::TooLarge}};
+    for (const auto& entry : cases) {
+      ronfire::BufferedReader reader(pair.first());
+      reader.append(
+          "POST /bad HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n" +
+          entry.suffix);
+      auto parsed = co_await reader.read_next(
+          std::nullopt, ronfire::RequestBodyPolicy::Allow);
+      if (!(parsed.has_value() && parsed.value().has_value())) {
+        co_return false;
+      }
+      auto body = co_await reader.read_body(
+          *parsed.value(), 64, Clock::now() + std::chrono::seconds(2));
+      if (body.has_value() || body.error().kind != entry.kind) {
+        co_return false;
+      }
+    }
+    co_return true;
+  };
+  EXPECT_TRUE(block_on(scenario()));
+}
