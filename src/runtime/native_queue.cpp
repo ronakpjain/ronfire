@@ -69,7 +69,9 @@ bool NativeQueue::arm(std::size_t slot, FdWatch watch) {
   if (watch.events & POLLOUT) ev.events |= EPOLLOUT;
   ev.data.u64 = (static_cast<std::uint64_t>(slot) << 32) |
                 static_cast<std::uint32_t>(watch.fd);
-  return ::epoll_ctl(fd_, EPOLL_CTL_ADD, watch.fd, &ev) == 0;
+  if (::epoll_ctl(fd_, EPOLL_CTL_ADD, watch.fd, &ev) == 0) return true;
+  // A persistent wake-up descriptor is re-armed on every batch.
+  return errno == EEXIST && ::epoll_ctl(fd_, EPOLL_CTL_MOD, watch.fd, &ev) == 0;
 #else
   (void)slot;
   return false;

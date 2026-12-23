@@ -5,6 +5,8 @@
 #include <fcntl.h>
 
 #include <array>
+#include <future>
+#include <thread>
 
 using namespace testutil;
 
@@ -189,5 +191,60 @@ TEST(Runtime, LongSynchronousTaskChain) {
     co_return sum;
   };
   EXPECT_EQ(block_on(scenario()), 100000);
+}
+
+/** @brief Reads one byte on the loop thread and reports the executing thread. */
+Task<void> ReadAndReport(int fd,
+                         std::promise<std::pair<std::thread::id, char>>& result) {
+  char byte = 0;
+  auto got = co_await read_once(fd, &byte, 1, Clock::now() + std::chrono::seconds(5));
+  if (got.has_value() && got.value() == 1) {
+    result.set_value({std::this_thread::get_id(), byte});
+  } else {
+    result.set_value({std::this_thread::get_id(), '!'});
+  }
+}
+
+/** @brief Increments a counter after a sleep and reports the final value. */
+Task<void> SleepAndCount(std::atomic<int>& done, int total,
+                         std::promise<int>& result) {
+  co_await sleep(std::chrono::milliseconds(1));
+  if (++done == total) result.set_value(done.load());
+}
+
+/** @brief Checks that a task scheduled from another thread runs on the loop thread. */
+TEST(Runtime, ScheduleFromAnotherThread) {
+  EventLoop loop;
+  const auto caller = std::this_thread::get_id();
+  std::promise<std::pair<std::thread::id, char>> result;
+  auto future = result.get_future();
+  std::thread worker([&] { loop.run(); });
+  SocketPair pair;
+  loop.schedule(ReadAndReport(pair.first(), result));
+  ASSERT_EQ(::write(pair.second(), "z", 1), 1);
+  ASSERT_EQ(future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  const auto observed = future.get();
+  EXPECT_NE(observed.first, caller);
+  EXPECT_EQ(observed.first, worker.get_id());
+  EXPECT_EQ(observed.second, 'z');
+  loop.request_stop();
+  worker.join();
+}
+
+/** @brief Checks that repeated cross-thread scheduling wakes a waiting loop. */
+TEST(Runtime, ScheduleManyFromAnotherThread) {
+  EventLoop loop;
+  std::thread worker([&] { loop.run(); });
+  constexpr int kCount = 40;
+  std::promise<int> result;
+  auto future = result.get_future();
+  std::atomic<int> done{0};
+  for (int i = 0; i < kCount; ++i) {
+    loop.schedule(SleepAndCount(done, kCount, result));
+  }
+  ASSERT_EQ(future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  EXPECT_EQ(future.get(), kCount);
+  loop.request_stop();
+  worker.join();
 }
 

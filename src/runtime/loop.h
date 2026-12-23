@@ -1,12 +1,14 @@
-/** @file loop.h @brief Single-threaded readiness and deadline dispatch. */
+/** @file loop.h @brief Readiness and deadline dispatch for one thread. */
 
 #pragma once
 
 #include <poll.h>
 
+#include <atomic>
 #include <chrono>
 #include <coroutine>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <type_traits>
 #include <unordered_map>
@@ -40,8 +42,10 @@ struct FdWatch {
  * @brief Resumes coroutines on descriptor events and timer expiry.
  *
  * The loop and its tasks run on one thread. Each descriptor can have one
- * active readiness waiter. The loop owns detached tasks until they finish
- * or until it is destroyed; wait registrations do not own their descriptors.
+ * active readiness waiter on that loop. The loop owns detached tasks until
+ * they finish or until it is destroyed; wait registrations do not own their
+ * descriptors. Other threads may hand tasks to the loop through
+ * @ref schedule, which wakes the loop via an internal non-blocking pipe.
  */
 class EventLoop {
  public:
@@ -54,8 +58,27 @@ class EventLoop {
    * @brief Takes ownership of a detached task and resumes it immediately.
    * @param task Valid, unstarted coroutine to run. Failure is logged when the
    *             loop reaps the task rather than propagated to the caller.
+   * @pre Called on this loop's thread.
    */
   void spawn(Task<void> task);
+
+  /**
+   * @brief Queues a detached task from any thread and wakes this loop.
+   * @param task Valid, unstarted coroutine to run on this loop's thread.
+   * @note The task runs after @ref run installs the wake pipe; tasks queued
+   *       before that are dispatched when @ref run starts.
+   */
+  void schedule(Task<void> task);
+
+  /**
+   * @brief Runs this loop until @ref request_stop is called.
+   * @pre No event loop is active on this thread; installs this loop as current
+   *      for the duration of the call.
+   */
+  void run();
+
+  /** @brief Asks @ref run to exit, waking the loop if it is waiting. */
+  void request_stop();
 
   /**
    * @brief Registers one suspension with the event loop.
@@ -116,6 +139,8 @@ class EventLoop {
  private:
   /// Absent slot or heap position.
   static constexpr std::size_t kNone = static_cast<std::size_t>(-1);
+  /// Reserved registration index for the internal wake-up pipe.
+  static constexpr std::size_t kWakeSlot = kNone - 1;
 
   /** @brief One suspended coroutine and its alternative wake-up conditions. */
   struct Waiter {
@@ -167,6 +192,8 @@ class EventLoop {
 
   /** @brief Destroys finished detached frames. */
   void sweep_finished();
+  /** @brief Drains the wake pipe and resumes tasks submitted from other threads. */
+  void drain_wake();
 
   std::vector<Waiter> waiters_; ///< Reusable slots; indices survive vector growth.
   /// Head of the free slot list.
@@ -191,6 +218,14 @@ class EventLoop {
   std::size_t registered_ = 0; ///< Prefix of active_ installed in the kernel.
   /// Queue creation failed on this platform.
   bool native_unavailable_ = false;
+  int wake_read_ = -1;  ///< Read end of the cross-thread wake-up pipe.
+  int wake_write_ = -1; ///< Write end of the cross-thread wake-up pipe.
+  /// Tasks submitted from other threads, guarded by pending_mutex_.
+  std::vector<Task<void>> pending_;
+  std::mutex pending_mutex_; ///< Guards pending_ and wake-pipe production.
+  std::atomic<bool> stopping_{false}; ///< Set by request_stop().
+  bool wake_enabled_ = false; ///< Whether the wake pipe is watched by this loop.
+  bool wake_signaled_ = false; ///< Wake pipe was ready in the latest wait batch.
 };
 
 /**

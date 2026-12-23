@@ -3,7 +3,9 @@
 #include "runtime/loop.h"
 #include "runtime/native_queue.h"
 
+#include <fcntl.h>
 #include <poll.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <chrono>
@@ -36,10 +38,40 @@ int MillisecondsUntil(TimePoint deadline, TimePoint now) {
   return ms.count() > INT_MAX ? INT_MAX : static_cast<int>(ms.count());
 }
 
+/**
+ * @brief Marks a descriptor close-on-exec and non-blocking.
+ * @param fd Descriptor to configure; negative values are ignored.
+ */
+void PrepareWakeFd(int fd) {
+  if (fd < 0) return;
+  ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+  int flags = ::fcntl(fd, F_GETFL, 0);
+  if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+/// @brief Wakes a loop by writing one byte, ignoring a full pipe.
+/// @param fd Write end of a wake pipe.
+void WakePipe(int fd) {
+  const char byte = 'w';
+  while (::write(fd, &byte, 1) < 0 && errno == EINTR) {}
+}
+
 }  // namespace
 
-EventLoop::EventLoop() = default;
-EventLoop::~EventLoop() = default;
+EventLoop::EventLoop() {
+  int fds[2] = {-1, -1};
+  if (::pipe(fds) == 0) {
+    PrepareWakeFd(fds[0]);
+    PrepareWakeFd(fds[1]);
+    wake_read_ = fds[0];
+    wake_write_ = fds[1];
+  }
+}
+
+EventLoop::~EventLoop() {
+  if (wake_read_ >= 0) ::close(wake_read_);
+  if (wake_write_ >= 0) ::close(wake_write_);
+}
 
 EventLoop* EventLoop::current() noexcept { return g_current; }
 
@@ -50,6 +82,71 @@ void EventLoop::spawn(Task<void> task) {
   task.set_on_done([this, handle] { finished_.push_back(handle); });
   detached_.emplace(handle.address(), std::move(task));
   handle.resume();
+}
+
+void EventLoop::schedule(Task<void> task) {
+  {
+    std::lock_guard<std::mutex> guard(pending_mutex_);
+    pending_.push_back(std::move(task));
+    if (wake_write_ >= 0) WakePipe(wake_write_);
+  }
+}
+
+void EventLoop::request_stop() {
+  stopping_.store(true, std::memory_order_release);
+  if (wake_write_ >= 0) WakePipe(wake_write_);
+}
+
+void EventLoop::drain_wake() {
+  std::vector<Task<void>> incoming;
+  {
+    std::lock_guard<std::mutex> guard(pending_mutex_);
+    char buffer[256];
+    while (wake_read_ >= 0 && ::read(wake_read_, buffer, sizeof(buffer)) > 0) {}
+    incoming.swap(pending_);
+  }
+  for (auto& task : incoming) {
+    spawn(std::move(task));
+  }
+}
+
+void EventLoop::run() {
+  EventLoop* previous = g_current;
+  g_current = this;
+  struct CurrentGuard {
+    EventLoop* prior;
+    ~CurrentGuard() { g_current = prior; }
+  } guard{previous};
+  wake_enabled_ = wake_read_ >= 0 && wake_write_ >= 0;
+  while (!stopping_.load(std::memory_order_acquire)) {
+    sweep_finished();
+    drain_wake();
+    if (stopping_.load(std::memory_order_acquire)) break;
+    const auto timeout = [this] {
+      return timers_.empty() ? -1 :
+          MillisecondsUntil(*waiters_[timers_.front()].deadline, Clock::now());
+    };
+    const int wait_ms = wake_enabled_ ? timeout() :
+        (timeout() < 0 || timeout() > 10 ? 10 : timeout());
+    ready_.clear();
+    wake_signaled_ = false;
+    if (!wait_native(wait_ms)) poll_once(wait_ms);
+    settled_.clear();
+    // Detach every settled registration before callbacks can close or recycle
+    // descriptors, then dispatch tasks submitted from other threads.
+    for (auto slot : ready_) settle(slot);
+    const auto now = Clock::now();
+    while (!timers_.empty()) {
+      auto slot = timers_.front();
+      if (*waiters_[slot].deadline > now) break;
+      waiters_[slot].state->timed_out = true;
+      settle(slot);
+    }
+    registered_ = active_.size();
+    if (wake_signaled_) drain_wake();
+    for (auto handle : settled_) handle.resume();
+  }
+  sweep_finished();
 }
 
 EventLoop::Waiter& EventLoop::acquire(std::coroutine_handle<> handle,
@@ -184,6 +281,10 @@ void EventLoop::poll_once(int timeout_ms) {
       poll_slots_.push_back(slot);
     });
   }
+  if (wake_enabled_) {
+    pollfds_.push_back({wake_read_, POLLIN, 0});
+    poll_slots_.push_back(kWakeSlot);
+  }
   int n = ::poll(pollfds_.data(), static_cast<nfds_t>(pollfds_.size()), timeout_ms);
   if (n < 0 && errno != EINTR) {
     throw std::system_error(errno, std::generic_category(), "poll");
@@ -193,7 +294,11 @@ void EventLoop::poll_once(int timeout_ms) {
     if (pfd.revents == 0) continue;
     --n;
     if (pfd.revents & (pfd.events | POLLHUP | POLLERR | POLLNVAL)) {
-      mark_ready(poll_slots_[i], pfd.fd);
+      if (poll_slots_[i] == kWakeSlot) {
+        wake_signaled_ = true;
+      } else {
+        mark_ready(poll_slots_[i], pfd.fd);
+      }
     }
   }
 }
@@ -220,11 +325,21 @@ bool EventLoop::wait_native(int timeout_ms) {
       return false;
     }
   }
-  if (!native_->wait(timeout_ms, active_.size())) {
+  if (wake_enabled_ && !native_->arm(kWakeSlot, {wake_read_, POLLIN})) {
     native_.reset();
     return false;
   }
-  for (const auto& event : native_->events()) mark_ready(event.slot, event.fd);
+  if (!native_->wait(timeout_ms, active_.size() + (wake_enabled_ ? 1 : 0))) {
+    native_.reset();
+    return false;
+  }
+  for (const auto& event : native_->events()) {
+    if (event.slot == kWakeSlot) {
+      wake_signaled_ = true;
+    } else {
+      mark_ready(event.slot, event.fd);
+    }
+  }
   return true;
 }
 
