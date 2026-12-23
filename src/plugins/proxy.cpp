@@ -447,8 +447,36 @@ OpenTlsChannel(int fd, const UrlParts& parts, runtime::TimePoint deadline) {
 struct FetchReader {
   int fd;                          ///< Borrowed upstream descriptor.
   runtime::TimePoint deadline;     ///< Absolute deadline for readiness waits.
-  std::string buffer;              ///< Already-read bytes not yet consumed.
+  std::string buffer;              ///< Already-read bytes, including consumed prefix.
+  std::size_t start = 0;           ///< First unconsumed offset in @c buffer.
   std::shared_ptr<TlsChannel> tls; ///< Session shared with the fetch, empty for HTTP.
+
+  /** @return Number of unconsumed bytes currently buffered. */
+  std::size_t available() const { return buffer.size() - start; }
+
+  /** @return Pointer to the first unconsumed buffered byte. */
+  const char* data() const { return buffer.data() + start; }
+
+  /**
+   * @brief Advances past consumed bytes, compacting only when worthwhile.
+   * @param count Number of buffered bytes to consume.
+   */
+  void consume(std::size_t count) {
+    start += count;
+    if (start == buffer.size()) {
+      buffer.clear();
+      start = 0;
+    } else if (start >= 16384) {
+      buffer.erase(0, start);
+      start = 0;
+    }
+  }
+
+  /** @brief Discards all buffered bytes. */
+  void clear() {
+    buffer.clear();
+    start = 0;
+  }
 
   /**
    * @brief Appends the next available bytes to the buffer.
@@ -501,18 +529,18 @@ struct FetchReader {
 
   /**
    * @brief Finds the header terminator without consuming buffered bytes.
-   * @return A task yielding the start offset of the terminating CRLF CRLF,
-   *         or an error for read failure, premature EOF, or an unterminated
-   *         header buffer over the limit.
+   * @return A task yielding the header block length before CRLF CRLF, or an
+   *         error for read failure, premature EOF, or an unterminated header
+   *         buffer over the limit.
    */
   runtime::Task<runtime::Expected<std::size_t, ProxyError>> find_headers() {
     using Result = runtime::Expected<std::size_t, ProxyError>;
     for (;;) {
-      const std::size_t pos = buffer.find("\r\n\r\n");
+      const std::size_t pos = buffer.find("\r\n\r\n", start);
       if (pos != std::string::npos) {
-        co_return Result::ok(pos);
+        co_return Result::ok(pos - start);
       }
-      if (buffer.size() > kMaxHeaderBytes) {
+      if (available() > kMaxHeaderBytes) {
         co_return Result::fail(
             RequestFailed("upstream response headers too large"));
       }
@@ -535,13 +563,13 @@ struct FetchReader {
   runtime::Task<runtime::Expected<std::string, ProxyError>> read_line() {
     using Result = runtime::Expected<std::string, ProxyError>;
     for (;;) {
-      const std::size_t pos = buffer.find("\r\n");
+      const std::size_t pos = buffer.find("\r\n", start);
       if (pos != std::string::npos) {
-        std::string line = buffer.substr(0, pos);
-        buffer.erase(0, pos + 2);
+        std::string line = buffer.substr(start, pos - start);
+        consume(pos - start + 2);
         co_return Result::ok(line);
       }
-      if (buffer.size() > kMaxHeaderBytes) {
+      if (available() > kMaxHeaderBytes) {
         co_return Result::fail(
             RequestFailed("upstream response headers too large"));
       }
@@ -706,14 +734,15 @@ runtime::Task<runtime::Expected<FetchResult, ProxyError>> FetchOnce(
       co_return Result::fail(RequestFailed(std::strerror(sent.error().err)));
     }
   }
-  FetchReader reader{fd, deadline, "", channel};
+  FetchReader reader{fd, deadline, "", 0, channel};
   auto header_end = co_await reader.find_headers();
   if (!header_end.has_value()) {
     CloseFetchFd(fd, channel);
     co_return Result::fail(header_end.error());
   }
-  const std::string head = reader.buffer.substr(0, header_end.value());
-  reader.buffer.erase(0, header_end.value() + 4);
+  const std::size_t header_length = header_end.value();
+  const std::string head = reader.buffer.substr(reader.start, header_length);
+  reader.consume(header_length + 4);
   // Status line.
   const std::size_t line_end = head.find("\r\n");
   const std::string status_line = head.substr(0, line_end);
@@ -843,9 +872,7 @@ runtime::Task<runtime::Expected<FetchResult, ProxyError>> FetchOnce(
       }
       std::uint64_t remaining = chunk_size;
       while (remaining > 0) {
-        const std::size_t wanted = static_cast<std::size_t>(
-            std::min<std::uint64_t>(remaining, 4096));
-        if (reader.buffer.size() < wanted) {
+        if (reader.available() == 0) {
           auto more = co_await reader.fill();
           if (!more.has_value()) {
             CloseFetchFd(fd, channel);
@@ -858,18 +885,20 @@ runtime::Task<runtime::Expected<FetchResult, ProxyError>> FetchOnce(
           }
           continue;
         }
-        if (!feed(reader.buffer.data(), wanted)) {
+        const std::size_t take = static_cast<std::size_t>(
+            std::min<std::uint64_t>(remaining, reader.available()));
+        if (!feed(reader.data(), take)) {
           CloseFetchFd(fd, channel);
           ProxyError error;
           error.kind = ProxyError::Kind::Oversize;
           co_return Result::fail(error);
         }
-        reader.buffer.erase(0, wanted);
-        remaining -= wanted;
+        reader.consume(take);
+        remaining -= take;
       }
       // Trailing CRLF after chunk data.
       // Consume the two bytes (they may span fills).
-      while (reader.buffer.size() < 2) {
+      while (reader.available() < 2) {
         auto more = co_await reader.fill();
         if (!more.has_value()) {
           CloseFetchFd(fd, channel);
@@ -881,14 +910,12 @@ runtime::Task<runtime::Expected<FetchResult, ProxyError>> FetchOnce(
               "connection closed before response body completed"));
         }
       }
-      reader.buffer.erase(0, 2);
+      reader.consume(2);
     }
   } else if (content_length.has_value()) {
     std::uint64_t remaining = *content_length;
     while (remaining > 0) {
-      const std::size_t wanted = static_cast<std::size_t>(
-          std::min<std::uint64_t>(remaining, 4096));
-      if (reader.buffer.empty()) {
+      if (reader.available() == 0) {
         auto more = co_await reader.fill();
         if (!more.has_value()) {
           CloseFetchFd(fd, channel);
@@ -901,26 +928,28 @@ runtime::Task<runtime::Expected<FetchResult, ProxyError>> FetchOnce(
         }
         continue;
       }
-      const std::size_t take = std::min(wanted, reader.buffer.size());
-      if (!feed(reader.buffer.data(), take)) {
+      const std::size_t take = static_cast<std::size_t>(
+          std::min<std::uint64_t>(remaining, reader.available()));
+      if (!feed(reader.data(), take)) {
         CloseFetchFd(fd, channel);
         ProxyError error;
         error.kind = ProxyError::Kind::Oversize;
         co_return Result::fail(error);
       }
-      reader.buffer.erase(0, take);
+      reader.consume(take);
       remaining -= take;
     }
   } else {
     for (;;) {
-      if (!reader.buffer.empty()) {
-        if (!feed(reader.buffer.data(), reader.buffer.size())) {
+      if (reader.available() != 0) {
+        const std::size_t take = reader.available();
+        if (!feed(reader.data(), take)) {
           CloseFetchFd(fd, channel);
           ProxyError error;
           error.kind = ProxyError::Kind::Oversize;
           co_return Result::fail(error);
         }
-        reader.buffer.clear();
+        reader.consume(take);
       }
       auto more = co_await reader.fill();
       if (!more.has_value()) {

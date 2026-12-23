@@ -104,6 +104,35 @@ ronfire::RouteConfig LoadProxyConfig(
   return ronfire::RouteConfig::parse(contents);
 }
 
+/**
+ * @brief Sends one canned upstream response through a fresh proxy route.
+ * @param server Loopback upstream server.
+ * @param response Raw HTTP response to write.
+ * @param max_bytes Configured body limit as decimal text.
+ * @return A task yielding the local status line and response body.
+ */
+Task<std::pair<std::string, std::string>> FetchCanned(
+    UpstreamServer& server, std::string response,
+    const std::string& max_bytes = "1048576") {
+  EventLoop::current()->spawn(ServeMany(
+      server.listener, std::vector<std::string>{std::move(response)},
+      &server.accepted));
+  const std::string contents =
+      "[plugin.proxy.one]\nroute = /api/item\nurl = http://127.0.0.1:" +
+      std::to_string(server.port) +
+      "/item\ncontent_type = text/plain\ncache_seconds = 0\n"
+      "timeout_seconds = 5\nmax_bytes = " +
+      max_bytes + "\n";
+  auto routes = ronfire::RouteConfig::parse(contents);
+  ronfire::TtlCache cache;
+  auto result = co_await ronfire::dispatch_request(
+      routes, parse_http_request("GET /api/item HTTP/1.1\r\n\r\n").value(),
+      cache);
+  if (!result) co_return std::make_pair(std::string(), std::string());
+  co_return std::make_pair(
+      result->status, std::string(result->body.begin(), result->body.end()));
+}
+
 }  // namespace
 /** @brief Accepts a complete config and rejects invalid routes, URLs, and fields. */
 TEST(Proxy, FactoryValidation) {
@@ -541,4 +570,32 @@ TEST(Proxy, DisallowedRedirectHostBecomesBadGateway) {
               response->status.rfind("HTTP/1.1 502", 0) == 0;
   };
   EXPECT_TRUE(block_on(scenario()));
+}
+
+/** @brief Buffers large fixed-length and chunked bodies across refills. */
+TEST(Proxy, BuffersLargeFixedAndChunkedBodies) {
+  std::string body;
+  for (int i = 0; i < 2000; ++i) {
+    body += "0123456789";
+  }
+  {
+    UpstreamServer server;
+    auto result = block_on(FetchCanned(
+        server,
+        "HTTP/1.1 200 OK\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\n\r\n" + body));
+    EXPECT_EQ(result.first, "HTTP/1.1 200 OK\r\n");
+    EXPECT_EQ(result.second, body);
+  }
+  {
+    UpstreamServer server;
+    auto result = block_on(FetchCanned(
+        server,
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "2710\r\n" + body.substr(0, 10000) + "\r\n"
+        "2710\r\n" + body.substr(10000) + "\r\n"
+        "0\r\n\r\n"));
+    EXPECT_EQ(result.first, "HTTP/1.1 200 OK\r\n");
+    EXPECT_EQ(result.second, body);
+  }
 }
