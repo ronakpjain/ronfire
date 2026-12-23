@@ -291,6 +291,7 @@ class EventLoop {
     TimePoint deadline{};      ///< Deadline for read operations.
     bool has_deadline = false;
     bool settled = false;
+    bool is_timeout = false; ///< Came from an IORING_OP_TIMEOUT SQE.
   };
   std::unique_ptr<UringQueue> uring_; ///< Linux io_uring backend, if available.
   std::unordered_map<std::uint64_t, UringOp> uring_ops_; ///< Live operations.

@@ -194,7 +194,7 @@ void EventLoop::add_waiter(int fd, short events, std::coroutine_handle<> handle,
       const auto id = next_uring_id_++;
       if (uring_->submit_timeout(*deadline, id)) {
         uring_ops_.emplace(id, UringOp{handle, nullptr, nullptr, &state, {}, -1,
-                                       {}, false, false});
+                                       {}, false, false, true});
         return;
       }
     }
@@ -447,8 +447,9 @@ void EventLoop::submit_uring_poll(int fd, short events,
     uring_ops_.emplace(id, std::move(op));
   } else {
     // Ring full: fall back to the descriptor waiter path.
-    if (owner) add_waiter(fd, events, handle, std::nullopt, std::move(owner));
-    else add_waiter(fd, events, handle, std::nullopt, *state);
+    auto& waiter = acquire(handle, std::nullopt, *state);
+    waiter.first = {fd, events};
+    waiter.owner = std::move(owner);
   }
 }
 
@@ -460,7 +461,10 @@ void EventLoop::on_uring_complete(std::uint64_t id, int res) {
   if (op.settled) return;
   op.settled = true;
   if (op.result != nullptr) *op.result = res;
-  if (op.state != nullptr) op.state->ready_fd = op.fd;
+  if (op.state != nullptr) {
+    op.state->ready_fd = op.is_timeout ? -1 : op.fd;
+    if (op.is_timeout) op.state->timed_out = true;
+  }
   if (op.handle) settled_.push_back(op.handle);
 }
 

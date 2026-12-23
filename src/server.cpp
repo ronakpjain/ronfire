@@ -349,6 +349,18 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
       if (auto wire = document_root.cached_get(parsed)) {
         ObserveResponse(routes, &parsed, parsed.version, 200, request_started,
                         peer_ip);
+        // With io_uring, submit the response as a batched SQE instead of a
+        // direct write syscall so reads and writes share one kernel cycle.
+        if (!ssl && runtime::EventLoop::current() != nullptr &&
+            runtime::EventLoop::current()->has_uring()) {
+          auto sent = co_await runtime::write_all(fd, wire->data(), wire->size(),
+                                                  std::nullopt);
+          if (!sent.has_value() || !sent.value()) {
+            logger.log("Failed to write cached static response");
+            break;
+          }
+          continue;
+        }
         // Most nonblocking HTTP writes complete without a suspension.
         std::size_t offset = 0;
         bool wait_writable = false;
