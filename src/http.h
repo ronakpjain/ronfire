@@ -261,6 +261,10 @@ class BufferedReader {
   read_next(std::optional<runtime::TimePoint> deadline,
             RequestBodyPolicy policy);
 
+  /// @param request Destination reused between reads.
+  /// @param deadline Optional read deadline.
+  /// @param policy Accepted body framing.
+  /// @return True for a request, false for EOF, or a read error.
   /// Reuse the previous request's header storage. Returns false for clean EOF;
   /// only a successful true result leaves a usable request in @p request.
   runtime::Task<runtime::Expected<bool, RequestReadError>> read_next_into(
@@ -324,6 +328,8 @@ class BufferedReader {
     buffer_offset_ = 0;
   }
 
+  /// @param deadline Optional read deadline.
+  /// @return Bytes received, zero at EOF, or a transport error.
   /// Read into connection-owned storage with the correct transport.
   runtime::Task<runtime::Expected<ssize_t>> read_chunk(
       std::optional<runtime::TimePoint> deadline);

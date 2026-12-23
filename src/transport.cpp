@@ -187,6 +187,7 @@ runtime::Task<runtime::Expected<int>> accept_once(
 
 namespace {
 
+/// Maximum segments per writev call.
 constexpr std::size_t kMaxWriteVectors = 4;
 
 /**

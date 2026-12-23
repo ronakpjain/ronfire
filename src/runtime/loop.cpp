@@ -22,9 +22,14 @@ thread_local EventLoop* g_current = nullptr;
 
 // Poll avoids registration syscalls for small, busy sets. Hysteresis keeps
 // connections near the crossover from repeatedly rebuilding the native queue.
+/// Threshold to enable the native queue.
 constexpr std::size_t kNativeStart = 64;
+/// Lower threshold for returning to poll.
 constexpr std::size_t kNativeStop = 32;
 
+/// @param deadline Next timer expiration.
+/// @param now Current monotonic time.
+/// @return Rounded-up poll timeout, saturated to int.
 int MillisecondsUntil(TimePoint deadline, TimePoint now) {
   if (deadline <= now) return 0;
   const auto ms = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);

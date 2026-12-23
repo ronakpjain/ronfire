@@ -70,6 +70,11 @@ class EventLoop {
                   std::optional<TimePoint> deadline,
                   std::shared_ptr<WaiterState> state);
 
+  /// @param fd Watched descriptor or -1 for timers.
+  /// @param events Requested poll flags.
+  /// @param handle Suspended coroutine.
+  /// @param deadline Optional wake time.
+  /// @param state Result stored in the coroutine frame.
   /// The suspended coroutine owns this result until resumption.
   void add_waiter(int fd, short events, std::coroutine_handle<> handle,
                   std::optional<TimePoint> deadline, WaiterState& state);
@@ -109,20 +114,26 @@ class EventLoop {
   static void set_current(EventLoop* loop) noexcept;
 
  private:
+  /// Absent slot or heap position.
   static constexpr std::size_t kNone = static_cast<std::size_t>(-1);
 
   /** @brief One suspended coroutine and its alternative wake-up conditions. */
   struct Waiter {
     FdWatch first; ///< Single socket registrations require no vector allocation.
+    /// Watches after the first descriptor.
     std::vector<FdWatch> additional;
     std::size_t position = kNone; ///< Index in active_, or next free slot.
     std::size_t timer = kNone; ///< Index in the deadline heap.
     std::coroutine_handle<> handle{}; ///< Borrowed continuation resumed at most once.
     std::optional<TimePoint> deadline{}; ///< Optional monotonic timeout.
+    /// Borrowed wake result.
     WaiterState* state = nullptr;
     std::shared_ptr<WaiterState> owner; ///< Only for shared result registrations.
+    /// Already selected in this dispatch batch.
     bool ready = false;
 
+    /// @tparam F Callback type.
+    /// @param visit Called for each valid descriptor watch.
     template <typename F>
     void each_watch(F visit) const {
       if (first.fd >= 0) visit(first);
@@ -132,30 +143,53 @@ class EventLoop {
     }
   };
 
+  /// @param handle Suspended coroutine.
+  /// @param deadline Optional wake time.
+  /// @param state Result stored in the coroutine frame.
+  /// @return Initialized registration slot.
   Waiter& acquire(std::coroutine_handle<> handle, std::optional<TimePoint> deadline,
                   WaiterState& state);
+  /// @param index Heap hole to fill.
+  /// @param slot Registration to insert.
   void place_timer(std::size_t index, std::size_t slot);
+  /// @param index Heap position to retire, or kNone.
   void remove_timer(std::size_t index);
+  /// @param slot Registration to wake.
+  /// @param fd Descriptor reporting readiness.
   void mark_ready(std::size_t slot, int fd);
+  /// @param slot Registration to detach before resuming.
   void settle(std::size_t slot);
+  /// @param timeout_ms Maximum wait in milliseconds, or -1.
   void poll_once(int timeout_ms);
+  /// @param timeout_ms Maximum wait in milliseconds, or -1.
+  /// @return Whether the native queue handled the batch.
   bool wait_native(int timeout_ms);
 
   /** @brief Destroys finished detached frames. */
   void sweep_finished();
 
   std::vector<Waiter> waiters_; ///< Reusable slots; indices survive vector growth.
+  /// Head of the free slot list.
   std::size_t free_ = kNone;
+  /// Live registration indices.
   std::vector<std::size_t> active_;
+  /// Min-heap of registrations by deadline.
   std::vector<std::size_t> timers_;
+  /// Spawned tasks keyed by frame address.
   std::unordered_map<void*, Task<void>> detached_;
   std::vector<std::coroutine_handle<>> finished_; ///< Completed frames awaiting reclamation.
+  /// Reusable poll descriptor array.
   std::vector<struct pollfd> pollfds_;
+  /// Slot owning each poll descriptor.
   std::vector<std::size_t> poll_slots_;
+  /// Slots selected by readiness.
   std::vector<std::size_t> ready_;
+  /// Coroutines awaiting batch dispatch.
   std::vector<std::coroutine_handle<>> settled_;
+  /// Persistent kernel readiness queue.
   std::unique_ptr<NativeQueue> native_;
   std::size_t registered_ = 0; ///< Prefix of active_ installed in the kernel.
+  /// Queue creation failed on this platform.
   bool native_unavailable_ = false;
 };
 

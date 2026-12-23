@@ -210,7 +210,9 @@ struct HuffmanTransition {
   std::int16_t symbol; ///< Decoded symbol, or a kHuffman* sentinel.
 };
 
+/// Transition without a completed symbol.
 constexpr std::int16_t kHuffmanNoSymbol = -1;
+/// Invalid Huffman transition.
 constexpr std::int16_t kHuffmanInvalid = -2;
 
 /** @brief Immutable Huffman decoding tree plus its nibble lookup table. */

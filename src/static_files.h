@@ -61,6 +61,8 @@ class DocumentRoot {
    */
   std::optional<std::string> resolve(const std::string& path) const;
 
+  /// @param request Validated static request.
+  /// @return Pinned response bytes or null on a miss.
   /// A complete HTTP/1.x keep-alive reply, pinned across asynchronous writes.
   /// Returns null on misses and for requests requiring response finalization.
   std::shared_ptr<const std::string> cached_get(const HttpRequest& request) const;

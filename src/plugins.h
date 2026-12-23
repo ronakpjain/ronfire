@@ -465,19 +465,28 @@ class RouteConfig {
   };
   /** @brief Transparent hashing for string-view lookup without allocation. */
   struct TransparentStringHash {
+    /// Enable heterogeneous hashing.
     using is_transparent = void;
+    /// @param value Lookup key.
+    /// @return Hash of the key bytes.
     std::size_t operator()(std::string_view value) const noexcept {
       return std::hash<std::string_view>{}(value);
     }
   };
   /** @brief Transparent equality for string-view lookup without allocation. */
   struct TransparentStringEqual {
+    /// Enable heterogeneous comparisons.
     using is_transparent = void;
+    /// @param a First token.
+    /// @param b Second token.
+    /// @return Whether the tokens match exactly.
     bool operator()(std::string_view a, std::string_view b) const noexcept {
       return a == b;
     }
   };
+  /// Shared route handler ownership.
   using HandlerPtr = std::shared_ptr<PluginHandler>;
+  /// Handlers indexed by normalized hostname.
   using HostHandlerMap =
       std::unordered_map<std::string, HandlerPtr, TransparentStringHash,
                          TransparentStringEqual>;

@@ -14,7 +14,8 @@ namespace ronfire {
 
 namespace cache_detail {
 
-/** @return @p value folded to lowercase when it is an ASCII uppercase letter. */
+/** @param value Input byte.
+ * @return ASCII lowercase equivalent or the original byte. */
 inline char CacheLowerAscii(char value) {
   return (value >= 'A' && value <= 'Z')
              ? static_cast<char>(value + ('a' - 'A'))
@@ -42,6 +43,7 @@ inline bool CacheEqualsIgnoreCase(const char* path, const std::string& text) {
 
 /** @brief Per-path offsets shared by every static rule match for that path. */
 struct StaticPathContext {
+  /// @param path Borrowed query-free request path.
   explicit StaticPathContext(const std::string& path)
       : data(path.data()), size(path.size()) {
     const std::size_t dot = path.rfind('.');
@@ -52,10 +54,15 @@ struct StaticPathContext {
     }
   }
 
+  /// Path bytes.
   const char* data;
+  /// Path length.
   std::size_t size;
+  /// Start of the last extension.
   std::size_t extension_offset = 0;
+  /// Length of the last extension.
   std::size_t extension_size = 0;
+  /// Whether the path contains an extension.
   bool has_extension = false;
 };
 
@@ -69,6 +76,7 @@ struct StaticPathContext {
  * rejected by the configuration parser rather than here.
  */
 struct CachePolicy {
+  /// @return Whether every cache policy field matches.
   bool operator==(const CachePolicy&) const = default;
   std::optional<std::uint64_t> max_age;        ///< Freshness lifetime in seconds.
   std::optional<std::uint64_t> s_maxage;       ///< Shared-cache lifetime in seconds.

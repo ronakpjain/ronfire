@@ -121,6 +121,9 @@ std::string_view TrimOwsView(std::string_view text) {
 
 /** @brief ASCII-case-insensitive ordering for header names and tokens. */
 struct CaseInsensitiveLess {
+  /// @param a First token.
+  /// @param b Second token.
+  /// @return Whether a sorts before b ignoring ASCII case.
   bool operator()(std::string_view a, std::string_view b) const {
     const std::size_t count = std::min(a.size(), b.size());
     for (std::size_t i = 0; i < count; ++i) {

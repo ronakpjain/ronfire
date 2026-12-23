@@ -13,6 +13,10 @@
 namespace ronfire {
 namespace http_internal {
 
+/// @param bytes Complete header block.
+/// @param policy Accepted request framing.
+/// @param request Empty destination.
+/// @return True on success or a parse error.
 /// Parse into an empty request. All retained fields are owned by the request.
 runtime::Expected<bool, RequestReadError> ParseRequestBlock(
     std::string_view bytes, RequestBodyPolicy policy, HttpRequest& request);

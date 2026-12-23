@@ -88,10 +88,15 @@ bool IsRegularFile(const std::string& path) {
 
 /** @brief Full file response with metadata for reuse checks. */
 struct CachedResponse {
+  /// Complete keep-alive response.
   std::shared_ptr<const std::string> wire;
+  /// Response headers before connection framing.
   std::string headers;
+  /// Cache policy used at creation.
   CachePolicy policy;
+  /// Whether the response includes an entity tag.
   bool etag = false;
+  /// Whether the response includes a modification date.
   bool last_modified = false;
   timespec mtime{};       ///< Modification timestamp observed at lookup.
   off_t size = 0;         ///< File size observed at lookup in bytes.
@@ -118,6 +123,7 @@ std::unordered_map<std::string, CachedResponse>& ResponseCache() {
 }
 
 /**
+ * @param rule Active caching and validator settings.
  * @param entry Cached response and the metadata used to populate it.
  * @param info Current file metadata.
  * @return Whether both size and modification timestamp match.
@@ -543,7 +549,9 @@ int OpenVerifiedRegularFile(const std::string& full_path,
 /** @brief Owns a file descriptor for the duration of a response build. */
 class ScopedFd {
  public:
+  /// @param fd Descriptor to adopt, or -1.
   explicit ScopedFd(int fd = -1) : fd_(fd) {}
+  /// Close the owned descriptor.
   ~ScopedFd() { close(); }
   ScopedFd(const ScopedFd&) = delete;
   ScopedFd& operator=(const ScopedFd&) = delete;
@@ -551,7 +559,7 @@ class ScopedFd {
   /** @return The owned descriptor, or -1 when closed. */
   int get() const { return fd_; }
 
-  /** Replaces the owned descriptor, closing any previous one. */
+  /** @param fd Replacement descriptor to adopt after closing the old one. */
   void reset(int fd) {
     close();
     fd_ = fd;
@@ -566,6 +574,7 @@ class ScopedFd {
   }
 
  private:
+  /// Owned descriptor or -1.
   int fd_;
 };
 

@@ -41,6 +41,7 @@ struct Task {
       bool await_ready() const noexcept { return false; }
       /**
        * @brief Marks completion, runs the callback, then resumes the parent.
+       * @return Parent continuation or a no-op handle.
        * @param h Handle of the completing coroutine.
        */
       std::coroutine_handle<> await_suspend(
@@ -147,6 +148,7 @@ struct Task {
     bool await_ready() const noexcept { return false; }
     /**
      * @brief Stores the parent continuation and starts the child coroutine.
+     * @return Child coroutine to resume.
      * @tparam P Awaiting coroutine's promise type.
      * @param parent Handle to resume when the child completes.
      */
@@ -207,6 +209,7 @@ struct Task<void> {
       bool await_ready() const noexcept { return false; }
       /**
        * @brief Marks completion, runs the callback, then resumes the parent.
+       * @return Parent continuation or a no-op handle.
        * @param h Handle of the completing coroutine.
        */
       std::coroutine_handle<> await_suspend(
@@ -308,6 +311,7 @@ struct Task<void> {
     bool await_ready() const noexcept { return false; }
     /**
      * @brief Stores the parent continuation and starts the child coroutine.
+     * @return Child coroutine to resume.
      * @tparam P Awaiting coroutine's promise type.
      * @param parent Handle to resume when the child completes.
      */

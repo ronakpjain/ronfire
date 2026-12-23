@@ -254,15 +254,25 @@ HeaderField ClassifyHeaderField(std::string_view name) {
  * @brief Trimmed handshake fields collected in wire order.
  */
 struct HeaderFields {
+  /// Connection field values.
   std::vector<std::string_view> connection;
+  /// Upgrade field values.
   std::vector<std::string_view> upgrade;
+  /// Server handshake proofs.
   std::vector<std::string_view> accept;
+  /// Advertised WebSocket versions.
   std::vector<std::string_view> version;
+  /// Client handshake nonces.
   std::vector<std::string_view> key;
+  /// Subprotocol field values.
   std::vector<std::string_view> protocol;
+  /// Extension field values.
   std::vector<std::string_view> extensions;
+  /// Upgrade field present.
   bool has_upgrade_header = false;
+  /// Connection names the upgrade token.
   bool connection_has_upgrade = false;
+  /// Request includes WebSocket negotiation fields.
   bool has_websocket_field = false;
 };
 
