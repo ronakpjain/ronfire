@@ -65,6 +65,7 @@ std::shared_ptr<ConfigSnapshot> ConfigStore::Load(
 }
 
 void ConfigStore::LoadInitial() {
+  std::lock_guard<std::mutex> guard(reload_mutex_);
   struct stat info {};
   if (::stat(path_.c_str(), &info) == 0) {
     const auto mtime = MtimeOf(info);
@@ -76,13 +77,18 @@ void ConfigStore::LoadInitial() {
   } else {
     observed_valid_ = false;
   }
-  current_ = Load(/*allow_missing=*/true);
+  auto snapshot = Load(/*allow_missing=*/true);
+  {
+    std::lock_guard<std::mutex> guard(current_mutex_);
+    current_ = std::move(snapshot);
+  }
 }
 
 ConfigStore::ReloadStatus ConfigStore::ReloadIfChanged(std::string* error) {
   if (error != nullptr) {
     error->clear();
   }
+  std::lock_guard<std::mutex> guard(reload_mutex_);
   struct stat info {};
   if (::stat(path_.c_str(), &info) != 0) {
     // A temporary disappearance keeps the last valid snapshot. A later
@@ -101,7 +107,11 @@ ConfigStore::ReloadStatus ConfigStore::ReloadIfChanged(std::string* error) {
   observed_ = signature;
   observed_valid_ = true;
   try {
-    current_ = Load(/*allow_missing=*/false);
+    auto snapshot = Load(/*allow_missing=*/false);
+    {
+      std::lock_guard<std::mutex> guard(current_mutex_);
+      current_ = std::move(snapshot);
+    }
   } catch (const std::exception& failure) {
     if (error != nullptr) {
       *error = failure.what();

@@ -1325,6 +1325,7 @@ struct ConnectionPool::Impl {
     }
   }
 
+  std::mutex mutex; ///< Guards all idle connections and counters.
   Options options; ///< Idle bound and timeout.
   std::unordered_map<std::string, std::deque<Entry>> origins; ///< Idle queues.
   Stats counters; ///< Activity counters.
@@ -1337,9 +1338,13 @@ ConnectionPool::ConnectionPool(Options options)
 
 ConnectionPool::~ConnectionPool() = default;
 
-ConnectionPool::Stats ConnectionPool::stats() const { return impl_->counters; }
+ConnectionPool::Stats ConnectionPool::stats() const {
+  std::lock_guard<std::mutex> guard(impl_->mutex);
+  return impl_->counters;
+}
 
 std::size_t ConnectionPool::idle_count() const {
+  std::lock_guard<std::mutex> guard(impl_->mutex);
   std::size_t count = 0;
   for (const auto& [key, queue] : impl_->origins) {
     (void)key;
@@ -1349,11 +1354,13 @@ std::size_t ConnectionPool::idle_count() const {
 }
 
 void ConnectionPool::prune(runtime::TimePoint now) {
+  std::lock_guard<std::mutex> guard(impl_->mutex);
   impl_->PruneExpired(now);
 }
 
 std::optional<Connection> ConnectionPool::take(const Url& origin,
                                                runtime::TimePoint now) {
+  std::lock_guard<std::mutex> guard(impl_->mutex);
   impl_->PruneExpired(now);
   auto it = impl_->origins.find(PoolKey(origin));
   if (it == impl_->origins.end()) {
@@ -1384,6 +1391,7 @@ void ConnectionPool::release(const Url& origin, Connection connection,
   if (!connection.connected()) {
     return;
   }
+  std::lock_guard<std::mutex> guard(impl_->mutex);
   impl_->PruneExpired(now);
   if (impl_->options.max_idle_per_origin == 0) {
     return; // Connection closes when this parameter is destroyed.

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -45,8 +46,8 @@ class ConfigSnapshot {
  *
  * Reloads are atomic at the snapshot level: a file is parsed and its document
  * root is validated before it replaces the current snapshot. A failed reload
- * leaves the previous snapshot active. The server calls this from one event
- * loop thread; the class is not internally synchronized.
+ * leaves the previous snapshot active. Readers on any worker thread see a
+ * complete snapshot, and reload attempts are serialized internally.
  *
  * Listener, TLS, and document-root command-line settings are not part of the
  * file and do not change on reload.
@@ -84,7 +85,8 @@ class ConfigStore {
   ReloadStatus ReloadIfChanged(std::string* error = nullptr);
 
   /** @return The active snapshot, never null after #LoadInitial succeeds. */
-  const std::shared_ptr<ConfigSnapshot>& current() const {
+  std::shared_ptr<ConfigSnapshot> current() const {
+    std::lock_guard<std::mutex> guard(current_mutex_);
     return current_;
   }
 
@@ -118,7 +120,10 @@ class ConfigStore {
   bool missing_allowed_ = false;  ///< Whether the initial file may be absent.
   std::string root_path_;         ///< Document root command-line value.
   std::vector<std::string> denied_; ///< Static paths excluded at startup.
+  /// Guards current_ for readers on worker threads.
+  mutable std::mutex current_mutex_;
   std::shared_ptr<ConfigSnapshot> current_; ///< Active generation.
+  std::mutex reload_mutex_;       ///< Serializes LoadInitial and ReloadIfChanged.
   Signature observed_{};          ///< Last file signature considered.
   bool observed_valid_ = false;   ///< Whether observed_ is populated.
 };

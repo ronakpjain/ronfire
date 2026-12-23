@@ -3,6 +3,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -19,7 +20,8 @@ namespace ronfire {
  * @brief Resolves request paths against a canonical directory.
  *
  * On a cache miss, resolves symlinks and requires that the resulting regular
- * file be within the root. The resolver is used from the event-loop thread.
+ * file be within the root. The path cache is synchronized for concurrent
+ * worker threads.
  */
 class DocumentRoot {
  public:
@@ -45,6 +47,16 @@ class DocumentRoot {
   static runtime::Expected<DocumentRoot, std::string> make(
       const std::string& root, const std::optional<std::string>& denied,
       StaticCacheConfig cache = {});
+
+  /** @brief Constructs an empty root; callers should use @ref make. */
+  DocumentRoot() = default;
+  /// @param other Root whose canonical state and path cache move here.
+  DocumentRoot(DocumentRoot&& other);
+  /// @param other Root whose canonical state and path cache move here.
+  /// @return This root.
+  DocumentRoot& operator=(DocumentRoot&& other);
+  DocumentRoot(const DocumentRoot&) = delete;
+  DocumentRoot& operator=(const DocumentRoot&) = delete;
 
   /**
    * @brief Maps a request path to a static file or directory index.
@@ -74,7 +86,10 @@ class DocumentRoot {
   std::string canonical_root_; ///< Resolved boundary for static lookups.
   std::vector<std::string> denied_; ///< Canonical files excluded from serving.
   StaticCacheConfig cache_config_; ///< Ordered policies for request paths.
-  mutable std::unordered_map<std::string, std::string> cache_; ///< Successful URL to canonical file mappings.
+  /// Guards cache_ across worker threads.
+  mutable std::mutex cache_mutex_;
+  /// Successful URL to canonical file mappings.
+  mutable std::unordered_map<std::string, std::string> cache_;
   /**
    * @brief Checks candidates without consulting or updating the cache.
    * @param path Query-free request path.

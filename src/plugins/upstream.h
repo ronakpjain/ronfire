@@ -198,9 +198,9 @@ class Connection {
 /**
  * @brief Per-origin pool of idle established HTTP/1.1 connections.
  *
- * The pool is intentionally not synchronized. ronfire drives exactly one event
- * loop on one thread, and every transport coroutine runs on that thread, so
- * checkout, return, expiry, and eviction all happen without races. A pool key is
+ * Checkout, return, expiry, and eviction are synchronized so worker threads can
+ * share one pool. Ownership of a checked-out connection is exclusive, so its
+ * descriptor and TLS session are never used by two threads at once. A pool key is
  * only @c scheme, @c host, and effective @c port; routes, instances, and
  * headers are deliberately absent. Connections therefore carry no per-route
  * state and may be shared by any route that targets the same origin. Request
@@ -292,9 +292,8 @@ class ConnectionPool {
 /**
  * @brief Returns the process-wide default idle connection pool.
  *
- * Ordinary reverse-proxy requests and ACME fetches use this pool. It is safe
- * without locks because the runtime only calls the transport from its single
- * event-loop thread. Tests may instead construct a local @c ConnectionPool and
+ * Ordinary reverse-proxy requests and ACME fetches use this pool across worker
+ * threads. Tests may instead construct a local @c ConnectionPool and
  * use the overloads of @c perform and @c perform_stream that accept one.
  *
  * @return The shared pool.

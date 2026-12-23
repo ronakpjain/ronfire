@@ -124,6 +124,7 @@ if(BUILD_TESTING)
       tests/test_acme_state.cpp
       tests/test_acme_upstream_transport.cpp
       tests/test_runtime.cpp
+      tests/test_thread_safety.cpp
       tests/test_cli.cpp
       tests/test_auth.cpp
       tests/test_config_store.cpp
