@@ -12,7 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <unordered_map>
+#include <vector>
 
 struct io_uring_sqe;
 struct io_uring_cqe;
@@ -77,8 +77,8 @@ class UringQueue {
   std::size_t cq_head_off_ = 0;
   std::size_t cq_tail_off_ = 0;
   std::uint32_t pending_submissions_ = 0;
-  /// Timeout specs must stay alive until io_uring_enter submits their SQEs.
-  std::unordered_map<std::uint64_t, struct timespec> timeouts_;
+  /// Stable storage for timeout specs until io_uring_enter submits them.
+  std::vector<struct timespec> timeout_specs_;
 };
 
 }  // namespace ronfire::runtime

@@ -66,6 +66,7 @@ bool UringQueue::init() {
       static_cast<const char*>(cq_ring_) + params.sq_off.ring_mask);
   cqes_ = reinterpret_cast<::io_uring_cqe*>(
       static_cast<char*>(cq_ring_) + params.cq_off.cqes);
+  timeout_specs_.resize(kEntries);
   sq_head_off_ = params.sq_off.head;
   sq_tail_off_ = params.sq_off.tail;
   cq_head_off_ = params.cq_off.head;
@@ -148,9 +149,10 @@ bool UringQueue::submit_timeout(std::chrono::steady_clock::time_point deadline,
     spec.tv_sec = 0;
     spec.tv_nsec = 0;
   }
-  timeouts_[user_data] = spec;
+  auto& slot = timeout_specs_[user_data % kEntries];
+  slot = spec;
   sqe->opcode = IORING_OP_TIMEOUT;
-  sqe->addr = reinterpret_cast<std::uint64_t>(&timeouts_.at(user_data));
+  sqe->addr = reinterpret_cast<std::uint64_t>(&slot);
   sqe->len = 1;
   sqe->user_data = user_data;
   commit_sqe();
@@ -168,7 +170,6 @@ int UringQueue::wait(int min_complete, const Completion& on_complete) {
   int count = 0;
   for (std::uint32_t i = head; i != tail; ++i) {
     const auto& cqe = cqes_[i & cq_mask_];
-    timeouts_.erase(cqe.user_data);
     on_complete(cqe.user_data, cqe.res);
     ++count;
   }
