@@ -2,8 +2,10 @@
 
 #include "server.h"
 
+#include <poll.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -343,16 +345,29 @@ runtime::Task<void> HandleConnection(int fd, SSL* ssl, RouteConfig& routes,
                         peer_ip);
         // Most nonblocking HTTP writes complete without a suspension.
         std::size_t offset = 0;
+        bool wait_writable = false;
         if (!ssl) {
           const auto n = ::write(fd, wire->data(), wire->size());
           if (n > 0) {
             offset = static_cast<std::size_t>(n);
             if (offset == wire->size()) continue;
-          } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK &&
-                               errno != EINTR)) {
+          } else if (n == 0) {
             logger.log("Failed to write cached static response");
             break;
+          } else {
+            const int err = errno;
+            if (err == EAGAIN || err == EWOULDBLOCK) {
+              wait_writable = true;
+            } else if (err != EINTR) {
+              logger.log("Failed to write cached static response");
+              break;
+            }
           }
+        }
+        if (wait_writable &&
+            co_await runtime::ReadyAwaitable{fd, POLLOUT, std::nullopt}) {
+          logger.log("Failed to write cached static response");
+          break;
         }
         auto sent = ssl ? co_await tls_write_all(ssl, fd, wire->data(),
                                                  wire->size(), std::nullopt)

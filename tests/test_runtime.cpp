@@ -2,6 +2,8 @@
 
 #include "test_util.h"
 
+#include <fcntl.h>
+
 #include <array>
 
 using namespace testutil;
@@ -98,6 +100,20 @@ TEST(Runtime, DeadlineAndSleep) {
   EXPECT_GE(Clock::now() - start, std::chrono::milliseconds(50));
   EXPECT_LT(Clock::now() - start, std::chrono::seconds(5));
   EXPECT_NO_THROW(block_on(sleep(std::chrono::milliseconds(10))));
+}
+
+/** @brief Checks that setting non-blocking mode leaves other status flags alone. */
+TEST(Runtime, SetNonblockingPreservesStatusFlags) {
+  SocketPair pair;
+  const int fd = pair.first();
+  const int flags = ::fcntl(fd, F_GETFL, 0);
+  ASSERT_GE(flags, 0);
+  ASSERT_EQ(::fcntl(fd, F_SETFL, (flags & ~O_NONBLOCK) | O_APPEND), 0);
+  set_nonblocking(fd);
+  const int updated = ::fcntl(fd, F_GETFL, 0);
+  ASSERT_GE(updated, 0);
+  EXPECT_NE(updated & O_NONBLOCK, 0);
+  EXPECT_NE(updated & O_APPEND, 0);
 }
 
 TEST(Runtime, LargeBatchRearmTimeoutAndReturnToSmallSet) {

@@ -3,6 +3,7 @@
 #include "runtime/io.h"
 
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -11,6 +12,12 @@
 namespace ronfire::runtime {
 
 void set_nonblocking(int fd) {
+  // FIONBIO updates only non-blocking state in one call, preserving other
+  // status flags. Fall back to the two-call fcntl path where unsupported.
+  int one = 1;
+  if (::ioctl(fd, FIONBIO, &one) == 0) {
+    return;
+  }
   const int flags = ::fcntl(fd, F_GETFL, 0);
   if (flags >= 0) {
     ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
