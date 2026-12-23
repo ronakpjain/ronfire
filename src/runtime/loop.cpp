@@ -470,7 +470,14 @@ void EventLoop::on_uring_complete(std::uint64_t id, int res) {
   uring_ops_.erase(it);
   if (op.done != nullptr) {
     if (op.done->exchange(true)) return;
-    for (auto sibling : op.siblings) uring_ops_.erase(sibling);
+    for (auto sibling : op.siblings) {
+      const auto sib = uring_ops_.find(sibling);
+      if (sib != uring_ops_.end() && sib->second.is_timeout) {
+        // Cancel the kernel hrtimer, not just our registration.
+        uring_->submit_timeout_remove(sibling, next_uring_id_++);
+      }
+      uring_ops_.erase(sibling);
+    }
   }
   if (op.settled) return;
   op.settled = true;

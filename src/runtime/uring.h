@@ -47,6 +47,8 @@ class UringQueue {
   bool submit_poll(int fd, short events, std::uint64_t user_data);
   bool submit_timeout(std::chrono::steady_clock::time_point deadline,
                       std::uint64_t user_data);
+  /// @brief Cancels a previously submitted io_uring timeout by user_data.
+  bool submit_timeout_remove(std::uint64_t target_id, std::uint64_t user_data);
 
   /**
    * @brief Submits queued SQEs and reaps completions.

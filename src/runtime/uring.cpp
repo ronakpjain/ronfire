@@ -158,6 +158,17 @@ bool UringQueue::submit_timeout(std::chrono::steady_clock::time_point deadline,
   return true;
 }
 
+bool UringQueue::submit_timeout_remove(std::uint64_t target_id,
+                                       std::uint64_t user_data) {
+  auto* sqe = next_sqe();
+  if (!sqe) return false;
+  sqe->opcode = IORING_OP_TIMEOUT_REMOVE;
+  sqe->addr = target_id;
+  sqe->user_data = user_data;
+  commit_sqe();
+  return true;
+}
+
 int UringQueue::wait(int min_complete, const Completion& on_complete) {
   const auto to_submit = load_u32(sq_ring_, sq_tail_off_) -
                          load_u32(sq_ring_, sq_head_off_);
