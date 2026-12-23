@@ -232,6 +232,8 @@ class EventLoop {
   /// @return Whether the native queue handled the batch.
   bool wait_native(int timeout_ms);
 #if defined(__linux__)
+  /** @brief Expires poll-path deadlines and queues their continuations. */
+  void expire_timers();
   /** @brief Drives one io_uring batch when the uring backend is active. */
   void wait_uring(int timeout_ms);
   /** @brief Dispatches one io_uring completion to its suspended coroutine. */

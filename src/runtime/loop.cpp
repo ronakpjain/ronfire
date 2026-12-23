@@ -138,6 +138,9 @@ void EventLoop::run() {
 #if defined(__linux__)
     if (uring_) {
       wait_uring(wait_ms);
+      for (auto slot : ready_) settle(slot);
+      expire_timers();
+      registered_ = active_.size();
       if (wake_signaled_) drain_wake();
       for (auto handle : settled_) handle.resume();
       continue;
@@ -508,6 +511,16 @@ void EventLoop::wait_uring(int timeout_ms) {
 }
 #endif
 
+void EventLoop::expire_timers() {
+  const auto now = Clock::now();
+  while (!timers_.empty()) {
+    auto slot = timers_.front();
+    if (*waiters_[slot].deadline > now) break;
+    waiters_[slot].state->timed_out = true;
+    settle(slot);
+  }
+}
+
 void EventLoop::run_until(bool* done) {
   while (!*done) {
     sweep_finished();
@@ -520,8 +533,11 @@ void EventLoop::run_until(bool* done) {
         return timers_.empty() ? -1 :
             MillisecondsUntil(*waiters_[timers_.front()].deadline, Clock::now());
       };
+      ready_.clear();
       settled_.clear();
       wait_uring(timeout());
+      for (auto slot : ready_) settle(slot);
+      expire_timers();
       for (auto handle : settled_) handle.resume();
       continue;
     }
