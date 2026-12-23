@@ -4,6 +4,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 
 #include <poll.h>
 #include <sys/socket.h>
@@ -167,6 +168,9 @@ runtime::Task<runtime::Expected<int>> accept_once(
     const int fd = ::accept(listener_fd, nullptr, nullptr);
     if (fd >= 0) {
       runtime::set_nonblocking(fd);
+      int one = 1;
+      // Ignored on Unix-domain listeners, where IPPROTO_TCP does not apply.
+      ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
       co_return Result::ok(fd);
     }
     const int error = errno;

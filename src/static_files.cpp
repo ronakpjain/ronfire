@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstdlib>
@@ -149,12 +150,14 @@ CacheShard& ResponseShard(const std::string& path) {
 }
 
 /**
+ * @tparam Entry Cached response or local cache entry with validation metadata.
  * @param rule Active caching and validator settings.
  * @param entry Cached response and the metadata used to populate it.
  * @param info Current file metadata.
  * @return Whether both size and modification timestamp match.
  */
-bool CacheValid(const CachedResponse& entry, const struct stat& info,
+template <typename Entry>
+bool CacheValid(const Entry& entry, const struct stat& info,
                 const StaticCacheRule& rule) {
   const timespec mtime = MtimeOf(info);
   return entry.size == info.st_size && entry.mtime.tv_sec == mtime.tv_sec &&
@@ -162,6 +165,39 @@ bool CacheValid(const CachedResponse& entry, const struct stat& info,
          entry.etag == rule.etag && entry.last_modified == rule.last_modified &&
          (!rule.memory_max_bytes ||
           static_cast<std::size_t>(info.st_size) <= *rule.memory_max_bytes);
+}
+
+/** @return Generation bumped whenever the shared static caches are cleared. */
+std::atomic<std::uint64_t>& CacheGeneration() {
+  static std::atomic<std::uint64_t> generation{0};
+  return generation;
+}
+
+/** @brief One pinned response cached on the serving thread. */
+struct LocalCacheEntry {
+  std::string full_path; ///< Canonical file path used for revalidation.
+  std::shared_ptr<const std::string> wire; ///< Pinned HTTP/1.x keep-alive reply.
+  timespec mtime{};      ///< Modification timestamp observed at insertion.
+  off_t size = 0;        ///< File size observed at insertion.
+  CachePolicy policy;    ///< Cache-Control policy at insertion.
+  bool etag = false;     ///< Whether ETag was enabled at insertion.
+  bool last_modified = false; ///< Whether Last-Modified was enabled.
+};
+
+/** @brief Lock-free per-thread cache of hot static responses. */
+struct LocalCache {
+  std::uint64_t generation = 0; ///< Generation this cache was built for.
+  const DocumentRoot* root = nullptr; ///< Document root this cache belongs to.
+  std::unordered_map<std::string, LocalCacheEntry> entries; ///< By request path.
+};
+
+/// Maximum hot responses kept per serving thread.
+constexpr std::size_t kLocalMaxEntries = 64;
+
+/** @return Cache belonging to the calling serving thread. */
+LocalCache& LocalResponseCache() {
+  thread_local LocalCache cache;
+  return cache;
 }
 
 /**
@@ -853,37 +889,63 @@ void clear_static_cache() {
     std::unique_lock<std::shared_mutex> guard(shard.mutex);
     shard.entries.clear();
   }
+  // Publish the invalidation only after every shared shard is empty, so no
+  // worker can repopulate its local cache with an old-generation entry.
+  CacheGeneration().fetch_add(1, std::memory_order_release);
 }
 
 std::shared_ptr<const std::string> DocumentRoot::cached_get(
     const HttpRequest& request) const {
   if (request.method != "GET" || request.range.kind != RequestRange::Kind::None)
     return {};
+  const auto& rule = cache_config_.Match(request.path);
+  if (!rule.memory || (rule.etag && request.header("If-None-Match")) ||
+      (rule.last_modified && request.header("If-Modified-Since")))
+    return {};
+
+  // A per-thread cache keeps repeated hits on one hot file free of shared
+  // lock traffic. Revalidation still stats the file on every use.
+  auto& local = LocalResponseCache();
+  const auto generation = CacheGeneration().load(std::memory_order_acquire);
+  if (local.generation != generation || local.root != this) {
+    local.entries.clear();
+    local.generation = generation;
+    local.root = this;
+  }
   std::string full_path;
-  {
+  const auto local_it = local.entries.find(request.path);
+  if (local_it != local.entries.end()) {
+    full_path = local_it->second.full_path;
+  } else {
     auto& shard = path_shard(request.path);
     std::shared_lock<std::shared_mutex> guard(shard.mutex);
     const auto path = shard.entries.find(request.path);
     if (path == shard.entries.end()) return {};
     full_path = path->second;
   }
-  const auto& rule = cache_config_.Match(request.path);
-  if (!rule.memory || (rule.etag && request.header("If-None-Match")) ||
-      (rule.last_modified && request.header("If-Modified-Since")))
-    return {};
-  CachedResponse entry;
-  {
-    auto& shard = ResponseShard(full_path);
-    std::shared_lock<std::shared_mutex> guard(shard.mutex);
-    const auto found = shard.entries.find(full_path);
-    if (found == shard.entries.end()) return {};
-    entry = found->second;
-  }
   struct stat info {};
-  if (::stat(full_path.c_str(), &info) != 0 || !S_ISREG(info.st_mode) ||
-      !CacheValid(entry, info, rule))
+  if (::stat(full_path.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) {
     return {};
-  return entry.wire;
+  }
+  if (local_it != local.entries.end() &&
+      CacheValid(local_it->second, info, rule)) {
+    return local_it->second.wire;
+  }
+  auto& shard = ResponseShard(full_path);
+  std::shared_lock<std::shared_mutex> guard(shard.mutex);
+  const auto found = shard.entries.find(full_path);
+  if (found == shard.entries.end() || !CacheValid(found->second, info, rule)) {
+    return {};
+  }
+  LocalCacheEntry entry{std::move(full_path), found->second.wire,
+                        found->second.mtime, found->second.size,
+                        found->second.policy, found->second.etag,
+                        found->second.last_modified};
+  guard.unlock();
+  auto wire = entry.wire;
+  if (local.entries.size() >= kLocalMaxEntries) local.entries.clear();
+  local.entries[request.path] = std::move(entry);
+  return wire;
 }
 
 HttpResponse serve_static_request(const HttpRequest& request,
